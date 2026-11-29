@@ -50,7 +50,7 @@ Max Slots = max live sessions per row. Closed sessions do not count. Over the ca
 
 ## Routing
 
-Load `oc-routing` before the first dispatch. Set `model` on every dispatch from its routeTable. Apply its session lifecycle. If a route cannot be applied, stop with `BLOCKED`.
+Load `oc-routing` before the first dispatch. Set `model` on every dispatch as `oc-routing` requires. Apply its session lifecycle. If a route cannot be applied, stop with `BLOCKED`.
 
 Budget: `MaxTotalSubagentCalls = 20` (every dispatch and every resume counts once), one follow-up wave. The call budget wins.
 
