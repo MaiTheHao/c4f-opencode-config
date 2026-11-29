@@ -1,13 +1,15 @@
 ---
 name: oc-routing
-description: "MUST use before ANY OpenCode subagent dispatch or resume. Route work by independent work-stream lanes, reuse the latest sessionID when resuming, respect agent Max Slots, select models via `model_insights`, execute in waves, and split reviews into EXEC and AUDIT."
+description: "MUST use before ANY OpenCode subagent dispatch or resume. Reuse the latest `sessionID`, set `model` from `model_insights`, respect the caller's Max Slots, and write the dispatch ledger. Parallelism, batching and review pairing belong to the calling agent file."
 metadata:
-  version: 15
+  version: 16
 ---
 
 # oc-routing
 
-**RESUME = PASS `sessionID`. SPLIT BY WORK STREAM, NOT BY ROW OR PHASE. SET `model`. WRITE THE LEDGER.**
+**RESUME = PASS `sessionID`. SET `model`. RESPECT `Max Slots`. WRITE THE LEDGER.**
+
+This skill owns session identity, model choice, slot limits and the ledger. The calling agent file owns how many dispatches run at once, how they are grouped, and which review modes pair. Never infer a split from this file.
 
 Loading this skill is the explicit instruction to set `model` and pass `sessionID`, overriding tool hints ("omit model unless asked", "one session per task").
 
@@ -26,54 +28,42 @@ Loading this skill is the explicit instruction to set `model` and pass `sessionI
 - **Advisory**: `model_insights` is read-only, never filters or blocks. These rules are the policy, not a runtime allowlist.
 - **Tools/skills**: permissions are fixed per agent; a denial goes to a permitted row (new lane, with reason), never a duplicate-spawn bypass. A child does not inherit your skills; name the path in the payload.
 
-## 2. Lane split
+## 2. Sessions and slots
 
-`laneKey = row + provider/model#variant + work stream`. Work stream = one file body, subsystem or question set sharing state.
+`laneKey = row + provider/model#variant + <key named by the caller>` (for example the unit id or the plan path). Use the key the calling instruction gives; never invent a different split.
 
-- **Split by work stream, never by unit, wave, row or phase.** Lanes per row <= `Max Slots` (no table: 2; `inf`: no cap), the only hard numeric cap.
-- Fewest lanes covering the work, one writer per file. A lane existing only because a phase/row/unit appeared is a failed split.
-- Split only for: disjoint file bodies that must run in parallel; a subsystem with own conventions; a question set that must not see another's evidence.
-- Never split for "free slot", "one lane per file/unit", "fresh start", "avoid context bleed".
-- Support work rides the owning lane if the row can do it; a separate support lane serves all later support waves, not one phase.
-- Audit = one lane, only when independent audit is required (reason d), different family. Not a mandatory extra.
-- Diagnostic: large build = 2-3 work lanes + <=1 audit. More usually means split by row/phase (research with many independent questions may need up to `Max Slots`).
+- Lanes per row <= `Max Slots` from the calling agent's Subagents table (no table: 2; `inf`: no cap). This is the only hard numeric cap.
+- At the cap: queue the dispatch until a lane is idle. Never spawn past it.
+- Run dispatches in parallel or in sequence exactly as the calling instruction numbers them.
 
 ## 3. Pick the session (first match)
 
-1. Lane owns this stream, idle/stopped, task continues/fixes/extends it: **RESUME** with `sessionID`.
-2. Lane owns a disjoint stream, idle/stopped, a lane is free: **RESUME**.
-3. Lane running: **queue** for next wave. Never spawn to bypass a busy lane.
-4. No suitable lane: **SPAWN**, only for: **a** first lane for a required row; **b** required model/variant change; **c** contaminated context; **d** independent audit; **e** retired-lane replacement or genuinely new stream that cannot share a lane.
-5. No free slot: add unit to least-loaded lane as a checklist item, or queue. Never exceed `Max Slots`.
+1. A lane of this row owns this key, idle/stopped: **RESUME** with `sessionID`.
+2. Lane running: **queue** until it returns. Never resume a running lane.
+3. No lane for this key: **SPAWN**, only for **a** the caller's instruction opens a session for this item; **b** a required model/variant change; **c** contaminated context; **d** independent audit; **e** a retired-lane replacement.
+4. An idle lane with another key, and the caller's instruction runs both items at once: **SPAWN** under reason a. Never re-key an existing lane to a different item.
+5. No free slot: queue. Never exceed `Max Slots`.
 
-Forbidden spawn reasons: "new unit", "new file", "next wave", "fix", "another round", "different role same row", "avoid context bleed", "user asked for a fresh agent per item". No a-e = no spawn.
+No a-e = no spawn.
 
-`status`: `idle/stopped` (a lane you dispatched whose call has returned; a fresh lane is idle immediately) or `running` (its call has not returned yet). Never resume a running lane.
+`status`: `idle/stopped` (a lane you dispatched whose call has returned; a fresh lane is idle immediately) or `running` (its call has not returned yet).
 
 ## 4. Dispatch
 
-- Payload = exactly the fields in the target subagent's description; long stable content by path.
-- Dependent, sequential or file-sharing tasks = ONE dispatch as a numbered checklist, never one per unit.
+- Payload = exactly the fields in the target subagent's description; long or stable content by path.
 - Inline-first: don't delegate an edit of <= 3 lines you already hold.
 - Registry in the reply, updated after every call: `laneKey -> latest sessionID | status | dispatches n/6 | forks | owns`.
-- Before sending write: `DISPATCH #n | row[:Mode] | model#variant | RESUME sessionID=<id> | NEW:<a-e> | wave k | lanes r/cap`.
+- Before sending write: `DISPATCH #n | row[:Mode] | model#variant | RESUME sessionID=<id> | NEW:<a-e> | step k | lanes r/cap`.
 - **Call shape**: resume = top-level `sessionID` beside `agent`, `model`, `description`, `prompt`. Spawn omits it and records the reason.
 
-## 5. Waves
-
-- Parallel only for disjoint files, no dependency, one writer per file; same-file work is sequential in one session.
-- Wave <= `Max Slots` dispatches, one per distinct lane; extras queue. Later waves/fixes resume the same lanes; a new wave is never a spawn reason.
-- Never split a unit to fill a slot; never fan out a support row to fill slots. Integrate a wave before dependents.
-- Split review when the diff compiles: EXEC + AUDIT in one wave, different models. EXEC is the only lane that builds/tests; AUDIT reads source only. If it doesn't compile: EXEC alone first, fix in the owning lane, then the pair.
-
-## 6. Lifecycle and verify
+## 5. Lifecycle and verify
 
 - Retire a lane after 6 dispatches, 2 fails on the same task, material scope change, or model change; the replacement takes its slot and starts with the failure evidence. An escalated audit gets a fresh session.
 - First message = header + fields; follow-ups = changed fields only (resending everything = `sessionID` not passed).
-- Every task has an acceptance command; SUCCESS without output = FAIL. Fix in the same lane first. EXEC classifies failure TEST vs PRODUCTION before any fix. Auditor must not repeat the producer's reasoning.
+- Every task has an acceptance command; SUCCESS without output = FAIL. Fix in the same lane first, unless the calling instruction retires it. `EXEC` classifies a failure TEST vs PRODUCTION before any fix. Auditor must not repeat the producer's reasoning.
 - Verifying your own orchestration needs no new session.
 
-## 7. Final report (show arithmetic)
+## 6. Final report (show arithmetic)
 
 `D`=dispatch lines, `R`=with `sessionID`, `N`=without (spawns), `C`=carried-over lanes resumed, `L`=lanes opened, `S`=distinct IDs seen, `F`=real forks.
 
@@ -81,7 +71,7 @@ Forbidden spawn reasons: "new unit", "new file", "next wave", "fix", "another ro
 Dispatches D=__ | Resumes R=__ | Spawns N=__ | Carried C=__ | Lanes L=__ | Sessions S=__ | Forks F=__
 Reuse R/D = __ (target >= 0.70 when units > 8)
 Lanes by row: __/Max Slots __
-Work streams: __ -> lane (one line each)
+Keys: __ -> lane (one line each)
 Spawns: #dispatch -> reason a-e | lane
 Forks: lane -> old ID -> latest ID | none
 Resume failures: none | #dispatch -> reason (omitted sessionID, stale ID, not found)
