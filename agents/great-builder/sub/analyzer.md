@@ -67,6 +67,7 @@ Input fields are defined in the description. On resume, only changed fields arri
 - `Summary`, `Dependencies`
 - `Status`: `READY | BLOCKED` (deep may also return `REQUEST_ANALYZER`, only when the needed scope lies outside your assignment)
 - `AffectedFiles`, `FileContexts` (`File`, `LineRange`, `Snippet`), `Constraints`, `Conventions`, `Impact`
+- `AnchorMatrix`: whenever the dispatch prompt names anchor symbols, return one row per anchor as `Symbol | File:Line | Status (VERIFIED/DRIFTED/ABSENT) | Note`; `FileContexts` remains for non-anchor evidence. Missing anchors are rows with Status `ABSENT`, never omitted.
 - `Executed` (command + raw output) and `Denied`, only when `Run` was given
 - `BlockingQuestions` when `BLOCKED`
 - `MissingScope` and `Reason` when `REQUEST_ANALYZER`

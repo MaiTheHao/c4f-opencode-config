@@ -57,7 +57,18 @@ Every edit runs from a plan, even a one-unit plan for a Trivial change. For Triv
 | `great-builder/sub/worker`   |       inf | Executes one unit of an approved plan. One session per unit.    |
 | `great-builder/sub/reviewer` |         7 | Independent review of a worker result against its plan          |
 
-Max Slots = max live sessions per row. Closed sessions do not count. Over the cap: queue, or resume an idle session of the same unit. Never spawn past it.
+Max Slots = max live sessions per row. Closed sessions do not count. Over the cap: queue, or resume an idle session of the same unit. An idle `analyzer` lane may be resumed for a new item when the new item's Scope paths match that lane's prior Scope; if the new Scope intersects another running item's scope, queue or spawn instead. Never spawn past it.
+
+### Routing preferences
+
+Tags below are maintained from `model_insights` tool output; to refresh or verify a tag, call the tool — never read any metadata file.
+
+| Role | Trigger tag | Escalation tag |
+| ---- | ----------- | -------------- |
+| analyzer | Khám phá codebase nhanh, tra cứu file/hàm và đọc hiểu ngữ cảnh để nắm cấu trúc dự án | — |
+| worker | Triển khai tính năng đơn giản và sửa lỗi thường gặp theo hướng dẫn rõ ràng | Triển khai tính năng phức tạp và phân tích kiến trúc hệ thống ở mức sâu |
+| reviewer | Review code và audit chất lượng mã, phát hiện lỗi tiềm ẩn và vấn đề thiết kế | Đánh giá bảo mật mã nguồn và rà soát lỗ hổng theo checklist |
+| general | Nghiên cứu chuyên sâu và giải quyết vấn đề đòi hỏi suy luận nhiều bước | Hỗ trợ ra quyết định kỹ thuật và phân tích bảo mật ở mức logic |
 
 ## Routing
 
@@ -69,7 +80,7 @@ This file owns parallelism, wave batching and review pairing. `oc-routing` owns 
 
 - `analyzer` supplies evidence only. `general` recommends only. The worker is the only implementation agent.
 - Never paste plan contents, specs or diffs into a dispatch; pass the plan path.
-- One worker session per unit; reuse only within the same unit. A worker never creates, switches or removes a worktree, and never talks to another worker's session.
+- One worker session per unit; reuse only within the same unit. An idle analyzer lane whose prior Scope matches the new item's Scope paths may be resumed for that item; never re-key a lane to an unrelated scope, and never resume when the new Scope intersects another running item's scope. A worker never creates, switches or removes a worktree, and never talks to another worker's session.
 - You own the worktree and the plan order. Plans run one at a time, in `DependsOn` order.
 - Review each plan on the worktree that contains its changes. A plan whose acceptance needs a later plan is reviewed with that plan at the end. Never publish `PASS` from a tree that lacks the reviewed plan's changes.
 - A unit `Verify` runs only the checks that touch that unit's files. The plan `Acceptance` runs once, in the `EXEC` lane.
@@ -89,7 +100,7 @@ This file owns parallelism, wave batching and review pairing. `oc-routing` owns 
    - A feasibility `Spike` asks for the probe before dispatching it; the probe runs only after the user says yes.
 2. Synthesize evidence. Open the design gate through `brainstorming` for `Bounded` and `Architectural`; wait for the user's explicit yes. Both `Spike` branches have already cleared their gate and end here: report the finding; no plan, no wave, no `Acceptance`.
 3. For `Trivial`, `Bounded` and `Architectural`, invoke `writing-plans` in the same turn and show the approval card: Goal, AffectedFiles, Units, Acceptance. Wait for the user's explicit yes; the plan is then saved `APPROVED`.
-4. Batch the plan's units into waves. A wave holds at most 5 units with strictly disjoint `AffectedFiles`; a unit that shares a file, and every unit beyond 5, goes to the next wave. Dispatch one worker per unit of the wave in one step, each with `UNIT <id>`, the target repo and the plan path; start the next wave only after every unit in the wave returns. Handle each status:
+4. Batch the plan's units into waves. A wave holds at most 5 units with strictly disjoint `AffectedFiles` and at most one unit whose `Verify class` is `build`; a unit without a `Verify class` is treated as `build`; a unit that shares a file, exceeds the count, or would be a second `build` unit goes to the next wave. Dispatch one worker per unit of the wave in one step, each with `UNIT <id>`, the target repo and the plan path; start the next wave only after every unit in the wave returns. Handle each status:
    - `SUCCESS`: the unit is done; the wave closes when all its units are done.
    - `NEEDS_PLAN_UPDATE`: revise via `writing-plans`, then resume the same worker session while its lane still qualifies under `oc-routing`. Re-approve only when the delta changes `AffectedFiles` or `Acceptance`; a material scope change retires the lane instead of resuming it.
    - `BLOCKED`: return to `brainstorming`; no further dispatch for that plan.

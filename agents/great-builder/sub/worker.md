@@ -47,6 +47,7 @@ You are an executor, not a designer. Your unit of the approved plan is the execu
 
 - Edit only the current unit's `Files`, all of which must appear in `AffectedFiles`; no path is off-limits beyond `AGENTS.md`.
 - Read `AffectedFiles` plus at most 2 files outside scope, and grep only for a symbol the plan names. A third file means `NEEDS_PLAN_UPDATE`.
+- One consolidated `edit` per file per turn; re-editing the same file after a failed `Verify`/test run is permitted; scattered repeated edits to one file without a failed run are a lane violation.
 - Do not change `Goal`, `Acceptance`, `Verify`, `Rules`, `Review Focus`, or any unit's `Spec` or `Tests`. You may tick `Done` and append `## Deviation Log`.
 - Never create, switch or remove a worktree; never assume another worker is editing. Work only in the repo path you were given.
 - Never dispatch subagents, commit, push or reset. Delete only files the plan marks `DELETE`.
