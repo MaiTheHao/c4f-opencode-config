@@ -216,14 +216,13 @@ Windows: run the same commands in PowerShell with the script path
 ```text
 .
 ├── agents/                  # OpenCode agent definitions
-│   ├── great-builder/       # Implementation pipelines, split by effort
-│   │   ├── build-low.md     # Guided builder: direct edit for Trivial/Bounded changes (≤3 files)
-│   │   ├── build-medium.md  # Delegating orchestrator: plans, workers, selective review
-│   │   ├── build-high.md    # Master orchestrator: approved plans, one worker at a time, independent review
+│   ├── great-builder/       # Implementation pipelines, split by orchestration level
+│   │   ├── default.md       # Delegating orchestrator: design, plans, wave workers, selective review
+│   │   ├── high.md          # Master orchestrator: wider waves, mandatory paired review
 │   │   └── sub/             # Specialist subagents
 │   │       ├── analyzer.md  # Read-only code tracing, `file:line` evidence
 │   │       ├── reviewer.md  # Independent diff review against the plan (EXEC/AUDIT)
-│   │       └── worker.md    # Executes one approved plan test-first, edits only `AffectedFiles`
+│   │       └── worker.md    # Executes one unit of an approved plan test-first, edits only its `Files`
 │   └── research/            # Web research pipelines
 │       ├── research-medium.md # Delegating orchestrator: scouts, units, one selective audit
 │       ├── research-high.md   # Master orchestrator: waves, paired independent audits
@@ -250,13 +249,16 @@ Two agent families plus shared routing. The **authoritative, up-to-date list of 
 
 | Family | Directory | Role |
 |---|---|---|
-| Implementation | [`agents/great-builder/`](agents/great-builder/) | Effort-tiered build pipelines with read-only analyzer and reviewer subagents |
+| Implementation | [`agents/great-builder/`](agents/great-builder/) | Orchestration-tiered build pipelines (`default` / `high`) with read-only analyzer and reviewer subagents |
 | Research | [`agents/research/`](agents/research/) | Effort-tiered research pipelines with shared research subagents |
 
-Installed agent IDs are **namespaced by directory** — e.g. `great-builder/build-low`, `great-builder/sub/analyzer`, `research/research-high`, `research/sub/scout`.
+Installed agent IDs are **namespaced by directory** — e.g. `great-builder/default`, `great-builder/sub/analyzer`, `research/research-high`.
 
 > [!NOTE]
-> Effort tiers (low / medium / high) select the flow, worker budget, and checkpoint policy for each family. The exact tiering behaviour is defined in the individual agent files and in `skills/oc-routing` — not restated here, to avoid drift.
+> Orchestration tiers (`default` / `high`) select the flow, worker budget, and
+> checkpoint policy, including how many workers run in parallel and how reviews pair.
+> That behaviour lives in the individual agent files; `skills/oc-routing` owns only
+> session identity, model choice, slot limits and the ledger — not the split.
 
 ---
 

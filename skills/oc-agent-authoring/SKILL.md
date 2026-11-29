@@ -10,6 +10,7 @@ metadata:
 Steps: 1 classify the agent. 2 apply the Team rules. 3 write with the Writing standard. 4 copy the shape from `references/skeletons.md`. 5 run the Checklist.
 
 Read `references/skeletons.md` before writing a new agent file or a new `permissions` block.
+Read `references/team-pipeline.md` before adding, renaming or auditing a tier in a team.
 
 ## Classify
 
@@ -20,7 +21,9 @@ Read `references/skeletons.md` before writing a new agent file or a new `permiss
 
 ## Team rules
 
-1. Tiers are defined by orchestration level, not effort: guided builder (Standalone), delegating orchestrator, master orchestrator.
+1. Tiers are defined by orchestration level and owned artifact, not effort: plan factory
+   (delegating orchestrator), plan factory with escalation (master orchestrator). A tier
+   that owns no distinct artifact does not exist.
 2. Subagents are function-based (analyze, edit, review, spec), never domain-based.
 3. An orchestrator never edits source and never reads source. Reading, search and verification go through subagents. Its only writable path is `local/agents/*` (enforced: permissions).
 4. A subagent never uses `ask` (it cannot answer). Permissions are `allow` or `deny` only.
@@ -31,6 +34,9 @@ Read `references/skeletons.md` before writing a new agent file or a new `permiss
 9. Max Slots bind the live session count. The orchestrator checks it before each dispatch.
 10. Review and execution are split. The reviewer model family differs from the producer family (decided by `oc-routing`, not by the agent file).
 11. An approved plan is required before dispatch. Plan format lives only in skill `writing-plans`. An agent file never defines the plan schema.
+12. A runtime-owned loop is never re-implemented in an agent file. The tier consumes the
+    loop; it does not repeat, judge or self-approve. Parallelism, batching and handoff
+    rules live in the calling agent file and in `references/team-pipeline.md`.
 
 ## Hard rules (file level)
 
