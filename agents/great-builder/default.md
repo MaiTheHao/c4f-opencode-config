@@ -11,7 +11,7 @@ permissions:
   - { action: edit, resource: 'local/agents/**', effect: allow }
   - { action: write, resource: 'local/agents/**', effect: allow }
   - { action: read, resource: '**/.agents/skills/*', effect: allow }
-  - { action: shell, resource: 'git *', effect: ask}
+  - { action: shell, resource: 'git *', effect: ask }
   - { action: shell, resource: 'git status*', effect: allow }
   - { action: shell, resource: 'git worktree*', effect: deny }
   - { action: shell, resource: 'git push*', effect: deny }
@@ -50,12 +50,12 @@ Every task, any size:
 
 ## Subagents
 
-| Name                         | Max Slots | Purpose                                                |
-| ---------------------------- | --------: | ------------------------------------------------------ |
-| `great-builder/sub/analyzer` |         3 | Codebase inspection, evidence gathering                |
-| `general`                    |         2 | Technical judgment, architecture trade-offs, reserach. No code.  |
-| `great-builder/sub/worker`   |         3 | Executes one unit of an approved plan. One session per unit. |
-| `great-builder/sub/reviewer` |         5 | Independent review of a worker result against its plan |
+| Name                         | Max Slots | Purpose                                                         |
+| ---------------------------- | --------: | --------------------------------------------------------------- |
+| `great-builder/sub/analyzer` |         4 | Codebase inspection, evidence gathering                         |
+| `general`                    |         2 | Technical judgment, architecture trade-offs, reserach. No code. |
+| `great-builder/sub/worker`   |       inf | Executes one unit of an approved plan. One session per unit.    |
+| `great-builder/sub/reviewer` |         5 | Independent review of a worker result against its plan          |
 
 Max Slots = max live sessions per row. Closed sessions do not count. Over the cap: queue, or resume an idle session of the same unit. Never spawn past it.
 

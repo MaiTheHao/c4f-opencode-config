@@ -11,7 +11,7 @@ permissions:
   - { action: edit, resource: 'local/agents/**', effect: allow }
   - { action: write, resource: 'local/agents/**', effect: allow }
   - { action: read, resource: '**/.agents/skills/*', effect: allow }
-  - { action: shell, resource: 'git *', effect: ask}
+  - { action: shell, resource: 'git *', effect: ask }
   - { action: shell, resource: 'git status*', effect: allow }
   - { action: shell, resource: 'git worktree*', effect: deny }
   - { action: shell, resource: 'git push*', effect: deny }
@@ -50,12 +50,12 @@ Every edit runs from a plan, even a one-unit plan for a Trivial change. For Triv
 
 ## Subagents
 
-| Name                         | Max Slots | Purpose                                                |
-| ---------------------------- | --------: | ------------------------------------------------------ |
-| `great-builder/sub/analyzer` |         5 | Codebase inspection, evidence gathering                |
-| `general`                    |         3 | Technical judgment, architecture trade-offs, research. No code.  |
-| `great-builder/sub/worker`   |         5 | Executes one unit of an approved plan. One session per unit. |
-| `great-builder/sub/reviewer` |         7 | Independent review of a worker result against its plan |
+| Name                         | Max Slots | Purpose                                                         |
+| ---------------------------- | --------: | --------------------------------------------------------------- |
+| `great-builder/sub/analyzer` |         5 | Codebase inspection, evidence gathering                         |
+| `general`                    |         3 | Technical judgment, architecture trade-offs, research. No code. |
+| `great-builder/sub/worker`   |       inf | Executes one unit of an approved plan. One session per unit.    |
+| `great-builder/sub/reviewer` |         7 | Independent review of a worker result against its plan          |
 
 Max Slots = max live sessions per row. Closed sessions do not count. Over the cap: queue, or resume an idle session of the same unit. Never spawn past it.
 
