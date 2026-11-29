@@ -11,6 +11,7 @@ permissions:
   - { action: edit, resource: 'AGENTS.md', effect: deny }
   - { action: code_retrieval, resource: '*', effect: allow }
   - { action: skill, resource: '*', effect: allow }
+  - { action: external_directory, resource: '**/.agents/skills/*', effect: allow }
   # Shell is an allowlist: anything not listed is denied. Read-only git, per-unit test/typecheck runners, file delete/mkdir, path-scoped restore.
   - { action: shell, resource: '*', effect: ask}
   - { action: shell, resource: 'git status*', effect: allow }

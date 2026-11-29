@@ -8,6 +8,7 @@ permissions:
   - { action: grep, resource: '*', effect: allow }
   - { action: glob, resource: '*', effect: allow }
   - { action: skill, resource: '*', effect: allow }
+  - { action: external_directory, resource: '**/.agents/skills/*', effect: allow }
   - { action: code_retrieval, resource: '*', effect: allow }
   # Shell is an allowlist: anything not listed is denied. Read-only git + build/test runners.
   - { action: shell, resource: '*', effect: ask}

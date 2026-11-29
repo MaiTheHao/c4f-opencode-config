@@ -26,6 +26,7 @@ permissions:
   - { action: shell, resource: 'git -C * rev-parse*', effect: allow }
   - { action: code_retrieval, resource: '*', effect: allow }
   - { action: skill, resource: '*', effect: allow }
+  - { action: external_directory, resource: '**/.agents/skills/*', effect: allow }
 ---
 
 ## Role
