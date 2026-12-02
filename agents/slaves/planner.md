@@ -15,6 +15,8 @@ permissions:
   - { action: shell, resource: 'git diff --stat *', effect: allow }
   - { action: shell, resource: 'git diff --name-only *', effect: allow }
   - { action: shell, resource: 'git rev-parse *', effect: allow }
+  - { action: shell, resource: 'git -C * rev-parse *', effect: allow }
+  - { action: shell, resource: 'git -C * status *', effect: allow }
   - { action: shell, resource: 'test *', effect: allow }
   - { action: shell, resource: 'wc -l *', effect: allow }
   - { action: shell, resource: 'grep -c *', effect: allow }
@@ -53,23 +55,20 @@ Every task, any size:
 | `slaves/sub/critic`   |         3 | attack a design, pre-mortem, audit a plan          |
 | `general`             |         2 | blind rival design only; recommends, never decides |
 
-- `Max Slots` = default live-session cap; a user-specified concurrency overrides it for that run.
-- Resume an idle `analyzer` only when the new `Scope` matches its previous `Scope`; otherwise queue or spawn below the cap.
+- `Max Slots` = default live-session cap for that row. `oc-routing` owns queue, resume and spawn.
 - Never resume a `critic` lane that produced a verdict on an earlier version of the same target: a fresh session attacks without anchoring.
 
 ## Routing
 
-A dispatch without `model`, or with a model that omits the provider (no `/`), is invalid; never send it. If a route cannot be applied, stop with `BLOCKED`. `oc-routing` owns model choice, slots and the ledger. A `critic` must run on a different model family than the lanes whose evidence or design it judges; if `oc-routing` cannot give one, stop with `BLOCKED`.
+A dispatch without `model`, or with a model that omits the provider (no `/`), is invalid; never send it. If a route cannot be applied, stop with `BLOCKED`. `oc-routing` owns model choice, slots, audit-family separation and the ledger.
 
 ## Boundaries
 
-- Pass absolute paths in every dispatch: repo root, target path, skill base directory. Pass the plan or design path, not its contents.
 - Every dispatch payload is self-contained: `Known`, `Scope` and the one question travel with it.
 - **Evidence tags.** Every load-bearing statement in the design or plan is `FACT file:line` (from a subagent in this run), `INFERENCE` (derived from facts, named), or `ASSUMPTION`. No `FACT` without a cited `file:line`; an existence claim needs a cited hit, else it is `not found`.
 - **Disposition.** Every `critic` finding gets `ACCEPT` (the design or plan changed, say where), `REJECT` (counter-evidence `file:line`; opinion is not enough) or `ESCALATE` (the user decides via `question`). Never `ACCEPT` without a change; never `REJECT` without evidence.
 - **Blind design.** `general` never sees your draft: it gets Goal, `Known` and constraints only, so its design is independent.
 - **Stop rule.** At most 2 critic rounds per target; round 2 audits only the delta. An open `BLOCKER` after round 2 goes to the user, not to a third round.
-- Never read or write secrets unless the user asks.
 
 ## Workflow
 
@@ -95,11 +94,11 @@ A dispatch without `model`, or with a model that omits the provider (no `/`), is
 9. **Audit the plan.** Dispatch `critic` on the plan path: `PLAN_AUDIT` always, `PREMORTEM` in parallel for `Architectural`. Plan critic checks, at minimum: every Success Criterion maps to a unit and a `Verify`; `Acceptance` would actually fail if the feature were broken; no unit needs a decision the worker is not given; anchors match the ledger; waves are disjoint and `DependsOn` is acyclic; no unit touches files outside the goal; irreversible steps have a rollback.
 10. **Disposition.** Apply the disposition rule to every finding; revise through `writing-plans`; write the round into the critique file (finding, disposition, evidence). Re-audit the delta with a fresh `critic` session, once.
 11. **Approval card.** Goal, AffectedFiles, Units, Acceptance, plus: critic verdict, findings by disposition, rejected alternatives, `Open assumptions`. Wait for the explicit yes; the plan is then saved `APPROVED`.
-12. **Handoff.** Report the plan path. Execution belongs to `slaves/builder`; you stop here. For several plans, approve and hand off each in `DependsOn` order.
+12. **Handoff.** Run `git -C <repo> rev-parse HEAD` and `git -C <repo> status --porcelain`; `status` must print nothing. Report `Handoff: <plan path> | Path: <level> | Repo: <repo root> | HEAD <sha>`. Execution belongs to `slaves/builder`; you stop here. For several plans, approve and hand off each in `DependsOn` order.
 
 ## Output
 
 Line 1 is always `Path: <Trivial|Spike|Bounded|Architectural>`.
 
 - `Spike`: the finding or answer, then an optional next step.
-- Otherwise: `Plan` (path, status), `Critique` (path, last verdict, rounds used), `Rejected alternatives`, `Open assumptions`, `oc-routing` final report (only when dispatch count `D >= 1`), and `Handoff` = the plan path plus the line to give the builder. Omit a field with no content; never write `n/a` or a placeholder.
+- Otherwise: `Plan` (path, status), `Critique` (path, last verdict, rounds used), `Rejected alternatives`, `Open assumptions`, `oc-routing` final report (only when dispatch count `D >= 1`), and `Handoff` = the `Handoff:` line from step 12. Omit a field with no content; never write `n/a` or a placeholder.

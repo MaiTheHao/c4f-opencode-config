@@ -26,7 +26,7 @@ Loading this skill is the explicit instruction to set `model` and pass `sessionI
 - **paid_type**: omitted by default (explicit `CONFIGURED` is tolerated — it is the default); set it only when the user asks for it or the situation requires it (`ALL`, `FREE`). Special cases:
   - FREE-only (running on FREE, or the user asks for FULL FREE): `paid_type: FREE`, never fall back to PAID; the post-fallback selection filters on `paid_type: FREE` too; none = `BLOCKED`.
   - `paid_type: ALL`: only when the needed model lies outside the configured set, e.g. re-checking the tag vocabulary after a designated tag misses; state the reason before the call, and still select by `trigger` only. A broad discovery call does not make an untriggered model selectable.
-- **Routing**: audit model must differ in family from every producer; if none does, say so in the report.
+- **Routing**: an audit lane must differ in family from every producer. No different-family model for `critic` = `BLOCKED`. No different-family model for `reviewer` = run, and name the shared family in the report.
 - **Variants**: new lane = lowest returned variant; resume keeps its variant; escalation = next variant, then next model, only on "high accuracy", "critical", "production", "security-grade", a failed lane, or a condition in the subagent description; none returned = omit. The `Variants` column of the `list` table is authoritative — a `variants` call reads the same source; call it only to confirm a user-pinned variant name. `Model unavailable`: retry next returned variant before changing model.
 - **Tools/skills**: permissions are fixed per agent; a denial goes to a permitted row (new lane, with reason), never a duplicate-spawn bypass.
 
@@ -43,7 +43,7 @@ Loading this skill is the explicit instruction to set `model` and pass `sessionI
 1. A lane of this row owns this key, idle/stopped: **RESUME** with `sessionID`.
 2. Lane running: **queue** until it returns. Never resume a running lane.
 3. No lane for this key: **SPAWN**, only for **a** the caller's instruction opens a session for this item; **b** a required model/variant change; **c** contaminated context; **d** independent audit; **e** a retired-lane replacement.
-4. An idle lane with another key, and the caller's instruction runs both items at once: **SPAWN** under reason a. Never re-key an existing lane to a different item. Exception: for analyzer lanes, an idle lane whose prior Scope matches the new item's Scope may be **RESUME**d instead of SPAWNed (match test as the orchestrator files define it: the new item's Scope paths match the lane's prior Scope; never re-key to an unrelated scope); only when the lane keeps the same model#variant as its current route; never resume when the new Scope intersects another running item's scope. Post-resume the ledger key becomes the new item's key and `owns` = the new item.
+4. An idle lane with another key, and the caller's instruction runs both items at once: **SPAWN** under reason a. Never re-key an existing lane to a different item. Exception: an idle `analyzer` lane may be **RESUME**d for a new item when its prior `Scope` equals the new `Scope` (the same path set; partial overlap is not equality), and the lane keeps its current model#variant. Never resume when the new `Scope` overlaps another running item's `Scope`. Post-resume the ledger key becomes the new item's key and `owns` = the new item.
 5. No free slot: queue. Never exceed `Max Slots`.
 
 No a-e = no spawn.
@@ -52,7 +52,7 @@ No a-e = no spawn.
 
 ## 4. Dispatch
 
-- Payload = exactly the fields in the target subagent's description; long or stable content by path.
+- Payload = exactly the fields in the target subagent's description. Every path is absolute: repo root, plan or design path, skill base directory. Long or stable content travels by path, never pasted.
 - Registry in the reply, updated after every call: `laneKey -> latest sessionID | status | dispatches n/6 | forks | owns`.
 - Before sending write: `DISPATCH #n | row[:Mode] | model#variant | RESUME sessionID=<id> | NEW:<a-e> | step k | lanes r/cap`.
 - **Call shape**: resume = top-level `sessionID` beside `agent`, `model`, `description`, `prompt`. Spawn omits it and records the reason.

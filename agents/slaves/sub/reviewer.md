@@ -63,7 +63,7 @@ Input fields are defined in the description. On resume, only changed fields arri
 
 - AUDIT loads `writing-plans`; load `git-commit` when judging a commit message; EXEC loads none. One shell command per call; never chain, a chain is denied.
 - Describe `RequiredChange` in words; never write the fix.
-- Cite `file:line` for every claim and finding.
+- Cite `file:line` for every claim and finding. Keep every secret value out of `Evidence` and `Denied`; open a secrets file only when the user asks.
 
 ## Workflow
 

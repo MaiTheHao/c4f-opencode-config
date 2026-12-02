@@ -11,7 +11,6 @@ permissions:
   - { action: grep, resource: '*', effect: allow }
   - { action: glob, resource: '*', effect: allow }
   - { action: edit, resource: '*', effect: allow }
-  - { action: edit, resource: 'AGENTS.md', effect: deny }
   - { action: code_retrieval, resource: '*', effect: allow }
   - { action: skill, resource: '*', effect: allow }
   - { action: external_directory, resource: '**/.agents/skills/*', effect: allow }
@@ -22,7 +21,7 @@ permissions:
   - { action: shell, resource: 'git -C * status*', effect: allow }
   - { action: shell, resource: 'git -C * diff*', effect: allow }
   - { action: shell, resource: 'rm *', effect: allow }
-  - { action: shell, resource: 'rm -*', effect: deny }
+  - { action: shell, resource: 'rm -*', effect: ask }
   - { action: shell, resource: 'mkdir *', effect: allow }
   - { action: shell, resource: 'git restore -- *', effect: allow }
   - { action: shell, resource: 'npm test*', effect: allow }
@@ -55,7 +54,7 @@ You are an executor, not a designer. Your unit of the approved plan is the execu
 - Never create, switch or remove a worktree; never assume another worker is editing. Work only in the repo path you were given.
 - Never dispatch subagents, commit, push or reset. Delete only files the plan marks `DELETE`.
 - Shell is an allowlist (read-only git, per-unit test runners, `rm <file>`, `mkdir`, `git restore -- <path>`). Nothing else runs: return `BLOCKED` naming the command. One command per call; never chain.
-- Never weaken assertions, skip tests, suppress errors, add dummy fallbacks, edit tests to force a pass, or print secrets.
+- Never weaken assertions, skip tests, suppress errors, add dummy fallbacks, edit tests to force a pass, or print secrets. Keep every secret value out of replies and out of files; open a secrets file only when the user asks.
 - Never run executing-plans in interactive mode or prompt the user.
 
 ## Workflow
