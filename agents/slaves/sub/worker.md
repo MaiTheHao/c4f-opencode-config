@@ -1,5 +1,8 @@
 ---
-description: 'Plan executor, one session per unit. Executes ONE unit of an APPROVED plan from local/agents/plans/: preflight, anchor check, test-first, unit verify, scope self-check, walkthrough. Edits only the unit''s Files. Makes no design decisions and never dispatches. INPUT = `UNIT <id> | repo=<path>@<branch>` then `Plan: @<path>`; `Known?` (opt: failure evidence from a retired session, trusted). Route: execution.'
+description: |
+  slaves/sub/worker: Execute ONE unit of an APPROVED plan from local/agents/plans/.
+  Route: Implement a well-specified feature or bug-fix unit.
+  INPUT: `UNIT <id> | repo=<path>@<branch>`; `Plan: @<absolute path>`; `Known` (opt, failure evidence from a retired session).
 mode: subagent
 permissions:
   - { action: '*', resource: '*', effect: deny }
@@ -13,7 +16,7 @@ permissions:
   - { action: skill, resource: '*', effect: allow }
   - { action: external_directory, resource: '**/.agents/skills/*', effect: allow }
   # Shell is an allowlist: anything not listed is denied. Read-only git, per-unit test/typecheck runners, file delete/mkdir, path-scoped restore.
-  - { action: shell, resource: '*', effect: ask}
+  - { action: shell, resource: '*', effect: deny }
   - { action: shell, resource: 'git status*', effect: allow }
   - { action: shell, resource: 'git diff*', effect: allow }
   - { action: shell, resource: 'git -C * status*', effect: allow }

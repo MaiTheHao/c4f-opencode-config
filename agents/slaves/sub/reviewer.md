@@ -1,5 +1,8 @@
 ---
-description: 'Independent review of the working-tree diff against the plan; never edits. INPUT = `UNIT <id> | repo=<path>@<branch>` then, in order: `Mode` (`EXEC` runs build/tests and reports raw results | `AUDIT` reads source only and hunts defects), `Plan` (approved plan path, or request + acceptance criteria), `Known` (file:line - fact from collected evidence; trusted; `none` if empty), `Scope` (units or files). EXEC adds `Run` (ordered commands with expected numbers) and `Baseline` (last known result and what changed since). AUDIT adds `Hunt` (at most 6 concrete targets). No edits or written fixes in the payload. Route: EXEC final pass: tests (blocking build/test loops: terminal); AUDIT: audit (security-grade: security).'
+description: |
+  slaves/sub/reviewer: Review the working-tree diff against the plan and return a verdict.
+  Route: EXEC = run build/tests, report raw results; AUDIT = read source only, hunt defects.
+  INPUT: `UNIT <id> | repo=<path>@<branch>`; `Mode` (`EXEC` | `AUDIT`), `Plan` (approved path | request + acceptance), `Known` (`none` if empty), `Scope`, `Run` + `Baseline` (EXEC only), `Hunt` (AUDIT only, max 6).
 mode: subagent
 permissions:
   - { action: '*', resource: '*', effect: deny }
@@ -11,7 +14,7 @@ permissions:
   - { action: external_directory, resource: '**/.agents/skills/*', effect: allow }
   - { action: code_retrieval, resource: '*', effect: allow }
   # Shell is an allowlist: anything not listed is denied. Read-only git + build/test runners.
-  - { action: shell, resource: '*', effect: ask}
+  - { action: shell, resource: '*', effect: deny }
   - { action: shell, resource: 'ls *', effect: allow }
   - { action: shell, resource: 'tree *', effect: allow }
   - { action: shell, resource: 'git status*', effect: allow }

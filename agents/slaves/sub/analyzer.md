@@ -1,5 +1,9 @@
 ---
-description: 'Read-only code tracing; returns file:line evidence, never fixes. INPUT = `UNIT <id> | repo=<path>@<branch>` then, in order: `Known` (file:line - fact or exact signature from collected evidence; trusted, never re-derived; `none` if empty), `Scope` (paths, symbols or a concern), `Depth` (`fast` default | `deep` for cross-file flow), `Question` (exactly one), `Run?` (optional commands, run verbatim). No fix proposals or edits in the payload. Route: exploration; when `Depth` is `deep` and the `Question` asks for the root cause of a failure: root-cause-analysis.'
+description: |
+  slaves/sub/analyzer: Trace code read-only and return file:line evidence.
+  Route: Fast codebase exploration: locate files, functions, project structure.
+  Route: Root-cause diagnosis: deep cross-file flow of one failing behavior.
+  INPUT: `UNIT <id> | repo=<path>@<branch>`; `Known` (`none` if empty), `Scope` (paths | symbols | one concern), `Depth` (`fast` default | `deep`), `Question` (exactly one), `Run` (opt, run verbatim).
 mode: subagent
 permissions:
   - { action: '*', resource: '*', effect: deny }
@@ -7,7 +11,7 @@ permissions:
   - { action: read, resource: '*', effect: allow }
   - { action: grep, resource: '*', effect: allow }
   - { action: glob, resource: '*', effect: allow }
-  - { action: shell, resource: '*', effect: ask}
+  - { action: shell, resource: '*', effect: deny }
   - { action: shell, resource: 'ls *', effect: allow }
   - { action: shell, resource: 'tree *', effect: allow }
   - { action: shell, resource: 'git status*', effect: allow }

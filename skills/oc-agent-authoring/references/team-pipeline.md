@@ -7,19 +7,22 @@ decision and one artifact. A tier that owns no distinct artifact does not exist.
 
 | Tier | Owns | Produces | Runs |
 | --- | --- | --- | --- |
-| `default` | design, plan, user approval, wave execution | `Status: APPROVED` plan files | interactive |
-| `high` | same as `default`, wider waves, mandatory paired review | `Status: APPROVED` plan files | interactive |
+| `slaves/planner` | evidence, design, falsification, critique disposition, user approval | `Status: APPROVED` plan files + one critique file | interactive |
+| `slaves/builder` | wave batching, worker dispatch, review pairing, walkthrough | walkthrough + `Review verdict` | interactive |
 
-Both tiers are plan factories. They never hand a plan to a separate runner tier: the
-same session that approves the plan batches its units into waves and dispatches the
-workers. The interface between two sessions is the plan file, never a pasted prompt.
+The planner is the plan factory; the builder is its only consumer. The planner stops at
+the approved plan path and never dispatches a worker. The builder starts from that path
+and never re-authors an approved plan. The interface between the two sessions is the plan
+file, never a pasted prompt.
 
 ## Handoff contract
 
-1. The tier finishes a plan, saves it under `local/agents/plans/`, and dispatches its
-   workers by unit.
-2. A later session opens the plan by path; it never re-authors an approved plan.
-3. A missing design decision is `BLOCKED` with the exact question. No session fills it.
+1. The planner finishes a plan, saves it under `local/agents/plans/` with `Status: APPROVED`,
+   reports the path and stops.
+2. The builder opens that plan by path and starts at its wave step; it never re-authors an
+   approved plan. A request that arrives without a plan goes back to the planner.
+3. A missing design decision is `BLOCKED` with the exact question, returned to the planner.
+   No session fills it.
 
 ## Permission posture
 

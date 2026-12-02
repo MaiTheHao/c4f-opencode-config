@@ -216,11 +216,12 @@ Windows: run the same commands in PowerShell with the script path
 ```text
 .
 ├── agents/                  # OpenCode agent definitions
-│   ├── great-builder/       # Implementation pipelines, split by orchestration level
-│   │   ├── default.md       # Delegating orchestrator: design, plans, wave workers, selective review
-│   │   ├── high.md          # Master orchestrator: wider waves, mandatory paired review
+│   ├── slaves/              # Implementation: plan first, then wave builds
+│   │   ├── builder.md       # Delegating orchestrator: dispatches approved plans, selective review
+│   │   ├── planner.md       # Adversarial planner: evidence, rival designs, critic-audited plans
 │   │   └── sub/             # Specialist subagents
 │   │       ├── analyzer.md  # Read-only code tracing, `file:line` evidence
+│   │       ├── critic.md    # Pre-implementation attack on designs/plans (ATTACK/PREMORTEM/PLAN_AUDIT)
 │   │       ├── reviewer.md  # Independent diff review against the plan (EXEC/AUDIT)
 │   │       └── worker.md    # Executes one unit of an approved plan test-first, edits only its `Files`
 │   └── research/            # Web research pipelines
@@ -249,16 +250,17 @@ Two agent families plus shared routing. The **authoritative, up-to-date list of 
 
 | Family | Directory | Role |
 |---|---|---|
-| Implementation | [`agents/great-builder/`](agents/great-builder/) | Orchestration-tiered build pipelines (`default` / `high`) with read-only analyzer and reviewer subagents |
+| Implementation | [`agents/slaves/`](agents/slaves/) | Plan-first builds: `planner` produces a critic-audited plan, `builder` runs it in waves with independent review |
 | Research | [`agents/research/`](agents/research/) | Effort-tiered research pipelines with shared research subagents |
 
-Installed agent IDs are **namespaced by directory** — e.g. `great-builder/default`, `great-builder/sub/analyzer`, `research/research-high`.
+Installed agent IDs are **namespaced by directory** — e.g. `slaves/builder`, `slaves/planner`, `slaves/sub/critic`, `research/research-high`.
 
 > [!NOTE]
-> Orchestration tiers (`default` / `high`) select the flow, worker budget, and
-> checkpoint policy, including how many workers run in parallel and how reviews pair.
-> That behaviour lives in the individual agent files; `skills/oc-routing` owns only
-> session identity, model choice, slot limits and the ledger — not the split.
+> The two primaries split the work: `planner` owns evidence, design and the
+> approved plan; `builder` owns waves, workers and review pairing. How many
+> workers run in parallel and how reviews pair lives in those agent files;
+> `skills/oc-routing` owns only session identity, model choice, slot limits and
+> the ledger — not the split.
 
 ---
 
