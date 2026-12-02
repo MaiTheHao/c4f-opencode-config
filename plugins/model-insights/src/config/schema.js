@@ -1,4 +1,5 @@
 const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const TRIGGER_TAG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 /**
  * Validate model-selection metadata. This file describes model strengths for
@@ -58,7 +59,11 @@ export function validateConfig(parsed) {
       if (typeof rawTrigger !== 'string' || rawTrigger.trim() === '') {
         throw new Error(`${path}.triggers[${triggerIndex}] must be a non-empty string`);
       }
-      const trigger = normalizeTrigger(rawTrigger);
+      const trimmed = rawTrigger.trim();
+      if (!TRIGGER_TAG.test(trimmed)) {
+        throw new Error(`${path}.triggers[${triggerIndex}] must be a lowercase hyphenated tag (example: root-cause-analysis), got ${JSON.stringify(rawTrigger)}`);
+      }
+      const trigger = normalizeTrigger(trimmed);
       if (triggerSet.has(trigger)) {
         throw new Error(`${path}.triggers contains duplicate value ${JSON.stringify(trigger)}`);
       }

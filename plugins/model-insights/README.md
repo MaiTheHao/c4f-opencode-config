@@ -60,7 +60,7 @@ Supported model metadata fields are:
 - `id`: OpenCode model ID.
 - `providerID`: optional provider scope. When omitted, the metadata applies to that model ID across providers. A provider-specific entry takes precedence over a generic entry.
 - `costTier`: optional positive integer used as descriptive cost ranking.
-- `triggers`: required array of non-empty strings. Values are trimmed, lowercased, and spaces become hyphens. Duplicate trigger values are rejected. Model and provider IDs retain their case because OpenCode treats catalog selectors as case-sensitive.
+- `triggers`: required array of task tags. Each tag must be lowercase and hyphenated (`^[a-z0-9]+(-[a-z0-9]+)*$`), for example `root-cause-analysis`; surrounding whitespace is trimmed and anything else (spaces, commas, uppercase, punctuation) is rejected. Duplicate tags are rejected. Model and provider IDs retain their case because OpenCode treats catalog selectors as case-sensitive.
 
 Unknown fields are rejected. Policy/filter fields such as allowlists, denylists, provider scopes, or decisions are not part of this schema. Runtime pricing, `enabled`, and variants must not be copied into metadata JSON.
 

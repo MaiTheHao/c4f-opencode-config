@@ -8,13 +8,13 @@ import { join } from 'node:path';
 
 const baseModel = (id, extra = {}) => ({ id, triggers: [], ...extra });
 
-test('validates model metadata, normalized trigger tags and optional provider/tier', () => {
+test('validates model metadata, tag triggers and optional provider/tier', () => {
   const config = validateConfig({
     schemaVersion: 1,
     models: [
       baseModel('DeepSeek-V4.1-Flash#high', {
         costTier: 2,
-        triggers: [' Root Cause Analysis ', 'ARCHITECTURE'],
+        triggers: ['root-cause-analysis', 'architecture'],
       }),
       baseModel('model-x', { providerID: ' Provider-X ', costTier: 1 }),
     ],
@@ -25,13 +25,22 @@ test('validates model metadata, normalized trigger tags and optional provider/ti
   ]);
 });
 
+test('rejects triggers that are not lowercase hyphenated tags', () => {
+  for (const trigger of [' Root Cause Analysis ', 'ARCHITECTURE', 'has space', 'a,b', 'security/review']) {
+    assert.throws(
+      () => validateConfig({ schemaVersion: 1, models: [baseModel('x', { triggers: [trigger] })] }),
+      /lowercase hyphenated tag/,
+    );
+  }
+});
+
 test('rejects legacy policy/filter fields and requires triggers to be string arrays', () => {
   for (const key of ['authorized', 'banned', 'filteredProviders', 'decision', 'classification']) {
     assert.throws(() => validateConfig({ schemaVersion: 1, models: [], [key]: [] }), /unknown property/);
   }
   assert.throws(() => validateConfig({ schemaVersion: 1, models: [{ id: 'x' }] }), /triggers must be an array/);
   assert.throws(() => validateConfig({ schemaVersion: 1, models: [baseModel('x', { triggers: ['valid', 2] })] }), /non-empty string/);
-  assert.throws(() => validateConfig({ schemaVersion: 1, models: [baseModel('x', { triggers: ['tests', ' TESTS '] })] }), /duplicate value/);
+  assert.throws(() => validateConfig({ schemaVersion: 1, models: [baseModel('x', { triggers: ['tests', 'tests'] })] }), /duplicate value/);
   assert.throws(() => validateConfig({ schemaVersion: 1, models: [baseModel('x', { trigger: ['task'] })] }), /unknown property/);
 });
 

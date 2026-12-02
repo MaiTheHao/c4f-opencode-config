@@ -5,31 +5,42 @@
       "id": "muse-spark-1.3-contributor",
       "costTier": 1,
       "triggers": [
-        "Fast codebase exploration: locate files and functions, read context to map project structure",
-        "Implement simple features and fix common bugs from clear instructions",
-        "Bulk edit and small refactor: update many locations consistently",
-        "Write and run tests, add documentation, handle basic build and deploy"
+        "exploration",
+        "map-structure",
+        "simple-features",
+        "bug-fix",
+        "bulk-edit",
+        "refactor",
+        "tests",
+        "docs",
+        "build-deploy"
       ]
     },
     {
       "id": "deepseek-v4.1-flash",
       "costTier": 2,
       "triggers": [
-        "Implement complex features and deep system architecture analysis",
-        "Diagnose hard failures: root cause analysis and thorough fix proposals",
-        "Deep research and multi-step reasoning problem solving",
-        "Technical decision support and logic-level security analysis"
+        "complex-features",
+        "architecture",
+        "root-cause-analysis",
+        "deep-research",
+        "reasoning",
+        "decision-support",
+        "security-logic"
       ]
     },
     {
       "id": "glm-5.3-flash",
       "costTier": 4,
       "triggers": [
-        "Source security review and checklist-driven vulnerability audit",
-        "Static audit and convention or pattern compliance checks",
-        "Architecture review and system-level change impact assessment",
-        "Code review and quality audit: latent defects and design problems",
-        "Dependency, version and software supply chain risk checks"
+        "security-review",
+        "vulnerability-audit",
+        "static-audit",
+        "compliance",
+        "architecture-review",
+        "impact-assessment",
+        "code-review",
+        "supply-chain"
       ]
     }
   ]
