@@ -22,19 +22,19 @@ Loading this skill is the explicit instruction to set `model` and pass `sessionI
 
 ## 1. ALLOW
 
-- **Models**: call `model_insights` (`action="list"`); use only returned, available models whose triggers fit the task, never an unselected one; select the cheapest returned row (lowest costTier). No returned model lists the trigger = drop the `trigger` filter and pick the cheapest returned model whose trigger fits the lane, then `BLOCKED, naming it`.
-- **paid_type**: omitted by default; set it only when the user asks for it or the situation requires it (`ALL`, `FREE`). Special cases:
+- **Models**: call `model_insights` (`action="list"`); use only returned, available models whose triggers fit the task, never an unselected one; select the cheapest returned row (lowest costTier). CostTier tie = prefer the provider configured in this deployment (`providers` config), then the lower per-token price, then the session's runtime provider. No returned model lists the trigger = drop the `trigger` filter and pick the cheapest returned model whose trigger fits the lane, then `BLOCKED, naming it`.
+- **paid_type**: omitted by default (explicit `CONFIGURED` is tolerated — it is the default); set it only when the user asks for it or the situation requires it (`ALL`, `FREE`). Special cases:
   - FREE-only (running on FREE, or the user asks for FULL FREE): `paid_type: FREE`, never fall back to PAID; the post-fallback selection filters on `paid_type: FREE` too; none = `BLOCKED`.
   - `paid_type: ALL`: only when the needed model lies outside the configured set, e.g. re-checking the tag vocabulary after a designated tag misses; state the reason before the call, and still select by `trigger` only. A broad discovery call does not make an untriggered model selectable.
 - **Routing**: audit model must differ in family from every producer; if none does, say so in the report.
-- **Variants**: new lane = lowest returned variant; resume keeps its variant; escalation = next variant, then next model, only on "high accuracy", "critical", "production", "security-grade", a failed lane, or a condition in the subagent description; none returned = omit. `Model unavailable`: retry next returned variant before changing model.
+- **Variants**: new lane = lowest returned variant; resume keeps its variant; escalation = next variant, then next model, only on "high accuracy", "critical", "production", "security-grade", a failed lane, or a condition in the subagent description; none returned = omit. The `Variants` column of the `list` table is authoritative — a `variants` call reads the same source; call it only to confirm a user-pinned variant name. `Model unavailable`: retry next returned variant before changing model.
 - **Tools/skills**: permissions are fixed per agent; a denial goes to a permitted row (new lane, with reason), never a duplicate-spawn bypass.
 
 ## 2. Sessions and slots
 
 `laneKey = row + provider/model#variant + <key named by the caller>` (for example the unit id or the plan path). Use the key the calling instruction gives; never invent a different split.
 
-- Lanes per row <= the effective `Max Slots` for that row (no table: 2; `inf`: no cap). The calling agent's Subagents table supplies it as a floor; a user request that states a slot or concurrency number replaces it for that run, higher or lower, and that number is then the effective cap. This is the only hard numeric cap.
+- `Max Slots` is either a number (the lane cap for that row) or `inf` (no cap). It comes from the calling agent's Subagents table; a user request that states a slot or concurrency number replaces it for that run. No table and no user-stated number = no numeric cap. This is the only hard numeric cap.
 - At the cap: queue the dispatch until a lane is idle. Never spawn past it.
 - Run dispatches in parallel or in sequence exactly as the calling instruction numbers them.
 
