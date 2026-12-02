@@ -79,7 +79,7 @@ export async function registerModelInsightsTool({ ctx, snapshot, refresh }) {
           if ((args.action === 'list' || args.action === 'pricing')
             && ['CONFIGURED', 'PAID', 'UNPRICED'].includes(args.paidType)) {
             const hidden = current.models.filter((model) => !model.configured && model.enabled).length;
-            if (hidden > 0) warnings.push(`${hidden} model(s) hidden outside configured metadata; pass paid_type=ALL to see all runtime models`);
+            if (hidden > 0) warnings.push(`${hidden} model(s) exist outside configured metadata`);
           }
           const note = warnings.length ? `\n\n_NOTE: ${warnings.join('; ')}._` : '';
           return { content: `${content}${note}` };

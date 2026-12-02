@@ -196,11 +196,12 @@ test('listAllShowsUnconfigured: paid_type=ALL shows unconfigured models', async 
   }
 });
 
-test('hiddenNote: default list points at paid_type=ALL when models are hidden', async () => {
+test('hiddenNoteIsFactual: default list states hidden count without a command', async () => {
   const { dir, added, cleanup } = await setupPartial();
   try {
     const list = await added[0].execute({ action: 'list' });
-    assert.match(list.content, /paid_type=ALL/);
+    assert.match(list.content, /exist outside configured metadata/);
+    assert.doesNotMatch(list.content, /paid_type=ALL/);
   } finally {
     await cleanup?.();
     await rm(dir, { recursive: true, force: true });
@@ -211,7 +212,7 @@ test('noNoteForAll: paid_type=ALL carries no hidden-model note', async () => {
   const { dir, added, cleanup } = await setupPartial();
   try {
     const list = await added[0].execute({ action: 'list', paid_type: 'ALL' });
-    assert.doesNotMatch(list.content, /hidden outside configured metadata/);
+    assert.doesNotMatch(list.content, /outside configured metadata/);
   } finally {
     await cleanup?.();
     await rm(dir, { recursive: true, force: true });
@@ -229,7 +230,7 @@ test('inspectUnaffected: inspect still resolves unconfigured models', async () =
   }
 });
 
-test('emptyConfigYieldsNoRowsWithGuide: models [] yields no data rows plus paid_type=ALL note', async () => {
+test('emptyConfigYieldsNoRowsWithFact: models [] yields no data rows plus factual note', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'model-insights-empty-config-'));
   const configFile = join(dir, 'model_insights.json');
   await writeFile(configFile, JSON.stringify({ schemaVersion: 1, models: [] }));
@@ -239,20 +240,22 @@ test('emptyConfigYieldsNoRowsWithGuide: models [] yields no data rows plus paid_
     const list = await added[0].execute({ action: 'list' });
     assert.doesNotMatch(list.content, /model-a/);
     assert.doesNotMatch(list.content, /model-b/);
-    assert.match(list.content, /paid_type=ALL/);
+    assert.match(list.content, /exist outside configured metadata/);
+    assert.doesNotMatch(list.content, /paid_type=ALL/);
   } finally {
     await cleanup?.();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test('pricingDefaultsToConfigured: default pricing shows only configured models with guide note', async () => {
+test('pricingDefaultsToConfigured: default pricing shows only configured models with factual note', async () => {
   const { dir, added, cleanup } = await setupPartial();
   try {
     const pricing = await added[0].execute({ action: 'pricing' });
     assert.match(pricing.content, /model-a/);
     assert.doesNotMatch(pricing.content, /model-b/);
-    assert.match(pricing.content, /paid_type=ALL/);
+    assert.match(pricing.content, /exist outside configured metadata/);
+    assert.doesNotMatch(pricing.content, /paid_type=ALL/);
   } finally {
     await cleanup?.();
     await rm(dir, { recursive: true, force: true });
