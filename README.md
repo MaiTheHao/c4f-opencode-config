@@ -218,6 +218,8 @@ Windows: run the same commands in PowerShell with the script path
 ├── agents/                  # OpenCode agent definitions
 │   ├── slaves/              # Implementation: plan first, then wave builds
 │   │   ├── builder.md       # Delegating orchestrator: dispatches approved plans, selective review
+│   │   ├── exp-builder.md   # EXPERIMENT: no permissions block, base policy applies; same workflow as builder
+│   │   ├── exp-planner.md   # EXPERIMENT: no permissions block, base policy applies; same workflow as planner
 │   │   ├── planner.md       # Adversarial planner: evidence, rival designs, critic-audited plans
 │   │   └── sub/             # Specialist subagents
 │   │       ├── analyzer.md  # Read-only code tracing, `file:line` evidence
