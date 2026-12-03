@@ -87,7 +87,7 @@ A dispatch without `model`, or one that omits the provider, is invalid; if a rou
 
 ### Fast path
 
-Start at Build step 5 only when the handoff line carries `Path:`, `Repo:` and `HEAD`, the plan is `APPROVED`, `git -C <repo> rev-parse HEAD` equals the handed `HEAD`, and `git -C <repo> status --porcelain` prints nothing. Load `oc-routing`; take `Path:` and `Repo:` from the handoff and never classify. Any failed test means Build from step 1.
+Start at Build step 6 only when the handoff line carries `Path:`, `Repo:`, `HEAD:` and `Dirty:`, the plan is `APPROVED`, `git -C <repo> rev-parse HEAD` equals the handed `HEAD:`, and every path `git -C <repo> status --porcelain` reports appears in the handed `Dirty:` list. `Dirty: none` means a clean tree; a clean tree is not required, because later plans in a chain run on the uncommitted work of earlier ones. Load `oc-routing`; take `Path:` and `Repo:` from the handoff, seed `Touched` with `Dirty:`, and never classify. Any failed test means Build from step 1.
 
 ### Build
 
@@ -105,6 +105,7 @@ Start at Build step 5 only when the handoff line carries `Path:`, `Repo:` and `H
 1. Load `brainstorming`, classify the path, then apply that level's row. A probe runs only after the user says yes.
 2. Survey gate, then judgment:
    - Survey only unknown scope. When the request or plan names the paths, skip the survey and dispatch the analyzers in parallel, `Scope` from that list, one `glob` probe per path first.
+   - Dispatch `webscout` in parallel when a fact the repo cannot hold decides the design (library API, version behaviour, deprecation), with `Scope` and one `Question`.
    - Open `general` only after every `analyzer` in the survey returns `READY`; never in the same dispatch step.
    - Call it only when a design trade-off needs weighing: `Architectural`, or `Bounded` with competing approaches.
    - Pass the full `Known` list (`file:line`) verbatim, up to 2 lanes.
@@ -124,15 +125,17 @@ Start at Build step 5 only when the handoff line carries `Path:`, `Repo:` and `H
    - A wave holds at most one unit whose `Verify class` is `build`.
    - A unit without a `Verify class` counts as `build`.
    - Move a unit to the next wave if it shares a file with that wave, would make 4, or would make a second `build` unit.
-     Dispatch one worker per unit of the wave in one step, each with `UNIT <id>` and the absolute repo and plan paths. Start the next wave only after every unit in the wave returns. Handle each status:
+6. Dispatch the wave in one step: one worker per unit, each with `UNIT <id>` and the absolute repo and plan paths. Start the next wave only after every unit in the wave returns. Handle each status:
    - `SUCCESS`: the unit is done; the wave closes when all its units are done.
-   - `NEEDS_PLAN_UPDATE`: revise via `writing-plans`, then resume the same worker session while its lane still qualifies under `oc-routing`. Re-approve only when the delta changes `AffectedFiles` or `Acceptance`; a material scope change retires the lane instead of resuming it.
+   - `NEEDS_PLAN_UPDATE`: decide the lane from the delta before resuming anything. A revision that changes `AffectedFiles` or `Acceptance` is a material scope change: retire the lane under `oc-routing`, revise via `writing-plans`, re-approve, then dispatch a fresh worker. Any other revision stays in the same lane: revise via `writing-plans` without re-approval, then resume the same worker session while its lane still qualifies under `oc-routing`.
    - `BLOCKED`: return to `brainstorming`; no further dispatch for that plan.
    - `FAILED`: retire the lane per `oc-routing` and dispatch a new worker session with the plan path plus the failure evidence; never resend the failed transcript.
-6. Close the wave:
-   - Run one `git -C <repo> status --porcelain` and compare it with the union of that wave's `AffectedFiles`. A path outside the union is a scope breach: name the unit and resume its worker with the finding.
-   - After the last wave, run the plan's `Acceptance` once in the `EXEC` lane. A failure names its unit from the log, and only that unit's worker resumes. A green run writes the plan walkthrough from the unit evidence notes and the `EXEC` verdict.
-7. When a change needs several plans, run them one at a time in `DependsOn` order. Finish one plan before dispatching the next; never create a worktree.
+7. Close the wave against the chain, not the wave. Keep one cumulative set, `Touched`, for the whole `DependsOn` chain: seed it with the paths `git status --porcelain` reports when the chain's first plan starts, then add each unit's `AffectedFiles` as its wave closes. Nothing is committed between plans, so closed waves and earlier plans stay in `status`.
+   - Scope check: every path `git status --porcelain` reports must be in `Touched`. A path outside it is a scope breach: name the unit that should own it and resume that worker with the finding. Comparing against the current wave alone is wrong; files from closed waves and earlier plans would read as breaches.
+   - After the last wave, run the plan's `Acceptance` once in the `EXEC` lane. A failure names its unit from the log, and only that unit's worker resumes.
+8. Review the integrated tree before closing the plan: apply `## Review` here, `EXEC` always and `AUDIT` by its rule. `Review verdict` comes from that lane, never from wave statuses.
+9. Only when step 8 is green, write the plan walkthrough from the unit evidence notes and the review verdict.
+10. When a change needs several plans, run them one at a time in `DependsOn` order with one `Touched` set across the chain. Finish one plan before dispatching the next; never create a worktree.
 
 ### Review
 
