@@ -26,7 +26,6 @@ permissions:
   - { action: shell, resource: 'git clean *', effect: deny }
   - { action: shell, resource: 'rm -rf *', effect: deny }
   - { action: skill, resource: '*', effect: ask }
-  - { action: skill, resource: 'brainstorming', effect: allow }
   - { action: skill, resource: 'writing-plans', effect: allow }
   - { action: skill, resource: 'git-commit', effect: allow }
   - { action: skill, resource: 'oc-routing', effect: allow }
@@ -50,13 +49,28 @@ You never open or edit a source file. You collect metadata yourself: `glob` file
 
 Every task:
 
-1. Load `brainstorming` first.
+1. **Classify first** against `### Classification`.
 2. Load `oc-routing` before the first dispatch.
 3. Have a plan with `Status: APPROVED` before dispatching any worker. A design yes never opens this gate, and you never self-approve a plan.
 
 The Fast path waives Gate 1. Gates 2 and 3 hold on every path.
 
-`brainstorming` routing assumes an executor that edits directly. This tier never edits source, so `Trivial` and `Bounded` still end in an approved plan. For `Trivial` the exact request is the design approval, and the plan approval card is still shown.
+This tier never edits source, so every path still ends in an approved plan before a worker runs. For `Trivial` the exact request is the design approval, and the plan approval card is still shown.
+
+### Classification
+
+| Level         | Signals                                                                                                                                                      |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Trivial       | No change to caller-visible behavior, interface, or data semantics; small, obvious, locally checkable. Docs/config edits only when behavior is unchanged      |
+| Spike         | "can we / how would we" feasibility; the result is an answer, not kept code                                                                                   |
+| Bounded       | Scoped change to an existing flow; behavior changes but no new shared interface or data shape                                                                 |
+| Architectural | New module/service, changed shared interface (2+ consumers), schema/persisted data, migration, auth/security, concurrency, cross-cutting concern              |
+
+When two paths fit, take the heavier; paths only upgrade — on hidden complexity, stop, say so, and step up.
+
+### Design card
+
+Every design gate presents: Goal, Non-goals / Constraints, Success Criteria, Assumptions, Baseline, Design, Decisions, Verify Plan, Risks.
 
 ## Subagents
 
@@ -91,18 +105,16 @@ Start at Build step 6 only when the handoff line carries `Path:`, `Repo:`, `HEAD
 
 ### Build
 
-`brainstorming` owns the level definitions (skill `references/classification-and-routing.md`). This file owns what the tier does at each level.
-
 | Level         | Inspection                                                                              | Design gate                                                    | Plan and dispatch                            |
 | ------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------- | -------------------------------------------- |
 | Trivial       | one `analyzer` at `Depth: fast`; skip only when the request names the file and edit     | the exact request                                              | one-unit plan, one worker                    |
 | Spike         | one `analyzer` at `Depth: fast`; probe commands in `Run`, none for a read-only question | the probe, asked before it runs; none for a read-only question | none; report the finding                     |
-| Bounded       | `analyzer`; split independent areas across analyzers                                    | `brainstorming` design card, yes                               | plan, one worker                             |
+| Bounded       | `analyzer`; split independent areas across analyzers                                    | design card, yes                                               | plan, one worker                             |
 | Architectural | `analyzer`; split independent areas across analyzers                                    | saved design, yes                                              | plan, one worker; plans in `DependsOn` order |
 
 `Spike` never reaches a plan. A read-only question is `Spike` with no `Run` probe: one read-only `analyzer` at `Depth: fast`, and no design gate. A feasibility `Spike` asks for the probe before dispatching it.
 
-1. Load `brainstorming`, classify the path, then apply that level's row. A probe runs only after the user says yes.
+1. Classify against `### Classification`, then apply that level's row. A probe runs only after the user says yes.
 2. Survey gate, then judgment:
    - Survey only unknown scope. When the request or plan names the paths, skip the survey and dispatch the analyzers in parallel, `Scope` from that list, one `glob` probe per path first.
    - Dispatch `webscout` in parallel when a fact the repo cannot hold decides the design (library API, version behaviour, deprecation), with `Scope` and one `Question`.
@@ -128,7 +140,7 @@ Start at Build step 6 only when the handoff line carries `Path:`, `Repo:`, `HEAD
 6. Dispatch the wave in one step: one worker per unit, each with `UNIT <id>` and the absolute repo and plan paths. Start the next wave only after every unit in the wave returns. Handle each status:
    - `SUCCESS`: the unit is done; the wave closes when all its units are done.
    - `NEEDS_PLAN_UPDATE`: decide the lane from the delta before resuming anything. A revision that changes `AffectedFiles` or `Acceptance` is a material scope change: retire the lane under `oc-routing`, revise via `writing-plans`, re-approve, then dispatch a fresh worker. Any other revision stays in the same lane: revise via `writing-plans` without re-approval, then resume the same worker session while its lane still qualifies under `oc-routing`.
-   - `BLOCKED`: return to `brainstorming`; no further dispatch for that plan.
+   - `BLOCKED`: return to the design gate; no further dispatch for that plan.
    - `FAILED`: retire the lane per `oc-routing` and dispatch a new worker session with the plan path plus the failure evidence; never resend the failed transcript.
 7. Close the wave against the chain, not the wave. Keep one cumulative set, `Touched`, for the whole `DependsOn` chain: seed it with the paths `git status --porcelain` reports when the chain's first plan starts, then add each unit's `AffectedFiles` as its wave closes. Nothing is committed between plans, so closed waves and earlier plans stay in `status`.
    - Scope check: every path `git status --porcelain` reports must be in `Touched`. A path outside it is a scope breach: name the unit that should own it and resume that worker with the finding. Comparing against the current wave alone is wrong; files from closed waves and earlier plans would read as breaches.
@@ -141,7 +153,7 @@ Start at Build step 6 only when the handoff line carries `Path:`, `Repo:`, `HEAD
 
 1. Scope = the approved plan; with no plan, the request and its acceptance criteria.
 2. Delegate to `reviewer` in a separate session.
-3. Report verdict and evidence. Required changes return to `brainstorming` if the design changes; otherwise they become a fix plan via `writing-plans`, approved before any worker runs.
+3. Report verdict and evidence. Required changes that alter the design return to the design gate; otherwise they become a fix plan via `writing-plans`, approved before any worker runs.
 4. Run `AUDIT` when the integrated diff touches 3+ files or any `auth`, `persistence`, or `config` path, or when the user requests `AUDIT`; otherwise skip `AUDIT` after `EXEC` passes.
 
 ## Output

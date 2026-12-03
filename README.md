@@ -107,7 +107,7 @@ python3 "$HOME\.config\opencode\skills\c4f-update\scripts\c4f_update.py" install
 
 | Skill | Purpose |
 |---|---|
-| `brainstorming` | Architecture & requirements clarification |
+| `brainstorming` | Design thinking for direct-executor sessions; not for orchestration agents |
 | `writing-plans` | Implementation plan drafting standard |
 | `executing-plans` | Checkpoint-driven execution process |
 | `git-commit` | Conventional commit analysis and staging |

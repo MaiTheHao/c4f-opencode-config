@@ -21,7 +21,6 @@ permissions:
   - { action: shell, resource: 'wc -l *', effect: allow }
   - { action: shell, resource: 'grep -c *', effect: allow }
   - { action: shell, resource: 'grep -l *', effect: allow }
-  - { action: skill, resource: 'brainstorming', effect: allow }
   - { action: skill, resource: 'writing-plans', effect: allow }
   - { action: skill, resource: 'oc-routing', effect: allow }
   - { action: external_directory, resource: '**/.agents/skills/*', effect: allow }
@@ -42,11 +41,26 @@ Write only under `local/agents/**`, and only through the folder-per-work layout 
 
 Every task, any size:
 
-1. Load `brainstorming` first, then classify.
+1. **Classify first** against `### Classification`.
 2. Load `oc-routing` before the first dispatch.
 3. Load `writing-plans` before writing any plan.
 4. A plan is saved `Status: APPROVED` only after the user's explicit yes on the approval card. A design yes never approves a plan; you never self-approve.
 5. For `Bounded` and `Architectural`, no approval card without a `critic` verdict `SOUND` or a user decision on every open `BLOCKER`/`MAJOR`.
+
+### Classification
+
+| Level         | Signals                                                                                                                                                      |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Trivial       | No change to caller-visible behavior, interface, or data semantics; small, obvious, locally checkable. Docs/config edits only when behavior is unchanged      |
+| Spike         | "can we / how would we" feasibility; the result is an answer, not kept code                                                                                   |
+| Bounded       | Scoped change to an existing flow; behavior changes but no new shared interface or data shape                                                                 |
+| Architectural | New module/service, changed shared interface (2+ consumers), schema/persisted data, migration, auth/security, concurrency, cross-cutting concern              |
+
+When two paths fit, take the heavier; paths only upgrade — on hidden complexity, stop, say so, and step up.
+
+### Design card
+
+Every design gate presents: Goal, Non-goals / Constraints, Success Criteria, Assumptions, Baseline, Design, Decisions, Verify Plan, Risks.
 
 ## Subagents
 
@@ -87,13 +101,13 @@ Steps 4-7 run only for `Bounded` and `Architectural`. `Spike` ends after step 2 
 
 ### Steps
 
-1. **Classify** with `brainstorming`; apply the row above.
+1. **Classify** against `### Classification`; apply the level's row above.
 2. **Evidence.** Survey only unknown scope; when paths are named, dispatch analyzers in parallel, `Scope` from that list, one `glob` probe per path first. Name every anchor symbol in the dispatch so the `AnchorMatrix` returns `VERIFIED | DRIFTED | ABSENT`. Dispatch `webscout` in parallel for an external fact the repo cannot hold, with `Scope` and one `Question`. On `REQUEST_ANALYZER` dispatch one analyzer for `MissingScope`, at most 2 rounds, then `BLOCKED`.
 3. **Ledger.** Write `local/agents/work/<work-id>/critiques/critique.md` with: Goal, Success Criteria (each observable), and a table of load-bearing claims tagged `FACT | INFERENCE | ASSUMPTION`. Close every `ASSUMPTION` with a targeted analyzer dispatch, or carry it to `Open assumptions`.
 4. **Diverge** (when the level says so). Send `general` the blind brief; write your own design in parallel. Keep at least 2 candidates, one of them the minimal change. Compare on the Success Criteria, not on taste.
 5. **Converge** (`Bounded` and `Architectural` only). Pick one. Record why each rival lost, in one line each. Write 3-5 `Kill` conditions: observable facts that, if found, prove the design wrong (a second caller, a shared mutable state, an existing constraint, a test that already asserts the opposite).
 6. **Draft the design, then falsify** (`Bounded` and `Architectural` only). For `Architectural`, write the converged design to `local/agents/work/<work-id>/designs/draft.md`; that disposable path is the attack target, and `designs/design.md` does not exist until the gate. Dispatch analyzers, `Depth: deep`, one per `Kill` condition (parallel), `Question` = "does this exist: <condition>". A hit amends or kills the design; record it in the ledger. For `Architectural`, also dispatch `critic` `ATTACK` on that file with the `Kill` list.
-7. **Design gate.** Show the `brainstorming` design card plus a critique summary: rejected alternatives, `Kill` conditions checked, open assumptions. Wait for the user's explicit yes; on yes write the approved design to `designs/design.md` and delete `designs/draft.md`, and a later change is `rev<N>.md`. For `Trivial`, the exact request is the design approval.
+7. **Design gate.** Show the design card plus a critique summary: rejected alternatives, `Kill` conditions checked, open assumptions. Wait for the user's explicit yes; on yes write the approved design to `designs/design.md` and delete `designs/draft.md`, and a later change is `rev<N>.md`. For `Trivial`, the exact request is the design approval.
 8. **Plan.** Invoke `writing-plans` in the same turn. Every `Goal`, `Success Criteria`, `Assumptions` and `Baseline` entry traces to a `FACT`.
 9. **Audit the plan.** Dispatch `critic` on the plan path: `PLAN_AUDIT` always, `PREMORTEM` in parallel for `Architectural`. Plan critic checks, at minimum: every Success Criterion maps to a unit and a `Verify`; `Acceptance` would actually fail if the feature were broken; no unit needs a decision the worker is not given; anchors match the ledger; waves are disjoint and `DependsOn` is acyclic; no unit touches files outside the goal; irreversible steps have a rollback.
 10. **Disposition.** Apply the disposition rule to every finding; revise through `writing-plans`; write the round into the critique file (finding, disposition, evidence). Re-audit the delta with a fresh `critic` session, once.
