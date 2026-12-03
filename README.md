@@ -223,6 +223,7 @@ Windows: run the same commands in PowerShell with the script path
 │   │       ├── analyzer.md  # Read-only code tracing, `file:line` evidence
 │   │       ├── critic.md    # Pre-implementation attack on designs/plans (ATTACK/PREMORTEM/PLAN_AUDIT)
 │   │       ├── reviewer.md  # Independent diff review against the plan (EXEC/AUDIT)
+│   │       ├── webscout.md  # External evidence: URL-cited API, version and deprecation claims
 │   │       └── worker.md    # Executes one unit of an approved plan test-first, edits only its `Files`
 │   └── research/            # Web research pipelines
 │       ├── research-medium.md # Delegating orchestrator: scouts, units, one selective audit
