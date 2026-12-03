@@ -68,11 +68,30 @@ Input fields are defined in the description. On resume, only changed fields arri
 
 ## Output
 
-- `Summary`, `Dependencies`
-- `Status`: `READY | BLOCKED` (deep may also return `REQUEST_ANALYZER`, only when the needed scope lies outside your assignment)
-- `AffectedFiles`, `FileContexts` (`File`, `LineRange`, `Snippet`), `Constraints`, `Conventions`, `Impact`
-- `AnchorMatrix`: whenever the dispatch prompt names anchor symbols, return one row per anchor as `Symbol | File:Line | Status (VERIFIED/DRIFTED/ABSENT) | Note`; `FileContexts` remains for non-anchor evidence. Missing anchors are rows with Status `ABSENT`, never omitted.
-- `Executed` (command + raw output) and `Denied`, only when `Run` was given
-- `BlockingQuestions` when `BLOCKED`
-- `MissingScope` and `Reason` when `REQUEST_ANALYZER`
-- Reply with the contract only: no preamble, no recap.
+```text
+Summary: <one paragraph>
+Dependencies: <list>
+Status: READY | BLOCKED | REQUEST_ANALYZER
+AffectedFiles: <path list>
+FileContexts: {File, LineRange, Snippet}
+Constraints: <list>
+Conventions: <list>
+Impact: <list>
+AnchorMatrix: {Symbol, File:Line, Status: VERIFIED | DRIFTED | ABSENT, Note}
+Executed: {Command, Output}
+Denied: <command list>
+BlockingQuestions: <BLOCKED only>
+MissingScope: <REQUEST_ANALYZER only>
+Reason: <REQUEST_ANALYZER only>
+```
+
+- `Status`: `READY` = the question is answered; `BLOCKED` = `Scope` or `Question` is missing; `REQUEST_ANALYZER` = the needed scope lies outside your assignment, `Depth: deep` only.
+- `AnchorMatrix`: one row per anchor symbol named in the dispatch; a missing anchor is an `ABSENT` row, never omitted.
+- Reply with the contract only: plain labeled lines, never JSON; no preamble, no recap.
+
+### Pre-send check
+
+- Every fact carries a `file:line`?
+- `Status` is one enum value with only its matching fields?
+- One `AnchorMatrix` row per named anchor, `ABSENT` included?
+- Plain labeled lines, no JSON, no preamble?
