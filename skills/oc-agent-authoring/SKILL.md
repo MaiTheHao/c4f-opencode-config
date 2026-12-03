@@ -25,7 +25,7 @@ Read `references/team-pipeline.md` before adding, renaming or auditing a tier in
    (delegating orchestrator), plan factory with escalation (master orchestrator). A tier
    that owns no distinct artifact does not exist.
 2. Subagents are function-based (analyze, edit, review, spec), never domain-based.
-3. An orchestrator never edits source and never reads source. Reading, search and verification go through subagents. Its only writable path is `local/agents/*` (enforced: permissions).
+3. An orchestrator never edits source and never reads source. Reading, search and verification go through subagents. Its only writable path is `local/agents/**` (enforced: permissions); artifacts follow `writing-plans/references/artifact-layout.md`.
 4. A subagent never uses `ask` (it cannot answer). Permissions are `allow` or `deny` only.
 5. Agent files never name a model or provider. Routing is by trigger through skill `oc-routing`. Each subagent `description` names its `Route: <trigger>`. Orchestrator frontmatter leaves `model` unset.
 6. Every dispatch payload is self-contained. Never write "changed fields only". Resume is an attempt, never a dependency.
@@ -149,7 +149,7 @@ OpenCode V2 uses `permissions`: an ordered list of `{ action, resource, effect }
 | `permission:` | `permissions:` |
 | `bash` | `shell` |
 | `task` | `subagent` |
-| `edit: { "*": deny, "./local/agents/*": allow }` | two rules: `{ action: edit, resource: '*', effect: deny }` then `{ action: edit, resource: 'local/agents/*', effect: allow }` |
+| `edit: { "*": deny, "./local/agents/**": allow }` | two rules: `{ action: edit, resource: '*', effect: deny }` then `{ action: edit, resource: 'local/agents/**', effect: allow }` |
 | `"*": ask` | `{ action: '*', resource: '*', effect: ask }` |
 | `subagent: { <name>: allow }` | `{ action: subagent, resource: '*', effect: deny }` then one `allow` rule per row |
 
@@ -174,7 +174,7 @@ Prose-only (no field backs it): read scope, Max Slots, skill breadth. Write thes
 - Every parent branch matches a subagent status.
 - Every enforced limit names its frontmatter field.
 - Permissions use `permissions`, `shell` and `subagent`; no `permission`, `bash`, `task` or nested effect map.
-- Orchestrator: no edit outside `local/agents/*`, no read tools.
+- Orchestrator: no edit outside `local/agents/**`, no read tools.
 - `Output` is last and ends with `Pre-send check` (3-5 yes/no items).
 - File is within its size cap.
 

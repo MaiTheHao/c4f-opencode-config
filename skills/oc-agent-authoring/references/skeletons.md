@@ -36,7 +36,7 @@ You own <what>. You never edit source and never read source.
 Load skill `oc-routing` before the first dispatch. Dispatch is invalid if the plan path is missing.
 
 ## Boundaries
-- Write only under `local/agents/*` (enforced: permissions).
+- Write only under `local/agents/**` (enforced: permissions), using the folder-per-work layout in `writing-plans/references/artifact-layout.md`.
 - Stop after <n> retries and report.
 
 ## Workflow

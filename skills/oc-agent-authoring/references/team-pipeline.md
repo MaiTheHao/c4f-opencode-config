@@ -17,7 +17,7 @@ file, never a pasted prompt.
 
 ## Handoff contract
 
-1. The planner finishes a plan, saves it under `local/agents/plans/` with `Status: APPROVED`,
+1. The planner finishes a plan, saves it under `local/agents/work/<work-id>/plans/` with `Status: APPROVED`,
    reports the path and stops.
 2. The builder opens that plan by path and starts at its wave step; it never re-authors an
    approved plan. A request that arrives without a plan goes back to the planner.

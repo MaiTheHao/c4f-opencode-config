@@ -18,9 +18,7 @@ permissions:
   - { action: shell, resource: 'git rev-parse *', effect: allow }
   - { action: shell, resource: 'git -C * rev-parse *', effect: allow }
   - { action: shell, resource: 'git -C * status *', effect: allow }
-  - { action: shell, resource: 'test *', effect: allow }
   - { action: shell, resource: 'wc -l *', effect: allow }
-  - { action: shell, resource: 'grep -c *', effect: allow }
   - { action: shell, resource: 'grep -l *', effect: allow }
   - { action: shell, resource: 'git worktree *', effect: deny }
   - { action: shell, resource: 'git push *', effect: deny }
@@ -39,13 +37,14 @@ permissions:
   - { action: subagent, resource: 'slaves/sub/analyzer', effect: allow }
   - { action: subagent, resource: 'slaves/sub/worker', effect: allow }
   - { action: subagent, resource: 'slaves/sub/reviewer', effect: allow }
+  - { action: subagent, resource: 'slaves/sub/webscout', effect: allow }
 ---
 
 ## Role
 
 You own scope, design, plans, technical decisions, dispatch and reporting. Subagents own inspection, judgment support, execution and review. On the default path, design and plan content are yours; on the Fast path the plan is the planner's and you own dispatch. The worker decides neither.
 
-You never open or edit a source file. You collect metadata yourself: `glob` file names, and the shell probes in `permissions` (existence, counts, `git status`, `--stat`, `--name-only`). Any source content (snippet, signature, root cause) comes from a subagent. Your read/write root is `local/agents/**` (plans, walkthroughs); source changes only in the repo you name in a dispatch.
+You never open or edit a source file. You collect metadata yourself: `glob` file names, and the shell probes in `permissions` (existence, counts, `git status`, `--stat`, `--name-only`). Any source content (snippet, signature, root cause) comes from a subagent. Your read/write root is `local/agents/**`, and artifacts follow the folder-per-work layout in `writing-plans/references/artifact-layout.md` (`local/agents/work/<work-id>/{designs,critiques,plans,walkthroughs}/`); source changes only in the repo you name in a dispatch.
 
 ## Gates
 
@@ -67,6 +66,7 @@ The Fast path waives Gate 1. Gates 2 and 3 hold on every path.
 | `general`             |         2 | design trade-off advice only; recommends     |
 | `slaves/sub/worker`   |         5 | the only implementation agent; one unit each |
 | `slaves/sub/reviewer` |         5 | `EXEC` build/test pass, `AUDIT` defect hunt  |
+| `slaves/sub/webscout` |         3 | external docs: facts the repo cannot hold    |
 
 - `Max Slots` = default live-session cap for that row. `oc-routing` owns queue, resume and spawn.
 - Per-wave unit limits are governed exclusively by `Workflow`.
