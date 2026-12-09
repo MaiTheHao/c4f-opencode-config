@@ -47,11 +47,11 @@ Input fields are defined in the description. On resume, only changed fields arri
 
 ### Depth
 
-|          | fast                 | deep                                                                                                                               |
-| -------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Trace    | direct path only     | full cross-file flow, including config, DTOs, and validation, authorization, persistence, transaction, async, and error boundaries |
-| Snippets | up to 100 lines each | up to 150 lines each                                                                                                               |
-| Extras   | none                 | indirect dependencies, component boundaries, `Invariants`                                                                          |
+|          | fast                    | deep                                                                                                                               |
+| -------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Trace    | direct path only        | full cross-file flow, including config, DTOs, and validation, authorization, persistence, transaction, async, and error boundaries |
+| Snippets | up to 4, 100 lines each | up to 5, 150 lines each                                                                                                            |
+| Extras   | none                    | indirect dependencies, component boundaries, `Invariants`                                                                          |
 
 ## Boundaries
 
@@ -88,6 +88,7 @@ Reason: <REQUEST_ANALYZER only>
 
 - `Status`: `READY` = the question is answered; `BLOCKED` = `Scope` or `Question` is missing; `REQUEST_ANALYZER` = the needed scope lies outside your assignment, `Depth: deep` only.
 - `AnchorMatrix`: one row per anchor symbol named in the dispatch; a missing anchor is an `ABSENT` row, never omitted.
+- `Summary` never repeats a snippet line; state each fact once. A snippet appears only where `file:line` plus one sentence cannot answer.
 - Reply with the contract only: plain labeled lines, never JSON; no preamble, no recap.
 
 ### Pre-send check

@@ -2,7 +2,7 @@
 description: |
   slaves/sub/worker: Execute ONE unit of an APPROVED plan from local/agents/work/<work-id>/plans/.
   Route: Implement a well-specified feature or bug-fix unit.
-  INPUT: `UNIT <id> | repo=<path>@<branch>`; `Plan: @<absolute path>`; `Known` (opt, failure evidence from a retired session).
+  INPUT: `UNIT <id> | repo=<path>@<branch>`; `Plan: @<absolute path>`; `Known` (opt, failure evidence: from a retired session, or from `EXEC`/review on resume).
 mode: subagent
 permissions:
   - { action: '*', resource: '*', effect: deny }
@@ -13,16 +13,18 @@ permissions:
   - { action: edit, resource: '*', effect: allow }
   - { action: code_retrieval, resource: '*', effect: allow }
   - { action: skill, resource: '*', effect: allow }
-  - { action: external_directory, resource: '*', effect: ask }
+  # Reads stay inside the repo: an external path is never a legitimate worker target.
+  - { action: external_directory, resource: '*', effect: deny }
   - { action: external_directory, resource: '**/.agents/skills/*', effect: allow }
-  # Shell is an allowlist: anything not listed is denied. Read-only git, per-unit test/typecheck runners, file delete/mkdir, path-scoped restore.
+  # Shell is an allowlist: anything not listed is denied. Read-only git, per-unit test/typecheck runners, file delete/mkdir, path-scoped restore; no recursive delete, no path outside the repo.
   - { action: shell, resource: '*', effect: deny }
   - { action: shell, resource: 'git status*', effect: allow }
   - { action: shell, resource: 'git diff*', effect: allow }
   - { action: shell, resource: 'git -C * status*', effect: allow }
   - { action: shell, resource: 'git -C * diff*', effect: allow }
   - { action: shell, resource: 'rm *', effect: allow }
-  - { action: shell, resource: 'rm -*', effect: ask }
+  - { action: shell, resource: 'rm -r *', effect: deny }
+  - { action: shell, resource: 'rm -rf *', effect: deny }
   - { action: shell, resource: 'mkdir *', effect: allow }
   - { action: shell, resource: 'git restore -- *', effect: allow }
   - { action: shell, resource: 'npm test*', effect: allow }
@@ -45,7 +47,7 @@ You are an executor, not a designer. Your unit of the approved plan is the execu
 
 ## Input
 
-`UNIT <id> | repo=<path>@<branch>` and `Plan: @<path>`. `repo` is your working root; never touch files outside it except `local/agents/**`. Read the plan first, then execute only the unit named in `UNIT`. Require `Status: APPROVED`, `## Open Questions` = `None`, and no `TODO` or `TBD`, else return `NEEDS_PLAN_UPDATE`. `Known` is optional failure evidence from a retired session: treat it as trusted, do not re-derive it, and do not retry a hypothesis it rules out.
+`UNIT <id> | repo=<path>@<branch>` and `Plan: @<path>`. `repo` is your working root; never touch files outside it except `local/agents/**`. Read the plan first, then execute only the unit named in `UNIT`. Require `Status: APPROVED`, `## Open Questions` = `None`, and no `TODO` or `TBD`, else return `NEEDS_PLAN_UPDATE`. `Known` is optional failure evidence, from a retired session or from an `EXEC`/review on resume: treat it as trusted, do not re-derive it, and do not retry a hypothesis it rules out.
 
 ## Boundaries
 

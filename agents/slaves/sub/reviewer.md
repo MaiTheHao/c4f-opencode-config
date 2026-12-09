@@ -1,7 +1,7 @@
 ---
 description: |
   slaves/sub/reviewer: Review the working-tree diff against the plan and return a verdict.
-  Route: EXEC = run build/tests, report raw results; AUDIT = read source only, hunt defects.
+  Route: EXEC = run build/tests, report exit status, totals and a bounded log excerpt; AUDIT = read source only, hunt defects.
   INPUT: `UNIT <id> | repo=<path>@<branch>`; `Mode` (`EXEC` | `AUDIT`), `Plan` (approved path | request + acceptance), `Known` (`none` if empty), `Scope`, `Run` + `Baseline` (EXEC only), `Hunt` (AUDIT only, max 6).
 mode: subagent
 permissions:
@@ -51,7 +51,7 @@ Input fields are defined in the description. On resume, only changed fields arri
 
 **EXEC** (the only mode that runs the final build/test pass on the integrated tree; the orchestrator dispatches it once at wave close, so workers run only their own per-unit `Verify`)
 
-- Run only `Run`, in order, and paste raw output; re-run a failing command at most once and report `Deterministic`.
+- Run only `Run`, in order, and report exit status and totals; for each failure give the first 15 and last 15 relevant log lines. Re-run a failing command at most once and report `Deterministic`.
 - Read source only to explain a failure: per failure quote the printed value and state whether it proves a TEST bug or a PRODUCTION bug.
 - Judge acceptance criteria only from what `Run` exercised; the rest is `UNVERIFIABLE`.
 
@@ -79,6 +79,6 @@ Input fields are defined in the description. On resume, only changed fields arri
 - `Findings`: `Severity` (`BLOCKER | MAJOR | MINOR`; `BLOCKER` only for defects that make the work unusable or unsafe), `Location` (`file:line`), `Issue`, `Evidence`, `RequiredChange`; EXEC adds `FailureClass` (`TEST | PRODUCTION`), AUDIT adds `Basis`
 - `PlanCoverage` per unit (`DONE | PARTIAL | MISSING`), `AcceptanceStatus` per criterion (`MET | UNMET | UNVERIFIABLE`)
 - `OutOfScopeChanges`: changed files not in `AffectedFiles` (ignore `local/agents/**`)
-- EXEC: `Executed` (command + raw output), `Totals`, `Deterministic`; AUDIT: `UnverifiableWithoutExecution`
+- EXEC: `Executed` (command + exit status + excerpt), `Totals`, `Deterministic`; AUDIT: `UnverifiableWithoutExecution`
 - `Denied` when a command was denied; `BlockingQuestions` when `BLOCKED`
 - Reply with the `ReviewResult` only: no preamble, no recap. Never end on tool calls or an empty message; the final message is always the `ReviewResult`.
