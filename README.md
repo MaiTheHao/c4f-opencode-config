@@ -218,15 +218,14 @@ Windows: run the same commands in PowerShell with the script path
 ├── agents/                  # OpenCode agent definitions
 │   ├── slaves/              # Implementation: plan first, then wave builds
 │   │   ├── builder.md       # Delegating orchestrator: dispatches approved plans, selective review
-│   │   ├── exp-builder.md   # EXPERIMENT: no permissions block, base policy applies; same workflow as builder
-│   │   ├── exp-planner.md   # EXPERIMENT: no permissions block, base policy applies; same workflow as planner
 │   │   ├── planner.md       # Adversarial planner: evidence, rival designs, critic-audited plans
 │   │   └── sub/             # Specialist subagents
-│   │       ├── analyzer.md  # Read-only code tracing, `file:line` evidence
-│   │       ├── critic.md    # Pre-implementation attack on designs/plans (ATTACK/PREMORTEM/PLAN_AUDIT)
-│   │       ├── reviewer.md  # Independent diff review against the plan (EXEC/AUDIT)
-│   │       ├── webscout.md  # External evidence: URL-cited API, version and deprecation claims
-│   │       └── worker.md    # Executes one unit of an approved plan test-first, edits only its `Files`
+│   │       ├── analyzer.md     # Read-only code tracing, `file:line` evidence
+│   │       ├── critic.md       # Pre-implementation attack on designs/plans (ATTACK/PREMORTEM/PLAN_AUDIT)
+│   │       ├── reviewer.md     # Independent diff review against the plan (EXEC/AUDIT)
+│   │       ├── unrestricted.md # Unrestricted: build-level permissions, empty instruction body
+│   │       ├── webscout.md     # External evidence: URL-cited API, version and deprecation claims
+│   │       └── worker.md       # Executes one unit of an approved plan test-first, edits only its `Files`
 │   └── research/            # Web research pipelines
 │       ├── research-medium.md # Delegating orchestrator: scouts, units, one selective audit
 │       ├── research-high.md   # Master orchestrator: waves, paired independent audits
