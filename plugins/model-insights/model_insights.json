@@ -4,44 +4,37 @@
     {
       "id": "muse-spark-1.3-contributor",
       "costTier": 1,
-      "triggers": [
-        "exploration",
-        "map-structure",
-        "simple-features",
-        "bug-fix",
-        "bulk-edit",
-        "refactor",
-        "tests",
-        "docs",
-        "build-deploy"
-      ]
+      "triggers": ["exploration", "map-structure", "boilerplate", "simple-features", "simple-bug-fix", "bulk-edit", "routine-refactor", "unit-tests", "quick-docs", "lint-format", "build-deploy"]
     },
     {
       "id": "deepseek-v4.1-flash",
       "costTier": 2,
       "triggers": [
         "complex-features",
-        "architecture",
+        "system-architecture",
         "root-cause-analysis",
+        "hard-debugging",
+        "concurrency-race-conditions",
+        "performance-optimization",
+        "algorithm-design",
+        "legacy-migration",
         "deep-research",
-        "reasoning",
+        "multi-step-reasoning",
         "decision-support",
-        "security-logic"
+        "edge-case-handling",
+        "ambiguous-requirements",
+        "unassigned-fallback"
       ]
     },
     {
       "id": "glm-5.3-flash",
       "costTier": 4,
-      "triggers": [
-        "security-review",
-        "vulnerability-audit",
-        "static-audit",
-        "compliance",
-        "architecture-review",
-        "impact-assessment",
-        "code-review",
-        "supply-chain"
-      ]
+      "triggers": ["security-review", "vulnerability-audit", "static-audit", "compliance", "architecture-review", "breaking-change-impact", "critical-code-review", "supply-chain"]
+    },
+    {
+      "id": "mimo-v2.6-flash",
+      "costTier": 5,
+      "triggers": ["massive-context-1m", "full-repo-ingestion", "massive-log-forensics", "exhaustive-spec-synthesis", "offline-batch-analysis"]
     }
   ]
 }
