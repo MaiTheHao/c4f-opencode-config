@@ -1,11 +1,13 @@
 ---
 name: c4f-update
-description: "Bootstrap and update for the two C4F config repositories (~/.config/opencode from c4f-opencode-config, ~/.agents/skills from c4f-agent-skills). Use this whenever the user asks to install, set up, initialize, bootstrap or configure OpenCode on a machine, to update, refresh, pull, sync or version-check the config repo or the skills repo, to find out whether they are behind, when an update hits a conflict or an 'untracked working tree files would be overwritten' abort, or when they ask why agents, skills or plugins changed after a pull. `install` clones what is missing, fast-forwards what is behind, installs plugin dependencies and seeds opencode.jsonc, so a fresh harness becomes usable in one command. Prefer scripts/c4f_update.py over hand-written git sequences."
+description: "Bootstrap and update the two C4F config repos: ~/.config/opencode (c4f-opencode-config) and ~/.agents/skills (c4f-agent-skills). Use to install or configure OpenCode, update or sync either repo, check whether it is behind, unblock an update, or explain changes after a pull."
 ---
 
 # c4f-update
 
 Two commands, one script. `install` is idempotent: it is both the first-run bootstrap and the everyday update, so the same command works on an empty machine, a half-installed one and a healthy one.
+
+**Bootstrap check.** The script ships inside the config repo. When `~/.config/opencode/skills/c4f-update/scripts/c4f_update.py` is missing, clone first — `git clone https://github.com/MaiTheHao/c4f-opencode-config.git ~/.config/opencode` — then run the command below.
 
 ## Targets
 
@@ -14,7 +16,7 @@ Two commands, one script. `install` is idempotent: it is both the first-run boot
 | `c4f-opencode-config` | `main` | `~/.config/opencode` | `%USERPROFILE%\.config\opencode` (fallback `%APPDATA%\opencode`) | `https://github.com/MaiTheHao/c4f-opencode-config.git` | `master` |
 | `c4f-agent-skills` | `skills` | `~/.agents/skills` | `%USERPROFILE%\.agents\skills` | `https://github.com/MaiTheHao/c4f-agent-skills.git` | `master` |
 
-`--only main|skills` limits `install` to one repo. `--repo PATH` (repeatable, global) targets another clone and skips the expected-origin/branch checks.
+`--repo PATH` (repeatable, global) targets another clone and skips the expected-origin/branch checks.
 
 ## What install does, per repo
 
@@ -23,28 +25,31 @@ Two commands, one script. `install` is idempotent: it is both the first-run boot
 | Path missing or empty | `git clone` (creates parent dirs) |
 | Path is a git repo | `pull --ff-only` when clean and behind, otherwise report and leave the tree untouched |
 | Path is not a git repo and not empty | **Refuse.** Nothing is moved, renamed or deleted; print the one manual step |
-| Deps | `npm install` when `package.json` exists and `node_modules` is missing (`--no-deps` skips) |
+| Deps | `npm install` when `package.json` exists and `node_modules` is missing (`--no-deps` skips; an existing `node_modules` is never touched) |
 | Config | Create `opencode.jsonc` (`$schema`, `experimental.subagent_depth: 2`) **only when absent**; an existing file is never rewritten (`--no-config` skips) |
 | Advisory cache | Drop the entries of the repos this run cloned or pulled from `$XDG_CACHE_HOME/opencode/c4f-update-state.json`, so the next session is not told they are behind |
 
 Repos are handled independently: a blocked `main` does not stop `skills` from being installed.
 
-The advisory cache is best-effort. Repos this run did not touch keep their entries, and a missing,
-unreadable or foreign-shaped file is left alone (the plugin ignores or re-probes it on its own). A
-running OpenCode server keeps its in-memory copy until it restarts, so the drop applies from the next
-start; an unchanged install prints no cache line.
+The advisory cache is best-effort: entries of repos this run did not touch are left alone, and the drop applies from the next server start.
 
 ## Contract
 
-- **Never** run `git reset --hard`, `git checkout -- .`, `git clean`, a blind `git stash --include-untracked`, or a wholesale `--ours`/`--theirs` conflict resolution in these repos. The script never does; do not add it.
+Priority when two rules disagree: this Contract > an explicit user request > the Workflow defaults.
+
+| Forbidden in these repos | Why |
+|---|---|
+| `git reset --hard`, `git checkout -- .`, `git clean`, blind `git stash --include-untracked`, wholesale `--ours`/`--theirs` | Discards user work the script cannot restore |
+| Overwriting `opencode.jsonc`, `cli.json`, `service.json`, `local/`, an existing `node_modules`, tracked `plugins/model-insights/*.json` | Runtime state and credentials, not repo content |
+| Editing agent, skill or plugin files during an install/update | Upstream content is reported as drift, not repaired |
+
 - **Fast-forward only.** Dirty, diverged, untracked-clash and in-progress states are user decisions: `references/manual-update.md`.
-- **Never overwrite** an existing `opencode.jsonc`, `cli.json`, `service.json`, `local/`, `node_modules` or the tracked `plugins/model-insights/*.json`. Those are runtime state and credentials, not repo content.
-- **Never edit agent, skill or plugin files during an install/update.** Upstream content is reported as drift, not repaired.
+- The script never stages, commits or pushes; do not add it. Preserving local commits is the manual flow.
 
 ## Workflow
 
 1. **Install** — `python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py install`. Add `--only main` or `--only skills` when the user asks for one repo. On a machine with no clone this must be the first command.
-2. **Read the output before reporting.** Each repo prints one block: `clone` / `update` / `state`, then `deps`, `config`, `local`.
+2. **Read the output before reporting.** Each repo prints one block: `clone` / `update` / `state`, then `deps`, `config`, `local`. Report a run as successful only when its exit code is `0`; anything else is a verdict to report, never to smooth over.
 3. **Report and stop.** Do not re-run `status` afterwards: `install` already printed the resulting state.
 
 Use `status` only when the user asks a read-only question ("am I behind?"). Report like this:
@@ -57,6 +62,12 @@ Use `status` only when the user asks a read-only question ("am I behind?"). Repo
 
 Local-only: `cli.json` / `service.json` are credentials, created by the OpenCode CLI.
 ```
+
+A blocked or fatal repo gets its verdict and one next move, never a success table:
+
+| Repo | Verdict | Exit | Next move |
+|---|---|---|---|
+| `~/.agents/skills` | `dirty` | 11 | commit or stash tracked edits, then `install` |
 
 ## Verdicts (`status`)
 
@@ -73,19 +84,18 @@ Local-only: `cli.json` / `service.json` are credentials, created by the OpenCode
 | `in-progress`, `detached-head` | 20 | Finish/abort the merge/rebase, or check out the branch |
 | `not-a-repo` | 20 | Path missing or not a git work tree |
 
-Exit codes: `0` done, `10` update available (status only), `11` human decision required (manual flow or deps failed), `20` fatal precondition.
-
 ## Flags
 
 | Command | Flags |
 |---|---|
-| `install` | `--only both\|main\|skills`, `--no-deps`, `--no-config` |
+| `install` | `--only both\|main\|skills` (default `both`), `--no-deps`, `--no-config` |
 | `status` | `--json` (machine-readable), `--no-fetch` (offline) |
 
 `--repo PATH` is global: place it before the command (`… --repo /path/to/clone install`).
 
 ## Notes
 
-- The first `install` on a fresh clone runs `npm install`; give the tool call a generous timeout (5-10 minutes) instead of killing it. Re-running `install` resumes nothing already done.
+- The first `install` on a fresh clone runs `npm install`; give the tool call a generous timeout (5-10 minutes) instead of killing it. Re-running `install` skips what is already done, so after a timeout simply run it again.
 - Windows: run the same `python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py …` commands in PowerShell. There is no separate PowerShell wrapper.
-- The script never stages, commits or pushes. Preserving local commits is the manual flow.
+
+**Final reminder:** fast-forward only — never `reset --hard`, `checkout -- .` or `clean` in these repos; report the drift, do not repair it.
