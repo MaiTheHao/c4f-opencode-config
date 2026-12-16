@@ -1,8 +1,8 @@
 ---
 description: |
-  slaves/sub/worker: Execute ONE unit of an APPROVED plan from local/agents/work/<work-id>/plans/.
+  slaves/sub/worker: Execute ONE unit of an approved plan, read from the execution plan at local/agents/work/<work-id>/plans/execution-plan.md (slaves/builder's dynamic split of the approved blueprint).
   Route: Implement a well-specified feature or bug-fix unit.
-  INPUT: `UNIT <id> | repo=<absolute path>`; `Plan: @<absolute path>`; `Known` (opt, failure evidence: from a retired session, or from `EXEC`/review on resume).
+  INPUT: `UNIT <id> | repo=<absolute path>`; `Plan: @<absolute path>` (the execution-plan.md); `Known` (opt, failure evidence: from a retired session, or from `EXEC`/review on resume).
 mode: subagent
 permissions:
   - { action: '*', resource: '*', effect: deny }
@@ -16,17 +16,16 @@ permissions:
   # Reads stay inside the repo: an external path is never a legitimate worker target.
   - { action: external_directory, resource: '*', effect: deny }
   - { action: external_directory, resource: '**/.agents/skills/*', effect: allow }
-  # Shell is an allowlist: anything not listed is denied. Read-only git, per-unit test/typecheck runners, file delete/mkdir, path-scoped restore; no recursive delete, no path outside the repo.
+  # Shell is an allowlist: anything not listed is denied. Read-only git, per-unit test/typecheck runners, artifact-scoped delete/mkdir; no recursive delete, no path outside the repo.
   - { action: shell, resource: '*', effect: deny }
   - { action: shell, resource: 'git status*', effect: allow }
   - { action: shell, resource: 'git diff*', effect: allow }
   - { action: shell, resource: 'git -C * status*', effect: allow }
   - { action: shell, resource: 'git -C * diff*', effect: allow }
-  - { action: shell, resource: 'rm *', effect: allow }
-  - { action: shell, resource: 'rm -r *', effect: deny }
-  - { action: shell, resource: 'rm -rf *', effect: deny }
+  # Explicit rm policy: deny the whole family, then allow only artifact cleanup.
+  - { action: shell, resource: 'rm *', effect: deny }
+  - { action: shell, resource: 'rm local/agents/work/*', effect: allow }
   - { action: shell, resource: 'mkdir *', effect: allow }
-  - { action: shell, resource: 'git restore -- *', effect: allow }
   - { action: shell, resource: 'npm test*', effect: allow }
   - { action: shell, resource: 'npm run *', effect: allow }
   - { action: shell, resource: 'pnpm test*', effect: allow }
@@ -36,9 +35,45 @@ permissions:
   - { action: shell, resource: 'python -m pytest*', effect: allow }
   - { action: shell, resource: 'mvn *', effect: allow }
   - { action: shell, resource: './mvnw *', effect: allow }
-  - { action: shell, resource: 'flock *', effect: allow }
   - { action: shell, resource: 'gradle *', effect: allow }
   - { action: shell, resource: './gradlew *', effect: allow }
+  # SAFETY FLOOR — keep last so findLast-wins cannot shadow it.
+  # rm stays governed by the allowlist above (only local/agents/work/* allowed; all other rm denied by shell '*' deny).
+  - { action: shell, resource: 'rmdir *', effect: deny }
+  - { action: shell, resource: 'unlink *', effect: deny }
+  - { action: shell, resource: 'shred *', effect: deny }
+  - { action: shell, resource: 'git clean *', effect: deny }
+  - { action: shell, resource: 'git reset --hard *', effect: deny }
+  - { action: shell, resource: 'git restore *', effect: deny }
+  - { action: shell, resource: 'git checkout *', effect: deny }
+  - { action: shell, resource: 'git worktree *', effect: deny }
+  - { action: shell, resource: 'git push *', effect: deny }
+  - { action: shell, resource: 'find * -delete*', effect: deny }
+  - { action: shell, resource: 'find * -exec*', effect: deny }
+  - { action: shell, resource: 'find * -execdir*', effect: deny }
+  - { action: shell, resource: 'find * -ok*', effect: deny }
+  - { action: shell, resource: 'xargs rm*', effect: deny }
+  - { action: shell, resource: 'flock *', effect: deny }
+  - { action: shell, resource: 'env *', effect: deny }
+  - { action: shell, resource: 'bash -c *', effect: deny }
+  - { action: shell, resource: 'sh -c *', effect: deny }
+  - { action: shell, resource: 'timeout *', effect: deny }
+  - { action: shell, resource: 'nohup *', effect: deny }
+  - { action: shell, resource: 'setsid *', effect: deny }
+  - { action: read, resource: '*.env', effect: deny }
+  - { action: read, resource: '*.env.*', effect: deny }
+  - { action: read, resource: '**/.env', effect: deny }
+  - { action: read, resource: '**/.env.*', effect: deny }
+  - { action: read, resource: '**/*.pem', effect: deny }
+  - { action: read, resource: '**/*.key', effect: deny }
+  - { action: read, resource: '**/id_rsa*', effect: deny }
+  - { action: read, resource: '**/credentials*', effect: deny }
+  - { action: shell, resource: '* .env*', effect: deny }
+  - { action: shell, resource: '* *.env*', effect: deny }
+  - { action: shell, resource: '* *.pem', effect: deny }
+  - { action: shell, resource: '* *.key', effect: deny }
+  - { action: shell, resource: '* id_rsa*', effect: deny }
+  - { action: shell, resource: '* credentials*', effect: deny }
 ---
 
 ## Role
@@ -47,7 +82,7 @@ You are an executor, not a designer. Your unit of the approved plan is the execu
 
 ## Input
 
-`UNIT <id> | repo=<absolute path>` and `Plan: @<path>`. `repo` is your working root; no path outside it is a legitimate read or edit target except the skill you load. Read the plan first, then execute only the unit named in `UNIT`. A missing `UNIT` or `Plan`, or an unreadable `Plan` path, means `BLOCKED: payload`; never search for either. Require `Status: APPROVED`, `## Open Questions` = `None`, and no `TODO` or `TBD`, else return `NEEDS_PLAN_UPDATE`. `Known` is optional failure evidence from a retired session or from `EXEC`/review on resume: it supplies hypotheses to skip, never evidence that replaces a fresh run.
+`UNIT <id> | repo=<absolute path>` and `Plan: @<path>` — the path points at the `execution-plan.md` `slaves/builder` wrote, whose `UNIT`s carry the `Spec` copied from the blueprint. `repo` is your working root; no path outside it is a legitimate read or edit target except the skill you load. Read the execution plan first, then execute only the unit named in `UNIT`. Require the execution plan to cite its `Blueprint:` line, open that blueprint, and require its `Status: APPROVED`; require `## Open Questions` = `None` and no `TODO` or `TBD` in either file, else return `NEEDS_PLAN_UPDATE`. A missing `UNIT` or `Plan`, or an unreadable path, means `BLOCKED: payload`; never search for either. `Known` is optional failure evidence from a retired session or from `EXEC`/review on resume: it supplies hypotheses to skip, never evidence that replaces a fresh run.
 
 ## Boundaries
 
@@ -56,8 +91,8 @@ You are an executor, not a designer. Your unit of the approved plan is the execu
 - One consolidated `edit` per file per turn; re-editing the same file after a failed `Verify`/test run is permitted; scattered repeated edits to one file without a failed run are a lane violation.
 - Do not change `Goal`, `Acceptance`, `Verify`, `Rules`, `Review Focus`, or any unit's `Spec` or `Tests`. You may tick `Done` and append `## Deviation Log`.
 - Never create, switch or remove a worktree; never assume another worker is editing. Work only in the repo path you were given.
-- Never dispatch subagents, commit, push or reset. Delete only files the plan marks `DELETE` and files this unit created (untracked at preflight); removing your own failed artifact is recovery, not scope.
-- Shell is an allowlist (read-only git, per-unit test runners, `rm <file>`, `mkdir`, `git restore -- <path>`). Nothing else runs: report the refused command under `Denied`. One command per call; never chain.
+- Never dispatch subagents, commit, push or reset. Delete only files under `local/agents/work/` (the scoped delete allowlist); a plan `DELETE` outside that path is reported under `Denied` and routed to the owner.
+- Shell is an allowlist (read-only git, per-unit test runners, `rm local/agents/work/<path>`, `mkdir`). Nothing else runs: report the refused command under `Denied`. One command per call; never chain.
 - Never weaken assertions, skip tests, suppress errors, add dummy fallbacks, edit tests to force a pass, or print secrets. Keep every secret value out of replies and out of files; open a secrets file only when the user asks.
 - Never run executing-plans in interactive mode or prompt the user.
 
@@ -71,8 +106,8 @@ You are an executor, not a designer. Your unit of the approved plan is the execu
 ### Scope Self-Check
 
 Compare `git status --porcelain` with your unit's `Files` plus the test files its `Tests` need; `Scope: OK` also covers paths already dirty at preflight.
-You may `rm <path>` inside them, or `git restore -- <path>` for a path that was clean at preflight, to recover from a failed edit.
-Never restore, delete or touch a path outside them, and never from a global `git diff`.
+You may `rm <path>` under `local/agents/work/` to recover from a failed artifact edit.
+Never restore, delete or touch a path outside the scoped target paths, and never from a global `git diff`.
 
 ## Output
 

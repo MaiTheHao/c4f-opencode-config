@@ -10,6 +10,7 @@ permissions:
   - { action: subagent, resource: '*', effect: deny }
   - { action: websearch, resource: '*', effect: allow }
   - { action: webfetch, resource: '*', effect: allow }
+  # SAFETY FLOOR — no read/edit/shell tool is exposed; the leading '*' deny covers secrets and destructive actions.
 ---
 
 ## Role

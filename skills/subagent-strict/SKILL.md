@@ -1,11 +1,9 @@
 ---
-name: oc-routing
-description: "Use before any OpenCode subagent dispatch or resume. Reuse the latest `sessionID`, set `model` from `model_insights`, respect the caller's Max Slots, and write the dispatch ledger. Parallelism, batching and review pairing belong to the calling agent file."
-metadata:
-  version: 26
+name: subagent-strict
+description: "Strict, stateful subagent orchestration for complex or high-stakes workflows. Enforces slot caps, exact session resumption, cross-family auditing, fail-fast gates, and a dispatch ledger."
 ---
 
-# oc-routing
+# subagent-strict
 
 **Objective.** Every dispatch lands in the session that already carries the work, on a model and variant that match the work's difficulty, inside the caller's slots and authority — and the ledger proves it from the runtime's own return values.
 
@@ -20,6 +18,7 @@ This skill owns session identity, model choice, variant choice, authority and th
 
 ## 1. Model and variant
 
+- **Dispatch shape.** A dispatch without `model`, or with a model that omits its provider (no `/`), is invalid; never send it. If no route can be applied, stop with `BLOCKED`.
 - **Order.** Call `model_insights` (`action="list"`). Keep returned, available models whose triggers fit the task — the tool calls triggers guidance, this file treats a match as required. Keep only models that return the variant you need, since a cheap model without it loses to a pricier one that has it. Among those survivors take the cheapest `costTier`; a tie goes to the provider configured in this deployment, then the session provider. The tool returns no price field, so price is never a tie-breaker.
 - **Variant by difficulty.** Routine work — a bounded edit, a summary, a lookup — starts at the lowest returned variant. Hard work — root-cause diagnosis, an ambiguous or cross-cutting design, a security-relevant change — starts one variant above the lowest. Escalate further on "high accuracy", "critical", "production", "security-grade", a failed lane, or a condition in the subagent description. Resume keeps its variant; none returned = omit. `Model unavailable`: retry the next returned variant before any model change.
 - **Family.** `critic` and every audit lane must differ in family from every producer; none = `BLOCKED`. `reviewer` may share a family: run it and name the shared family in the report or, when no report is emitted, in the one-line note.
@@ -37,7 +36,7 @@ This skill owns session identity, model choice, variant choice, authority and th
 
 ## 3. Pick the session (first match)
 
-1. A lane of this agent owns this key and is idle: **RESUME** with `sessionID`.
+1. A lane of this agent owns this key and is idle: **RESUME** with `sessionID`. Exception: if the calling instruction requires a fresh session for a new verdict round, **SPAWN** under reason **d** instead.
 2. Its lane is running: hold the dispatch, and work another unit. Never join a running child.
 3. No lane for this key: **SPAWN**, only when one holds: **a** the caller opens a session for this item; **b** a required model or variant change; **c** contaminated context; **d** independent audit; **e** a retired-lane replacement.
 4. An idle lane holds another key and the caller runs both items at once: **SPAWN** under reason a. Never re-key an existing lane.
