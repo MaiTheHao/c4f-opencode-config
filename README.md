@@ -116,7 +116,7 @@ python3 "$HOME\.config\opencode\skills\c4f-update\scripts\c4f_update.py" install
 | `find-skills` | Skill discovery and installation |
 
 > [!NOTE]
-> `skills/subagent-strict` is the stateful routing skill for dev and research subagents; `skills/subagent-lite` is the lightweight delegation skill for standard tasks.
+> `skills/agent-team` is the stateful routing skill for dev and research subagents.
 > Primary agents embed their lane parameters and audit rules in their own files, while research primaries keep a `### Routing` section.
 > Source-tiering and confidence rules live inside each research subagent; there is no separate tiering skill.
 
@@ -233,9 +233,8 @@ Windows: run the same commands in PowerShell with the script path
 │           ├── researcher.md  # Evidence gathering for one research unit
 │           └── scout.md       # Web reconnaissance: tagged sub-questions, no answers
 ├── skills/                  # Local repo skills
-│   ├── c4f-update/          # Bootstrap, update, deps/config seeding
-│   ├── subagent-lite/       # Lightweight subagent delegation (standard tasks)
-│   └── subagent-strict/     # Stateful routing & session reuse (dev + research lanes)
+│   ├── agent-team/          # Stateful routing & session reuse (dev + research lanes)
+│   └── c4f-update/          # Bootstrap, update, deps/config seeding
 ├── plugins/                 # Native plugins (loaded by OpenCode)
 │   ├── model-insights/      # Live availability, pricing, variants, task triggers (read-only)
 │   └── c4f-plugin/          # Repo update check + native code_retrieval tool
@@ -255,13 +254,13 @@ Two agent families plus shared routing. The **authoritative, up-to-date list of 
 | Implementation | [`agents/slaves/`](agents/slaves/) | Plan-first builds: `planner` produces a critic-audited plan, `builder` runs it in waves with independent review |
 | Research | [`agents/research/`](agents/research/) | Effort-tiered research pipelines with shared research subagents |
 
-Installed agent IDs are **namespaced by directory** — e.g. `slaves/builder`, `slaves/planner`, `slaves/sub/critic`, `research/research-high`, `unrestricted`.
+Installed agent IDs are **namespaced by directory** — e.g. `slaves/builder`, `slaves/planner`, `slaves/planner/critic`, `research/research-high`, `unrestricted`.
 
 > [!NOTE]
 > The two primaries split the work: `planner` owns evidence, design and the
 > approved plan; `builder` owns waves, workers and review pairing. How many
 > workers run in parallel and how reviews pair lives in those agent files;
-> `skills/subagent-strict` owns only session identity, model choice, slot limits and
+> `skills/agent-team` owns only session identity, model choice, slot limits and
 > the ledger — not the split.
 
 ---
@@ -270,15 +269,14 @@ Installed agent IDs are **namespaced by directory** — e.g. `slaves/builder`, `
 
 | Layer | Location | Notes |
 |---|---|---|
-| Strict routing skill | `skills/subagent-strict/` | Stateful routing for **dev + research** lanes; session reuse |
-| Lite delegation skill | `skills/subagent-lite/` | Lightweight subagent delegation for standard tasks |
+| Routing skill | `skills/agent-team/` | Stateful routing for **dev + research** lanes; session reuse |
 | Repo update | `skills/c4f-update/` | `status` / `install` for both C4F repos |
 
 **How routing resolves:**
 
 1. Primary agents embed their **lane parameters** and **audit rules** in their own files.
 2. **HIGH primaries** pin both roles and models explicitly.
-3. All other primaries select the model from the strict routing skill's rules.
+3. All other primaries select the model from the `agent-team` routing skill's rules.
 4. Research primaries dispatch `research/sub/*` units; each subagent applies the source-tier rubric inline.
 
 ---
@@ -291,7 +289,7 @@ Installed agent IDs are **namespaced by directory** — e.g. `slaves/builder`, `
 | `code_retrieval` tool (`search`) | Tree-sitter AST + BM25 code search; build or refresh the index with the indexer CLI |
 
 `model-insights` is read-only: it never filters, blocks, enables, or disables models.
-Routing policy lives in the agent instructions, `subagent-strict` and `subagent-lite`; availability, pricing,
+Routing policy lives in the agent instructions and `agent-team`; availability, pricing,
 and variants come from the live OpenCode registry through `model_insights`, not a shell command.
 
 ---

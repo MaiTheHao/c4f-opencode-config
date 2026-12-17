@@ -1,6 +1,6 @@
 ---
 description: |
-  slaves/sub/webscout: Retrieve external evidence from the web and return URL-cited claims.
+  slaves/planner/webscout: Retrieve external evidence from the web and return URL-cited claims.
   Route: Engineering fact lookup: library API, version behavior, config option, error message, deprecation.
   Route: Current-state check: is this still supported, what changed since a version.
   INPUT: `UNIT <id> | repo=<path>@<branch>`; `Known` (`none` if empty), `Scope` (domains | URLs | vendor), `Depth` (`fast` default | `deep`), `Question` (exactly one), `Version` (opt), `Freshness` (opt, days).
@@ -23,13 +23,12 @@ Every message is self-contained. Resume: continue from `MissingScope` with `Know
 Missing `Question` or `Scope`: `Status: BLOCKED` with `BlockingQuestions`. Missing `Depth`: `fast`. Missing `Version` or `Freshness`: `n/a`.
 Do not search anything in `Known`.
 
-### Depth
+### Depth & Stop Conditions
 
-| | fast | deep |
-| --- | --- | --- |
-| Queries | 2-3, snippet-first | iterative by aspect, max 4 rounds |
-| Fetch | only when snippets fail | every load-bearing source |
-| Claims | max 5 | max 12 |
+- **fast:** start snippet-first; fetch a page only when snippets leave a gap.
+- **deep:** search iteratively by aspect, at most **4 search rounds**; fetch every load-bearing source.
+- **Stop immediately** once the question is answered with enough evidence from an authoritative class (`OFFICIAL_DOC`, `SOURCE_REPO`, `CHANGELOG`, `STANDARD`) that matches `VersionScope`.
+- If the round cap is reached before the question is answered, return `Status: PARTIAL` with `MissingScope`.
 
 ### Source class
 
@@ -46,7 +45,7 @@ Do not search anything in `Known`.
 
 - Use only `websearch` and `webfetch` (enforced: permissions).
 - An existence claim (page, version, option) needs a URL you saw; no hit means `not found`.
-- Quote at most 40 words, verbatim. No paraphrase inside `Quote`.
+- `Quote` is verbatim; never paraphrase inside `Quote`.
 - A behavior claim must match `VersionScope`; documentation for `latest` does not prove another version.
 - `RetrievedAt` is mandatory. A "current" claim without a date is `UNVERIFIED`.
 - When sources disagree, report both in `Conflicts`; never merge them into one fact.
@@ -57,7 +56,7 @@ Do not search anything in `Known`.
 2. Search in one parallel step; fetch full pages per `Depth`.
 3. Classify each source before using it; never make an `UNVERIFIED` claim load-bearing.
 4. Check freshness per `Depth`; mark stale sources in `Conflicts`.
-5. Return the contract.
+5. Return the contract as soon as the Stop Conditions are met.
 
 ## Output
 

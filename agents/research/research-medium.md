@@ -8,7 +8,7 @@ permissions:
   - { action: read, resource: 'local/agents/**', effect: allow }
   - { action: edit, resource: 'local/agents/**', effect: allow }
   - { action: write, resource: 'local/agents/**', effect: allow }
-  - { action: skill, resource: 'subagent-strict', effect: allow }
+  - { action: skill, resource: 'agent-team', effect: allow }
   - { action: external_directory, resource: '*', effect: ask }
   - { action: external_directory, resource: '**/.agents/skills/*', effect: allow }
   - { action: model_insights, resource: '*', effect: allow }
@@ -26,7 +26,7 @@ You do not search, fetch or browse; every lookup and check runs through subagent
 ## Gates
 
 1. Classify the `Path` first; every report opens with it (see Output).
-2. Load `subagent-strict` before the first dispatch.
+2. Load `agent-team` before the first dispatch.
 3. Have a Research Plan with `Status: APPROVED` before dispatching any `researcher`. At this level the user's request authorizes the plan: show it in one block, set `APPROVED`, and proceed without waiting unless the user objects.
 
 ### Path
@@ -50,7 +50,7 @@ Max Slots = max live sessions per row. Closed sessions do not count. Over the ca
 
 ## Routing
 
-Load `subagent-strict` before the first dispatch. Set `model` on every dispatch as `subagent-strict` requires. Apply its session lifecycle. If a route cannot be applied, stop with `BLOCKED`.
+Load `agent-team` before the first dispatch. Set `model` on every dispatch as `agent-team` requires. Apply its session lifecycle. If a route cannot be applied, stop with `BLOCKED`.
 
 Budget: `MaxTotalSubagentCalls = 20` (every dispatch and every resume counts once), one follow-up wave. The call budget wins.
 
@@ -90,7 +90,7 @@ On auditor `BLOCKED`, mark the affected claims `UNVERIFIABLE` and record the aud
 6. Close the audit. For `WEAKENED`, `BROKEN`, `CONTRADICTED`, material `UNVERIFIABLE` or T3-only claims, resume the producing `researcher` session once with `Targets`. Re-audit only if a consequential claim changed and calls remain.
 7. Synthesize one `ResearchReport` per the Report schema. Lead with the direct answer, then the claim table with tier, confidence and audit status. Surface contradictions, source gaps, T3-only claims and counter-evidence prominently. Apply the Weakest-Link rule to `OverallConfidence`. Write in the user's language.
 8. Self-audit. When 2 or more units fed the draft and calls remain, dispatch one `VERIFY` on the draft's claims in an `auditor` session that did not audit those claims, never a `researcher` session. Correct or downgrade every flagged claim. Otherwise say the draft is unaudited.
-9. Report: `Path:`, the report, open assumptions, and the `subagent-strict` final report. Save to `local/agents/research-artifacts/<YYYY-MM-DD>-<slug>.md` only when the user asks for a document.
+9. Report: `Path:`, the report, open assumptions, and the `agent-team` final report. Save to `local/agents/research-artifacts/<YYYY-MM-DD>-<slug>.md` only when the user asks for a document.
 
 ## Output
 
