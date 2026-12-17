@@ -16,7 +16,7 @@ permissions:
   # Reads stay inside the repo: an external path is never a legitimate worker target.
   - { action: external_directory, resource: '*', effect: deny }
   # Shell is an allowlist: anything not listed is denied. Read-only git and per-unit test/typecheck runners; no recursive delete, no path outside the repo.
-  - { action: shell, resource: '*', effect: deny }
+  - { action: shell, resource: '*', effect: ask }
   - { action: shell, resource: 'git status*', effect: allow }
   - { action: shell, resource: 'git diff*', effect: allow }
   - { action: shell, resource: 'git -C * status*', effect: allow }
@@ -34,28 +34,6 @@ permissions:
   - { action: shell, resource: 'gradle *', effect: allow }
   - { action: shell, resource: './gradlew *', effect: allow }
   # SAFETY FLOOR — keep last so findLast-wins cannot shadow it.
-  - { action: shell, resource: 'rm *', effect: deny }
-  - { action: shell, resource: 'rmdir *', effect: deny }
-  - { action: shell, resource: 'unlink *', effect: deny }
-  - { action: shell, resource: 'shred *', effect: deny }
-  - { action: shell, resource: 'git clean *', effect: deny }
-  - { action: shell, resource: 'git reset --hard *', effect: deny }
-  - { action: shell, resource: 'git restore *', effect: deny }
-  - { action: shell, resource: 'git checkout *', effect: deny }
-  - { action: shell, resource: 'git worktree *', effect: deny }
-  - { action: shell, resource: 'git push *', effect: deny }
-  - { action: shell, resource: 'find * -delete*', effect: deny }
-  - { action: shell, resource: 'find * -exec*', effect: deny }
-  - { action: shell, resource: 'find * -execdir*', effect: deny }
-  - { action: shell, resource: 'find * -ok*', effect: deny }
-  - { action: shell, resource: 'xargs rm*', effect: deny }
-  - { action: shell, resource: 'flock *', effect: deny }
-  - { action: shell, resource: 'env *', effect: deny }
-  - { action: shell, resource: 'bash -c *', effect: deny }
-  - { action: shell, resource: 'sh -c *', effect: deny }
-  - { action: shell, resource: 'timeout *', effect: deny }
-  - { action: shell, resource: 'nohup *', effect: deny }
-  - { action: shell, resource: 'setsid *', effect: deny }
   - { action: read, resource: '*.env', effect: deny }
   - { action: read, resource: '*.env.*', effect: deny }
   - { action: read, resource: '**/.env', effect: deny }

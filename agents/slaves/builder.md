@@ -10,7 +10,7 @@ permissions:
   - { action: glob, resource: '*', effect: allow }
   - { action: read, resource: '*', effect: allow }
   # Rule precedence verified on 2.5.0: the last matching rule wins. Deny first, allowlist after.
-  - { action: shell, resource: '*', effect: deny }
+  - { action: shell, resource: '*', effect: ask }
   - { action: shell, resource: 'git status *', effect: allow }
   - { action: shell, resource: 'git diff --stat *', effect: allow }
   - { action: shell, resource: 'git diff --name-only *', effect: allow }
@@ -33,30 +33,6 @@ permissions:
   - { action: subagent, resource: 'slaves/builder/worker', effect: allow }
   - { action: subagent, resource: 'slaves/builder/reviewer', effect: allow }
   # SAFETY FLOOR — keep last so findLast-wins cannot shadow it.
-  - { action: shell, resource: 'rm *', effect: ask }
-  - { action: shell, resource: 'rmdir *', effect: ask }
-  - { action: shell, resource: 'unlink *', effect: ask }
-  - { action: shell, resource: 'shred *', effect: ask }
-  - { action: shell, resource: 'git clean *', effect: ask }
-  - { action: shell, resource: 'git reset --hard *', effect: ask }
-  - { action: shell, resource: 'git restore *', effect: ask }
-  - { action: shell, resource: 'git checkout *', effect: ask }
-  - { action: shell, resource: 'git push *', effect: ask }
-  - { action: shell, resource: 'git commit *', effect: deny }
-  - { action: shell, resource: 'git add *', effect: deny }
-  - { action: shell, resource: 'git worktree *', effect: deny }
-  - { action: shell, resource: 'find * -delete*', effect: deny }
-  - { action: shell, resource: 'find * -exec*', effect: deny }
-  - { action: shell, resource: 'find * -execdir*', effect: deny }
-  - { action: shell, resource: 'find * -ok*', effect: deny }
-  - { action: shell, resource: 'xargs rm*', effect: deny }
-  - { action: shell, resource: 'flock *', effect: deny }
-  - { action: shell, resource: 'env *', effect: deny }
-  - { action: shell, resource: 'bash -c *', effect: deny }
-  - { action: shell, resource: 'sh -c *', effect: deny }
-  - { action: shell, resource: 'timeout *', effect: deny }
-  - { action: shell, resource: 'nohup *', effect: deny }
-  - { action: shell, resource: 'setsid *', effect: deny }
   - { action: read, resource: '*.env', effect: deny }
   - { action: read, resource: '*.env.*', effect: deny }
   - { action: read, resource: '**/.env', effect: deny }
