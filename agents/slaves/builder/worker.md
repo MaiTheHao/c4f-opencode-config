@@ -5,49 +5,8 @@ description: |
   INPUT: `Repo` (absolute path), `Task` (spec), `TargetFiles` (allowed files + corresponding test files), `Constraints` (opt: invariants or no-interface-change requirements), `Verify` (opt: test/typecheck command for the unit), `Known` (opt: failure evidence from a previous run).
 mode: subagent
 permissions:
-  - { action: '*', resource: '*', effect: deny }
   - { action: subagent, resource: '*', effect: deny }
   - { action: skill, resource: '*', effect: deny }
-  - { action: read, resource: '*', effect: allow }
-  - { action: grep, resource: '*', effect: allow }
-  - { action: glob, resource: '*', effect: allow }
-  - { action: edit, resource: '*', effect: allow }
-  - { action: code_retrieval, resource: '*', effect: allow }
-  # Reads stay inside the repo: an external path is never a legitimate worker target.
-  - { action: external_directory, resource: '*', effect: deny }
-  # Shell is an allowlist: anything not listed is denied. Read-only git and per-unit test/typecheck runners; no recursive delete, no path outside the repo.
-  - { action: shell, resource: '*', effect: ask }
-  - { action: shell, resource: 'git status*', effect: allow }
-  - { action: shell, resource: 'git diff*', effect: allow }
-  - { action: shell, resource: 'git -C * status*', effect: allow }
-  - { action: shell, resource: 'git -C * diff*', effect: allow }
-  - { action: shell, resource: 'mkdir *', effect: allow }
-  - { action: shell, resource: 'npm test*', effect: allow }
-  - { action: shell, resource: 'npm run *', effect: allow }
-  - { action: shell, resource: 'pnpm test*', effect: allow }
-  - { action: shell, resource: 'pnpm run *', effect: allow }
-  - { action: shell, resource: 'node --test*', effect: allow }
-  - { action: shell, resource: 'pytest*', effect: allow }
-  - { action: shell, resource: 'python -m pytest*', effect: allow }
-  - { action: shell, resource: 'mvn *', effect: allow }
-  - { action: shell, resource: './mvnw *', effect: allow }
-  - { action: shell, resource: 'gradle *', effect: allow }
-  - { action: shell, resource: './gradlew *', effect: allow }
-  # SAFETY FLOOR — keep last so findLast-wins cannot shadow it.
-  - { action: read, resource: '*.env', effect: deny }
-  - { action: read, resource: '*.env.*', effect: deny }
-  - { action: read, resource: '**/.env', effect: deny }
-  - { action: read, resource: '**/.env.*', effect: deny }
-  - { action: read, resource: '**/*.pem', effect: deny }
-  - { action: read, resource: '**/*.key', effect: deny }
-  - { action: read, resource: '**/id_rsa*', effect: deny }
-  - { action: read, resource: '**/credentials*', effect: deny }
-  - { action: shell, resource: '* .env*', effect: deny }
-  - { action: shell, resource: '* *.env*', effect: deny }
-  - { action: shell, resource: '* *.pem', effect: deny }
-  - { action: shell, resource: '* *.key', effect: deny }
-  - { action: shell, resource: '* id_rsa*', effect: deny }
-  - { action: shell, resource: '* credentials*', effect: deny }
 ---
 
 ## Role

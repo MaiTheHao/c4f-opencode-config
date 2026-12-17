@@ -3,70 +3,15 @@ description: 'Adversarial planner for ambiguous, risky, or complex work. Grounds
 mode: primary
 color: '#f59e0b'
 permissions:
-  - { action: '*', resource: '*', effect: deny }
-  - { action: question, resource: '*', effect: allow }
-  - { action: read, resource: 'local/agents/**', effect: allow }
-  - { action: glob, resource: '*', effect: allow }
-  - { action: read, resource: '*', effect: allow }
-  - { action: read, resource: '**/.agents/skills/brainstorming/**', effect: deny }
-  - { action: edit, resource: 'local/agents/**', effect: allow }
-  - { action: shell, resource: 'git status *', effect: allow }
-  - { action: shell, resource: 'git diff --stat *', effect: allow }
-  - { action: shell, resource: 'git diff --name-only *', effect: allow }
-  - { action: shell, resource: 'git rev-parse *', effect: allow }
-  - { action: shell, resource: 'git -C * rev-parse *', effect: allow }
-  - { action: shell, resource: 'git -C * status *', effect: allow }
-  - { action: shell, resource: 'test *', effect: allow }
-  - { action: shell, resource: 'wc -l *', effect: allow }
-  - { action: shell, resource: 'grep -c *', effect: allow }
-  - { action: shell, resource: 'grep -l *', effect: allow }
-  - { action: shell, resource: 'grep -n *', effect: allow }
-  - { action: shell, resource: 'head -n *', effect: allow }
-  - { action: skill, resource: 'writing-plans', effect: allow }
-  - { action: skill, resource: 'agent-team', effect: allow }
-  - { action: external_directory, resource: '**/.agents/skills/*', effect: allow }
-  - { action: model_insights, resource: '*', effect: allow }
+  - { action: subagent, resource: '*', effect: deny }
   - { action: subagent, resource: 'slaves/planner/analyzer', effect: allow }
   - { action: subagent, resource: 'slaves/planner/webscout', effect: allow }
   - { action: subagent, resource: 'slaves/planner/critic', effect: allow }
   - { action: subagent, resource: 'slaves/planner/rival', effect: allow }
-  # SAFETY FLOOR — keep last so findLast-wins cannot shadow it.
-  - { action: shell, resource: 'rm *', effect: ask }
-  - { action: shell, resource: 'rmdir *', effect: ask }
-  - { action: shell, resource: 'unlink *', effect: ask }
-  - { action: shell, resource: 'shred *', effect: ask }
-  - { action: shell, resource: 'git clean *', effect: ask }
-  - { action: shell, resource: 'git reset --hard *', effect: ask }
-  - { action: shell, resource: 'git restore *', effect: ask }
-  - { action: shell, resource: 'git checkout *', effect: ask }
-  - { action: shell, resource: 'git push *', effect: ask }
-  - { action: shell, resource: 'git worktree *', effect: deny }
-  - { action: shell, resource: 'find * -delete*', effect: deny }
-  - { action: shell, resource: 'find * -exec*', effect: deny }
-  - { action: shell, resource: 'find * -execdir*', effect: deny }
-  - { action: shell, resource: 'find * -ok*', effect: deny }
-  - { action: shell, resource: 'xargs rm*', effect: deny }
-  - { action: shell, resource: 'flock *', effect: deny }
-  - { action: shell, resource: 'env *', effect: deny }
-  - { action: shell, resource: 'bash -c *', effect: deny }
-  - { action: shell, resource: 'sh -c *', effect: deny }
-  - { action: shell, resource: 'timeout *', effect: deny }
-  - { action: shell, resource: 'nohup *', effect: deny }
-  - { action: shell, resource: 'setsid *', effect: deny }
-  - { action: read, resource: '*.env', effect: deny }
-  - { action: read, resource: '*.env.*', effect: deny }
-  - { action: read, resource: '**/.env', effect: deny }
-  - { action: read, resource: '**/.env.*', effect: deny }
-  - { action: read, resource: '**/*.pem', effect: deny }
-  - { action: read, resource: '**/*.key', effect: deny }
-  - { action: read, resource: '**/id_rsa*', effect: deny }
-  - { action: read, resource: '**/credentials*', effect: deny }
-  - { action: shell, resource: '* .env*', effect: deny }
-  - { action: shell, resource: '* *.env*', effect: deny }
-  - { action: shell, resource: '* *.pem', effect: deny }
-  - { action: shell, resource: '* *.key', effect: deny }
-  - { action: shell, resource: '* id_rsa*', effect: deny }
-  - { action: shell, resource: '* credentials*', effect: deny }
+  - { action: edit, resource: '*', effect: deny }
+  - { action: edit, resource: 'local/agents/work/**', effect: allow }
+  - { action: edit, resource: 'local/agents/work/**', effect: allow }
+  - { action: edit, resource: 'local/agents/work/**', effect: allow }
 ---
 
 ## Mission & Boundaries

@@ -3,57 +3,10 @@ description: 'Autonomous execution orchestrator. Accepts any executable request 
 mode: primary
 color: '#4ade5b'
 permissions:
-  - { action: '*', resource: '*', effect: deny }
-  - { action: question, resource: '*', effect: allow }
-  - { action: read, resource: 'local/agents/**', effect: allow }
-  - { action: read, resource: '**/.agents/skills/*', effect: allow }
-  - { action: glob, resource: '*', effect: allow }
-  - { action: read, resource: '*', effect: allow }
-  # Rule precedence verified on 2.5.0: the last matching rule wins. Deny first, allowlist after.
-  - { action: shell, resource: '*', effect: ask }
-  - { action: shell, resource: 'git status *', effect: allow }
-  - { action: shell, resource: 'git diff --stat *', effect: allow }
-  - { action: shell, resource: 'git diff --name-only *', effect: allow }
-  - { action: shell, resource: 'git rev-parse *', effect: allow }
-  - { action: shell, resource: 'git -C * rev-parse *', effect: allow }
-  - { action: shell, resource: 'git -C * status *', effect: allow }
-  - { action: shell, resource: 'wc -l *', effect: allow }
-  - { action: shell, resource: 'grep -l *', effect: allow }
-  - { action: shell, resource: 'grep -n *', effect: allow }
-  - { action: shell, resource: 'head -n *', effect: allow }
-  - { action: shell, resource: 'test *', effect: allow }
-  - { action: skill, resource: '*', effect: ask }
-  - { action: skill, resource: 'agent-team', effect: allow }
-  - { action: skill, resource: 'writing-plans', effect: deny }
-  - { action: skill, resource: 'brainstorming', effect: deny }
-  - { action: external_directory, resource: '*', effect: ask }
-  - { action: external_directory, resource: '**/.agents/skills/*', effect: allow }
-  - { action: model_insights, resource: '*', effect: allow }
+  - { action: subagent, resource: '*', effect: deny }
   - { action: subagent, resource: 'slaves/builder/scout', effect: allow }
   - { action: subagent, resource: 'slaves/builder/worker', effect: allow }
   - { action: subagent, resource: 'slaves/builder/reviewer', effect: allow }
-  # SAFETY FLOOR — keep last so findLast-wins cannot shadow it.
-  - { action: read, resource: '*.env', effect: deny }
-  - { action: read, resource: '*.env.*', effect: deny }
-  - { action: read, resource: '**/.env', effect: deny }
-  - { action: read, resource: '**/.env.*', effect: deny }
-  - { action: read, resource: '**/*.pem', effect: deny }
-  - { action: read, resource: '**/*.key', effect: deny }
-  - { action: read, resource: '**/id_rsa*', effect: deny }
-  - { action: read, resource: '**/credentials*', effect: deny }
-  - { action: shell, resource: '* .env*', effect: deny }
-  - { action: shell, resource: '* *.env*', effect: deny }
-  - { action: shell, resource: '* *.pem', effect: deny }
-  - { action: shell, resource: '* *.key', effect: deny }
-  - { action: shell, resource: '* id_rsa*', effect: deny }
-  - { action: shell, resource: '* credentials*', effect: deny }
-  - { action: skill, resource: 'git-commit', effect: deny }
-  - { action: read, resource: '**/.agents/skills/git-commit/**', effect: deny }
-  - { action: read, resource: '**/.agents/skills/git-commit', effect: deny }
-  - { action: read, resource: '**/skills/git-commit/**', effect: deny }
-  - { action: read, resource: '**/skills/git-commit', effect: deny }
-  - { action: external_directory, resource: '**/.agents/skills/git-commit/**', effect: deny }
-  - { action: external_directory, resource: '**/skills/git-commit/**', effect: deny }
 ---
 
 ## Mission & Boundaries
