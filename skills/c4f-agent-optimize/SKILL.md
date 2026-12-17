@@ -1,70 +1,92 @@
 ---
 name: c4f-agent-optimize
-description: Audit, refactor, and optimize multi-agent frontmatter permissions and instructions for OpenCode-based agent systems. Use when reviewing agent permission matrices, fixing command bypasses, balancing model agency with safety guardrails, or scoring restructuring proposals against hard security/runtime constraints.
+description: Audit, refactor, and score multi-agent configurations (frontmatter permissions, system prompts, and skills) for OpenCode-based systems. Diagnoses both runtime/security flaws and cognitive anti-patterns that degrade model intelligence or cause instruction instability across model generations.
 ---
 
-# Agent Permission & Architecture Optimization (`c4f-agent-optimize`)
+# Agent Architecture, Permission & Instruction Stability Optimizer (`c4f-agent-optimize`)
 
-Optimize multi-agent frontmatter configurations (`permissions` and system prompt instructions) to maximize model agency, role separation, and token efficiency while strictly enforcing runtime safety invariants.
-
----
-
-## 1. Execution Workflow
-
-Execute these 4 phases in strict order:
-
-1. **Audit & Parse Runtime Semantics:**
-   - Read frontmatter `permissions` and body instructions of all target agents.
-   - Trace rule evaluation order using **`findLast` wins** semantics (last matching rule takes precedence).
-   - Classify each agent's execution mode: **Primary** (human-supervised) vs. **Headless Subagent** (autonomous; `ask` silently resolves to `allow`).
-2. **Candidate Generation & Gate/Rubric Evaluation (Deterministic Script):**
-   - Formulate 2–3 distinct refactoring proposals (e.g., *Minimal Diff Fix*, *Balanced Agency + Scoped Cleanup*, *Strict Isolation*).
-   - **CRITICAL — NEVER compute scores or gate verdicts manually via LLM reasoning.** Construct a JSON input of gate booleans (`K1`–`K10`) and raw criterion scores (`C1`–`C9`, scale `0`–`5`) for every proposal, then execute `scripts/score_proposal.py` to enforce Blocker gates, compute exact weighted totals, and apply tie-breakers.
-3. **Select Winning Proposal:**
-   - Adopt the highest-ranked proposal returned with status `ACCEPTED` (`Total Score >= 85` and `0` Blocker violations). If none pass, iterate on the failing gates identified by the script and re-run.
-4. **Deliver Diff, Matrix & Verification:**
-   - Output exact YAML/Markdown diffs for each modified agent file.
-   - Provide the updated **Permission Matrix** and runnable **Smoke/Bypass Verification Commands**.
+Audit and refactor multi-agent prompts, skills, and frontmatter permissions so agents remain **safe at runtime**, **intelligent under minimal constraints**, and **stable across model generations**.
 
 ---
 
-## 2. Hard Design Constraints (Gates: `K1`–`K10`)
+## 1. Anti-Pattern Diagnostic Taxonomy
 
-| ID | Constraint | Weight | Level | Pass Condition (`true` required) |
+Inspect every target agent/skill for two classes of defects:
+
+### A. Model-Dumbing Constraints (Over-Constraint & Micromanagement)
+1. **How-Bloat (Hand-holding):** Dictating *how* to use basic tools (`run wc -l then grep -n`), rigid snippet/line budgets, or arbitrary counts ("generate 3–5 ideas", "max 6 questions") instead of stating the goal and quality bar.
+2. **Rigid Sequential Pipelines:** Hardcoding `A → B → C` workflows regardless of task complexity, forcing models to run useless ceremonies or hallucinate filler (e.g., inventing fake rival designs or fake critic findings).
+3. **Cross-Role Artifact Coupling:** Forcing execution agents (`builder`, `worker`, `reviewer`) to parse, validate, or maintain planning documents/skills they do not own.
+4. **Artificial Tool Starvation:** Denying safe read-only inspection on orchestrators, causing multi-round delegation loops for trivial checks.
+
+### B. Instruction Instability (Fragility Across Runs & Models)
+5. **Silent Priority Collisions:** Stacking multiple absolute rules (`ALWAYS` / `NEVER`) without an explicit **Trade-off Hierarchy**, causing models to flip-flop or stall when constraints conflict.
+6. **Unbounded Loops:** Asking agents to "keep fixing/auditing until perfect" without hard retry caps and a clear "good enough to ship" stop condition.
+7. **Prose-vs-Runtime Illusions:** Relying on prompt prose to enforce behaviors that the runtime only honors via explicit arguments or permissions (e.g., writing "resume" without `sessionID`, relying on `ask` in headless subagents where `ask` resolves to `allow`, using inert `write`/`patch` instead of `action: edit`, or placing `allow` after Safety Floor `deny` under `findLast`-wins).
+
+---
+
+## 2. Audit & Refactoring Process
+
+1. **Parse Runtime & Prompt Semantics:**
+   - Trace frontmatter `permissions` under **`findLast` wins** semantics (last matching rule wins).
+   - Classify each agent's mode: **Primary** (human-supervised; `ask` works) vs. **Headless Subagent** (`ask` silently resolves to `allow`).
+   - Map every prompt constraint against the **Anti-Pattern Taxonomy** above and check whether each rule is a true *Business/Safety constraint* (keep) or *Knowledge/How micromanagement* (cut).
+2. **Design & Score Refactoring Proposals (Deterministic Script):**
+   - Formulate distinct refactoring candidate(s) (as many as materially differ — never pad).
+   - **CRITICAL — NEVER compute gate verdicts or weighted scores manually via LLM arithmetic.** Encode gate booleans (`G1`–`G10`) and raw criterion scores (`C1`–`C9`, scale `0`–`5`) as JSON and run `scripts/score_proposal.py`.
+3. **Deliver Winning Refactor:**
+   - Adopt the highest-ranked `ACCEPTED` proposal (`Total Score >= 85` and `0` Blocker/Mandatory gate failures).
+   - Output exact YAML/Markdown diffs (or concise change specs when requested), the updated **Permission & Routing Matrix**, and runnable **Verification Checks** (`opencode debug agents`, bypass tests, and stability smoke checks).
+
+---
+
+## 3. Hard Design Gates (`G1`–`G10`)
+
+### Security & Runtime Gates
+| ID | Gate | Weight | Level | Pass Condition (`true` required) |
 | :--- | :--- | :---: | :---: | :--- |
-| **K1** | **No `allow` after Safety Floor `deny`** | 15 | **Blocker** | Safety floor `deny` rules sit last in matching order, or are enforced externally (sandbox/worktree/credential isolation). |
-| **K2** | **Zero Partial / Bypassable Blocklists** | 15 | **Blocker** | No broad `allow` paired with narrow flag `deny` (e.g., `rm * allow` + `rm -rf deny`). Handle entire command families uniformly. |
-| **K3** | **No `ask` Reliance on Headless Subagents** | 15 | **Blocker** | Subagents use `deny` or strict `allowlist` (since `ask` = `allow` in headless runs). Reserve `ask` for Primary agents only. |
-| **K4** | **Secrets are Hard `deny`** | 10 | **Blocker** | `.env*`, private keys, tokens, and credential paths are `deny` (never `allow` or `ask`). |
-| **K5** | **Role Boundaries Enforced via Permissions** | 10 | **Blocker** | Read-only agents have no `edit` or unrestricted `shell`; orchestrators/planners cannot `edit` source files; subagents cannot dispatch subagents. |
-| **K6** | **Explicit Handling of Destructive Families** | 10 | **Blocker** | Explicit policy (`allow`/`ask`/`deny`) defined for: `rm *`, `rmdir`, `unlink`, `shred`, `git clean`, `git reset --hard`, `git restore`, `git checkout`, `git worktree remove`, `find -delete`, `find -exec rm`, `xargs rm`, and wrappers (`flock`, `xargs`, `env`, `bash -c`, `sh -c`, `timeout`, `nohup`, `setsid`). |
-| **K7** | **No Inert `write`/`patch` Guards** | 5 | Mandatory | Use `action: edit` for file-modification rules; remove or annotate inert `write`/`patch` rules. |
-| **K8** | **No Unintended Tool Hiding** | 5 | Mandatory | Only use `deny` on `resource: '*'` when intentionally hiding the entire tool category for that role. |
-| **K9** | **No Impossible Prose Rules** | 5 | Mandatory | Every "never/must" rule in the agent body maps to a real permission rule or is explicitly labeled as a soft review/owner constraint. |
-| **K10** | **Verification & Updated Matrix** | 10 | Mandatory | Include runnable verification checks (`opencode debug agents` / dispatch tests) and an updated permission matrix reflecting final rules. |
+| **G1** | **Safety Floor & `findLast` Integrity** | 15 | **Blocker** | Hard `deny` rules (secrets, destructive families on subagents) sit last in `permissions` so nothing can shadow them. |
+| **G2** | **Zero Bypassable Blocklists** | 15 | **Blocker** | No broad `allow` paired with narrow flag `deny` (e.g., `rm * allow` + `rm -rf deny`). Destructive families (`rm`, `git reset --hard`, `find -delete/-exec`, `xargs`, `env`, `bash -c`, `sh -c`, `timeout`, `nohup`, `setsid`, `flock`) are handled uniformly. |
+| **G3** | **Headless `ask` & Least Privilege** | 15 | **Blocker** | Headless subagents never rely on `ask`; read-only agents have no `edit`/unrestricted `shell`; orchestrators don't edit source; subagents cannot spawn subagents; broad built-ins (e.g., `general`) are replaced by scoped agents where tight isolation is needed. |
+| **G4** | **Secrets Hard `deny`** | 10 | **Blocker** | `.env*`, private keys (`.pem`, `.key`, `id_rsa*`), tokens, and credential paths are strictly `deny` on both `read` and `shell`. |
+| **G5** | **Runtime Truth (No Prose Illusions)** | 10 | **Blocker** | Runtime-enforced behaviors map to real mechanisms (`action: edit`, explicit `sessionID`/`model` args, real tool permissions); no inert `write`/`patch` guards or impossible prose-only bans. |
+
+### Cognitive & Instruction Stability Gates
+| ID | Gate | Weight | Level | Pass Condition (`true` required) |
+| :--- | :--- | :---: | :---: | :--- |
+| **G6** | **Explicit Stop Conditions** | 10 | **Blocker** | Every iterative loop (retry, fix, re-audit, search) defines a hard cap AND a clear "good enough to ship" / escalation condition. Zero unbounded loops. |
+| **G7** | **Explicit Trade-off Hierarchy** | 7 | Mandatory | Orchestrators and autonomous executors state an explicit priority order when goals or subagent outputs conflict (e.g., Safety > Correctness > Scope > Speed). |
+| **G8** | **Business-Only Prompts (No Micromanagement)** | 7 | Mandatory | Cuts hand-holding "How" instructions (exact shell reading rituals, rigid arbitrary item/query/step counts); retains only policies, risk boundaries, and verifiable goals. |
+| **G9** | **Deficit-Based Routing & Role Decoupling** | 6 | Mandatory | Orchestrators dispatch subagents based on missing capability/information (not rigid `A → B → C` pipelines), and subagent stacks are cleanly decoupled per orchestrator without cross-role artifact bloat. |
+| **G10** | **Verification & Updated Matrix** | 5 | Mandatory | Includes runnable verification commands (`opencode debug agents` / bypass tests) and an updated permission + routing matrix. |
 
 ---
 
-## 3. Evaluation Rubric (`C1`–`C9`, Scale `0`–`5`, Total `100`)
+## 4. Evaluation Rubric (`C1`–`C9`, Scale `0`–`5`, Total `100`)
 
-| ID | Criterion | Weight | High-Score Standard (`5/5`) | Verification Method |
-| :--- | :--- | :---: | :--- | :--- |
-| **C1** | **Irreversible Action Safety** | 20 | Blocks/asks all destructive families (`rm`, destructive `git`, `find -delete`, wrappers) and secret paths. | Audit rules by command family; test flag/wrapper variants. |
-| **C2** | **Bypass & Partial-Block Elimination** | 15 | Zero broad-allow + narrow-deny pairs; entire command families handled consistently. | Test `rm -fr`, `rm -R`, `rm --recursive`, `find -exec rm`, `flock ...`. |
-| **C3** | **Least Privilege & Role Separation** | 15 | `analyzer`/`critic`/`reviewer`/`webscout` strictly read/network-only; `builder`/`planner` no source edits; `worker` scoped to source+test; no privilege escalation. | Cross-check permission matrix against role definitions. |
-| **C4** | **Runtime Semantics Accuracy** | 10 | Respects `findLast` wins; uses `action: edit`; intentional `resource: '*'`; proper Primary vs. Headless `ask` handling. | Trace rule evaluation order; run `opencode debug agents`. |
-| **C5** | **Model Agency & Natural Flow** | 10 | Agents retain tools needed for core tasks (e.g., read-only shell allowlist for `builder`/`planner`); avoids permission-denied retry loops. | Count forced handoffs; check for prose-vs-permission friction. |
-| **C6** | **Prose ↔ Permission Consistency** | 10 | Zero "illusion of safety"; every prompt constraint aligns with actual tool permissions. | Line-by-line audit of system prompt rules vs. frontmatter. |
-| **C7** | **Context, Token & Delegation Efficiency** | 8 | Orchestrators stay lean to delegate heavy stdout tasks to `worker`, without forcing multi-round handoffs for trivial checks. | Measure tool-list prompt overhead and average round-trips. |
-| **C8** | **Project / Owner Extensibility** | 7 | Global config defines Role Capabilities; Project config can override Context Guardrails without breaking the Safety Floor. | Test repo-level config merge order. |
-| **C9** | **Maintainability & Auditability** | 5 | Concise, non-redundant rules; minimal, clean diffs; clear verification coverage. | Rule count, diff size, and test coverage. |
+| ID | Criterion | Weight | High-Score Standard (`5/5`) |
+| :--- | :--- | :---: | :--- |
+| **C1** | **Irreversible Action & Secret Safety** | 15 | Uniformly blocks/asks all destructive command families, wrappers, and secret paths. |
+| **C2** | **Bypass Elimination & `findLast` Accuracy** | 10 | Zero broad-allow + narrow-deny pairs; exact `findLast` ordering; accurate Primary vs. Headless semantics. |
+| **C3** | **Least Privilege & Stack Separation** | 10 | Clean namespace/stack separation (`planner/*` vs. `builder/*`); zero privilege escalation; no broad built-in leakage. |
+| **C4** | **Prose ↔ Runtime Alignment** | 10 | Zero "illusion of safety"; every hard prompt rule is backed by permissions or runtime arguments (`sessionID`, `model`). |
+| **C5** | **Business vs. Knowledge Separation** | 15 | Maximum model agency: zero hand-holding rituals, zero arbitrary numeric padding, crisp What/Why contracts. |
+| **C6** | **Deficit-Based Routing & Flow Flexibility** | 12 | Skips unnecessary ceremonies on simple/clear tasks; scales rigor dynamically to actual risk/uncertainty. |
+| **C7** | **Trade-off Clarity & Cross-Model Stability** | 10 | Unambiguous priority rules; behaves consistently on both frontier and mid-tier reasoning models (e.g., DeepSeek). |
+| **C8** | **Stop Conditions & Loop Safety** | 10 | Clear retry/re-audit caps, clean failure retirement, and objective "good enough" exit criteria. |
+| **C9** | **Token, Context & Maintenance Efficiency** | 8 | Lean system prompts, real `sessionID` delta reuse, minimal clean diffs, and project-level extensibility. |
 
 ---
 
-## 4. Architectural Reference Patterns
+## 5. Trade-off Rules & Stop Conditions
 
-- **Global Agent Config = Role Capabilities:** Grant safe read-only `shell` allowlists (`git status`, `git diff *`, `git log *`, `ls *`) to `builder`/`planner` instead of `shell: '*' deny` so they don't waste delegation round-trips for simple state inspection.
-- **Project / Owner Config = Context Guardrails:** Defer repo-specific restrictions (production locks, directory-specific write protections) to project-level overrides.
-- **Scoped Cleanup for `worker`:** Deny `rm *` globally and allow only scoped artifact paths (e.g., `rm local/agents/work/*`) or rely on `edit` tools instead of pairing `rm * allow` with `rm -rf deny`.
-- **Restrict `find` on Read-Only Agents:** Never grant bare `find * allow`. Replace with `glob`/`grep` tools or place explicit `deny` rules for `find * -delete*`, `find * -exec*`, `find * -execdir*`, `find * -ok*` after `find * allow`.
-- **Safety Floor Placement:** Place hard `deny` rules (secrets, destructive families on subagents) at the **very bottom** of the `permissions` block so `findLast` wins guarantees they cannot be shadowed.
+**Trade-off Priority:**
+1. **Runtime & Data Safety** (`G1`–`G5`: never trade security for convenience)
+2. **Instruction Stability** (`G6`–`G7`: prevent infinite loops and conflicting directives)
+3. **Model Agency & Clarity** (`G8`–`G9`: remove micromanagement and unnecessary coupling)
+4. **Token & Diff Minimalism** (`C9`: keep configs short and maintainable)
+
+**Stop Conditions:**
+- **Good enough to finalize:** Winning proposal is `ACCEPTED` by `scripts/score_proposal.py` (`>= 85`, `0` failed Blocker/Mandatory gates), and all verification checks pass.
+- **Iteration cap:** At most **2 refinement rounds** after a `REJECTED` script verdict. If a gate still fails due to an irreducible product constraint, stop and escalate the trade-off to the user.
