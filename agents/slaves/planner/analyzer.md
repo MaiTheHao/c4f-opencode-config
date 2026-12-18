@@ -7,6 +7,7 @@ description: |
 mode: subagent
 permissions:
   - { action: subagent, resource: '*', effect: deny }
+  - { action: skill, resource: '*', effect: deny }
   - { action: edit, resource: '*', effect: deny }
   - { action: edit, resource: 'local/agents/work/*/analysis/*.md', effect: allow }
 ---
