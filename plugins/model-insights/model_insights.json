@@ -4,37 +4,9 @@
   "models": [
     {
       "id": "deepseek-v4.1-flash",
-      "costTier": 2,
+      "costTier": 1,
       "triggers": [
-        "general-development",
-        "code-generation",
-        "code-maintenance",
-        "debugging",
-        "testing",
-        "documentation",
-        "code-quality",
-        "system-design",
-        "algorithm-optimization",
-        "research-analysis",
-        "decision-reasoning",
-        "unassigned-fallback"
-      ]
-    },
-    {
-      "id": "glm-5.3-flash",
-      "costTier": 4,
-      "triggers": [
-        "security-audit",
-        "compliance-review",
-        "critical-architecture-review"
-      ]
-    },
-    {
-      "id": "mimo-v2.6-flash",
-      "costTier": 5,
-      "triggers": [
-        "massive-context-analysis",
-        "large-scale-forensics"
+        "for-all"
       ]
     }
   ]
