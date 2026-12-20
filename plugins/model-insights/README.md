@@ -86,13 +86,15 @@ Metadata file errors do not disable Runtime discovery; models are still listed w
 
 ## Installation
 
-For a global installation, place this directory at `~/.config/opencode/plugins/model-insights/`. For a project-local installation, use `.opencode/plugins/model-insights/`. OpenCode loads local plugin files from these directories at startup.
+For a global installation, place this directory at `~/.config/opencode/plugins/model-insights/`. For a project-local installation, use `.opencode/plugins/model-insights/`. Dependencies are managed by the repository root `package.json`; OpenCode loads local plugin files from these directories at startup.
 
 Plugin options are read from `ctx.options`; `configFile` and `overrideFile` can be supplied for custom metadata paths. Without custom paths, both default files are resolved beside the plugin.
 
 ## Development
 
+Run from the repository root:
+
 ```bash
-npm test
-npm run check
+node --check plugins/model-insights/index.js
+node --test plugins/model-insights/tests/*/*.test.js
 ```

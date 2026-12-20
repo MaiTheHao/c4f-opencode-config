@@ -1,3 +1,4 @@
+import { isEnabled, positiveFinite, resolveEnv, safeDispose } from '../../shared/index.js';
 import { createProbe, defaultStateFile, defaultTargets, isFresh, needsAction, DEFAULT_TTL_MS, DEFAULT_FETCH_TIMEOUT_MS } from './probe.js';
 import { advisorySignature, buildInstruction, MARKER } from './warn.js';
 
@@ -5,11 +6,10 @@ const MAX_TRACKED_SESSIONS = 500;
 
 function normalizeOptions(input = {}, env = process.env) {
   const repos = Array.isArray(input.repos) && input.repos.length > 0 ? input.repos : defaultTargets();
-  const ttlMs = Number.isFinite(input.ttlMs) && input.ttlMs > 0 ? input.ttlMs : DEFAULT_TTL_MS;
   return {
-    enabled: input.enabled !== false && env.C4F_UPDATE_CHECK !== '0',
-    ttlMs,
-    fetchTimeoutMs: Number.isFinite(input.fetchTimeoutMs) && input.fetchTimeoutMs > 0 ? input.fetchTimeoutMs : DEFAULT_FETCH_TIMEOUT_MS,
+    enabled: isEnabled(input, 'C4F_UPDATE_CHECK', env),
+    ttlMs: positiveFinite(input.ttlMs, DEFAULT_TTL_MS),
+    fetchTimeoutMs: positiveFinite(input.fetchTimeoutMs, DEFAULT_FETCH_TIMEOUT_MS),
     repos,
     stateFile: input.stateFile ?? defaultStateFile(),
   };
@@ -27,15 +27,15 @@ function advise(event, state, advised) {
   const signature = advisorySignature(state);
   if (!signature) return false;
 
-  const instruction = buildInstruction(state);
-  if (!instruction) return false;
-
   const sessionID = event?.sessionID;
   if (sessionID && advised.get(sessionID) === signature) return false;
 
+  const instruction = buildInstruction(state);
+  if (!instruction) return false;
+
   event.prompt.text = `${text.trimEnd()}\n\n${instruction}`;
   if (sessionID) {
-    if (advised.size >= MAX_TRACKED_SESSIONS) advised.clear();
+    if (!advised.has(sessionID) && advised.size >= MAX_TRACKED_SESSIONS) advised.clear();
     advised.set(sessionID, signature);
   }
   return true;
@@ -47,7 +47,7 @@ function advise(event, state, advised) {
  * never runs git writes and nothing here reaches the system prompt.
  */
 export async function run(ctx, input = {}) {
-  const options = normalizeOptions(input, ctx?.env ?? process.env);
+  const options = normalizeOptions(input, resolveEnv(ctx));
   if (!options.enabled) {
     return { options, state: () => undefined, refresh: async () => undefined, dispose: async () => {} };
   }
@@ -68,7 +68,7 @@ export async function run(ctx, input = {}) {
           const state = probe.get();
           if (!needsAction(state)) {
             // Nothing pending: a later regression with the same counts must notify again.
-            advised.clear();
+            if (advised.size > 0) advised.clear();
             return;
           }
           advise(event, state, advised);
@@ -118,11 +118,7 @@ export async function run(ctx, input = {}) {
     dispose: async () => {
       disposed = true;
       clearTimeout(timer);
-      try {
-        await registration?.dispose?.();
-      } catch {
-        // Cleanup errors must not affect OpenCode shutdown.
-      }
+      await safeDispose(registration);
     },
   };
 }

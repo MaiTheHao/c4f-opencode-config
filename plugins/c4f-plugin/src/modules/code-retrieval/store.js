@@ -1,5 +1,5 @@
-import { access } from 'node:fs/promises';
-
+import _ from 'lodash';
+import { fileExists, safeDispose } from '../../shared/index.js';
 import { TOKENIZER_VERSION, normalizeTokens } from './tokenize.js';
 
 export const SCHEMA_VERSION = 2;
@@ -37,14 +37,7 @@ export function quoteToken(token) {
  * are kept, so a pathological query cannot build an unbounded OR chain.
  */
 export function buildMatchQuery(text) {
-  const seen = new Set();
-  const tokens = [];
-  for (const token of normalizeTokens(text)) {
-    if (seen.has(token)) continue;
-    seen.add(token);
-    tokens.push(token);
-    if (tokens.length >= MAX_MATCH_TOKENS) break;
-  }
+  const tokens = _.uniq(normalizeTokens(text)).slice(0, MAX_MATCH_TOKENS);
   if (tokens.length === 0) return '';
   return tokens.map(quoteToken).join(' OR ');
 }
@@ -208,7 +201,7 @@ function readStatus(connection) {
 
 function clampTopK(topK) {
   if (!Number.isInteger(topK)) return DEFAULT_TOP_K;
-  return Math.min(MAX_TOP_K, Math.max(1, topK));
+  return _.clamp(topK, 1, MAX_TOP_K);
 }
 
 /**
@@ -244,14 +237,7 @@ async function initSearchStore(path, { driver, drivers }) {
     close: async () => {},
   });
 
-  let exists = false;
-  try {
-    await access(path);
-    exists = true;
-  } catch {
-    exists = false;
-  }
-  if (!exists) return ephemeral(STATUS_NOT_INITIALIZED);
+  if (!(await fileExists(path))) return ephemeral(STATUS_NOT_INITIALIZED);
 
   const candidates = driver ? [driver] : (drivers ?? await probeDrivers());
   let resolved;
@@ -302,18 +288,19 @@ async function initSearchStore(path, { driver, drivers }) {
       } catch {
         return { status: STATUS_ERROR, hits: [] };
       }
-      const hits = rows
-        .map((row) => ({
-          score: Number(row?.score),
-          file_path: String(row?.file_path ?? ''),
-          symbol: String(row?.symbol ?? ''),
-          node_type: String(row?.node_type ?? ''),
-          start_line: Number(row?.start_line ?? 0),
-          end_line: Number(row?.end_line ?? 0),
-        }))
-        .filter((hit) => Number.isFinite(hit.score))
-        .sort((a, b) => a.score - b.score)
-        .slice(0, limit);
+      const hits = _.sortBy(
+        rows
+          .map((row) => ({
+            score: Number(row?.score),
+            file_path: String(row?.file_path ?? ''),
+            symbol: String(row?.symbol ?? ''),
+            node_type: String(row?.node_type ?? ''),
+            start_line: Number(row?.start_line ?? 0),
+            end_line: Number(row?.end_line ?? 0),
+          }))
+          .filter((hit) => Number.isFinite(hit.score)),
+        'score',
+      ).slice(0, limit);
       return { status: STATUS_OK, hits };
     },
     close: async () => {
@@ -333,11 +320,7 @@ export async function disposeSearchStores() {
   const handles = [...openHandles.values()];
   openHandles.clear();
   for (const handle of handles) {
-    try {
-      await handle.close();
-    } catch {
-      // Ignore close errors during teardown.
-    }
+    await safeDispose(handle);
   }
 }
 

@@ -1,3 +1,4 @@
+import _ from 'lodash';
 import { normalizeModelID, normalizeProviderID, normalizeTrigger } from '../config/schema.js';
 
 function metadataFor(configModels, model) {
@@ -15,7 +16,7 @@ function metadataFor(configModels, model) {
 /** Join live runtime records with non-authoritative agent-selection metadata. */
 export function buildCatalog(runtimeModels, config) {
   const metadata = Array.isArray(config?.models) ? config.models : [];
-  return runtimeModels.map((model) => {
+  const entries = runtimeModels.map((model) => {
     const match = metadataFor(metadata, model);
     return Object.freeze({
       ...model,
@@ -23,13 +24,12 @@ export function buildCatalog(runtimeModels, config) {
       costTier: Number.isInteger(match?.costTier) ? match.costTier : null,
       triggers: Object.freeze(Array.isArray(match?.triggers) ? [...match.triggers] : []),
     });
-  }).sort((a, b) => {
-    const tierA = Number.isInteger(a.costTier) ? a.costTier : Number.POSITIVE_INFINITY;
-    const tierB = Number.isInteger(b.costTier) ? b.costTier : Number.POSITIVE_INFINITY;
-    return tierA - tierB
-      || a.providerID.localeCompare(b.providerID)
-      || a.id.localeCompare(b.id);
   });
+  return _.sortBy(entries, [
+    (entry) => (Number.isInteger(entry.costTier) ? entry.costTier : Number.POSITIVE_INFINITY),
+    'providerID',
+    'id',
+  ]);
 }
 
 export function filterCatalog(models, { provider = '', paidType = 'CONFIGURED', trigger = '' } = {}) {

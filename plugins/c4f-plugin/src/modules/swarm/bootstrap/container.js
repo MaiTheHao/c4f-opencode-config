@@ -1,0 +1,106 @@
+import { LIMITS } from '../contract/board-schemas.js';
+import { BusError } from '../contract/domain-errors.js';
+import { createRateLimiter } from '../core/rate-limiter.js';
+import { createWakeEngine } from '../core/wake-engine.js';
+import { createBoardService } from '../core/board-service.js';
+import { createSqliteBoardBackend } from '../adapters/storage-sqlite/backend.js';
+import { createWorkspaceManager } from '../adapters/workspace-git/workspace.js';
+import { createOpenCodeRuntime } from '../adapters/opencode-runtime/runtime.js';
+import * as defaultPrompts from '../adapters/opencode-plugin/prompts.js';
+
+/**
+ * Composition root for the native OpenCode swarm.
+ *
+ * Computes `effectiveLimits` once and shares the same object with the backend,
+ * rate limiter, and board service so configured caps never diverge.
+ *
+ * @param {Object} [opts]
+ * @param {string} [opts.rootDir]
+ * @param {Object} [opts.limits]
+ * @param {Function | { now: Function }} [opts.clock]
+ * @param {Object} [opts.backend]
+ * @param {Object} [opts.workspaceManager]
+ * @param {Object} [opts.runtime]
+ * @param {Object} [opts.rateLimiter]
+ * @param {Object} [opts.prompts]
+ * @param {Object} [opts.ctx]
+ * @param {string} [opts.workspaceRoot]
+ * @returns {Object}
+ */
+export function createSwarmContainer(opts = {}) {
+  const options = opts && typeof opts === 'object' ? opts : {};
+  const {
+    rootDir = process.cwd(),
+    limits,
+    clock,
+    backend: backendOverride,
+    workspaceManager: workspaceManagerOverride,
+    runtime: runtimeOverride,
+    rateLimiter: rateLimiterOverride,
+    prompts: promptsOverride,
+    ctx,
+    workspaceRoot,
+  } = options;
+
+  const effectiveLimits = { ...LIMITS, ...(limits ?? {}) };
+
+  const backend = backendOverride ?? createSqliteBoardBackend({
+    root: rootDir,
+    limits: effectiveLimits,
+    clock,
+  });
+
+  const workspaceManager = workspaceManagerOverride ?? createWorkspaceManager({
+    rootDir,
+    workspaceRoot,
+  });
+
+  const resolvedPrompts = { ...defaultPrompts, ...(promptsOverride ?? {}) };
+
+  const rateLimiter = rateLimiterOverride ?? createRateLimiter({
+    limit: effectiveLimits.rateLimitMax,
+    windowMs: effectiveLimits.rateLimitWindowMs,
+    clock,
+  });
+
+  let runtime = runtimeOverride;
+  if (!runtime) {
+    if (!ctx) {
+      throw new BusError('INVALID_ACTION', {
+        field: 'ctx',
+        message: 'ctx is required to create OpenCode runtime',
+      });
+    }
+    runtime = createOpenCodeRuntime({
+      ctx,
+      prompts: resolvedPrompts,
+      clock,
+      rootDir,
+    });
+  }
+
+  const wakeEngine = createWakeEngine({ backend, clock });
+
+  const boardService = createBoardService({
+    backend,
+    wakeEngine,
+    workerRuntime: runtime,
+    workspaceManager,
+    rateLimiter,
+    limits: effectiveLimits,
+    clock,
+    rootDir,
+  });
+
+  return {
+    backend,
+    wakeEngine,
+    boardService,
+    workspaceManager,
+    runtime,
+    rateLimiter,
+    prompts: resolvedPrompts,
+    rootDir,
+    limits: effectiveLimits,
+  };
+}

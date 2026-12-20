@@ -7,6 +7,7 @@ independent and is registered in `src/modules/registry.js`.
 | --- | --- |
 | `codeRetrieval` | Native `code_retrieval` tool: Tree-sitter AST + BM25 code/docs search |
 | `updateCheck` | Background probe of both C4F config repos, surfaced as an advisory in the next prompt |
+| `swarm` | Multi-agent swarm coordination board, tools, hooks, and `/swarm` command |
 
 ## Module: code-retrieval
 
@@ -143,6 +144,7 @@ c4f-plugin/
 ├── index.js                          # Server part: Plugin.define({ id: 'c4f-plugin', setup })
 ├── src/
 │   ├── setup.js                      # Sequential registry runner + lifecycle
+│   ├── shared/                       # Shared option, env, fs, and lifecycle helpers
 │   └── modules/
 │       ├── registry.js               # Ordered module registry
 │       ├── code-retrieval/           # Native tool + Python indexer
@@ -154,10 +156,16 @@ c4f-plugin/
 │       │   ├── schema.js             # Tool name, description, input schema
 │       │   └── scripts/              # Python indexer (config, index, parser, storage, tokenizer)
 │       │       └── parsers/          # Một file cho mỗi định dạng (code AST, python, yaml, markdown, json, html, css, xml)
-│       └── check-for-update/         # run(ctx, options) → probe + prompt advisory
-│           ├── index.js              # Probe scheduler + prompt hook
-│           ├── probe.js              # git probe + state file
-│           └── warn.js               # Advisory block + signature
+│       ├── check-for-update/         # run(ctx, options) → probe + prompt advisory
+│       │   ├── index.js              # Probe scheduler + prompt hook
+│       │   ├── probe.js              # git probe + state file
+│       │   └── warn.js               # Advisory block + signature
+│       └── swarm/                    # run(ctx, options) → native swarm plugin module
+│           ├── index.js              # Module entry point
+│           ├── bootstrap/            # Container wiring + plugin factory
+│           ├── contract/             # Constants, schemas, domain errors, version
+│           ├── core/                 # Board service, wake engine, spaces, mentions
+│           └── adapters/             # OpenCode plugin/runtime, SQLite store, git workspace
 └── test/
 ```
 
@@ -183,14 +191,18 @@ To add a feature:
 ## Installation
 
 For a global installation, place this directory at `~/.config/opencode/plugins/c4f-plugin/`. For a
-project-local installation, use `.opencode/plugins/c4f-plugin/`. OpenCode loads local plugin package
-directories from these directories at startup.
+project-local installation, use `.opencode/plugins/c4f-plugin/`. Dependencies are managed by the
+repository root `package.json`; OpenCode loads local plugin directories from these locations at
+startup.
 
 ## Development
 
+Run from the repository root:
+
 ```bash
-npm test
-npm run check
+node --check plugins/c4f-plugin/index.js
+node --test plugins/c4f-plugin/test/*.test.js
+python3 -m unittest discover -s plugins/c4f-plugin/test -p "test_*.py"
 ```
 
 The indexer can also be used directly:

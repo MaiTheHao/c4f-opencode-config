@@ -238,7 +238,6 @@ Windows: run the same commands in PowerShell with the script path
 ├── plugins/                 # Native plugins (loaded by OpenCode)
 │   ├── model-insights/      # Live availability, pricing, variants, task triggers (read-only)
 │   └── c4f-plugin/          # Repo update check + native code_retrieval tool
-├── AGENTS.md                # Global working agreement (retrieval, evidence, change, safety rules)
 ├── package.json             # Dependencies (@opencode/plugin, effect, typescript)
 └── opencode.jsonc           # Local OpenCode config (gitignored)
 ```

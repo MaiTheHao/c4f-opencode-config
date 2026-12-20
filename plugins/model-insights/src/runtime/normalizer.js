@@ -1,8 +1,7 @@
+import _ from 'lodash';
 import { classifyCost, extractPrice } from '../insights/pricing.js';
 import { normalizeProviderID, normalizeModelID } from '../config/schema.js';
 import { extractVariantIDs } from './variants.js';
-
-const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 function modelIDOf(model) {
   if (typeof model.id === 'string' && model.id.trim()) return model.id.trim();
@@ -20,7 +19,7 @@ export function normalizeRegistryModels(models) {
   const normalized = [];
   const seen = new Set();
   for (const model of models) {
-    if (!isRecord(model) || model.enabled !== true) continue;
+    if (!_.isPlainObject(model) || model.enabled !== true) continue;
 
     const providerRaw = typeof model.providerID === 'string' ? model.providerID.trim() : '';
     const rawID = modelIDOf(model);
@@ -47,14 +46,13 @@ export function normalizeRegistryModels(models) {
     }));
   }
 
-  normalized.sort((a, b) => a.providerID.localeCompare(b.providerID) || a.id.localeCompare(b.id));
-  return normalized;
+  return _.sortBy(normalized, ['providerID', 'id']);
 }
 
 /** Count records that Runtime does not explicitly mark as enabled. */
 export function countUnavailableRegistryModels(models) {
   if (!Array.isArray(models)) return 0;
-  return models.filter((model) => isRecord(model) && model.enabled !== true).length;
+  return models.filter((model) => _.isPlainObject(model) && model.enabled !== true).length;
 }
 
 /** Accept the standard OpenCode { data } response and array test adapters. */

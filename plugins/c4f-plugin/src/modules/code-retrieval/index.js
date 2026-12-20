@@ -1,3 +1,4 @@
+import { resolveEnv, safeDispose } from '../../shared/index.js';
 import {
   DEFAULT_TOP_K,
   MAX_TOP_K,
@@ -117,11 +118,7 @@ export async function registerCodeRetrievalTool({ ctx, options, openStore = open
 
   return {
     async dispose() {
-      if (typeof transformResult === 'function') {
-        await transformResult();
-      } else {
-        await transformResult?.dispose?.();
-      }
+      await safeDispose(transformResult);
       await disposeSearchStores();
     },
   };
@@ -129,7 +126,7 @@ export async function registerCodeRetrievalTool({ ctx, options, openStore = open
 
 /** Module entry point: search-only, no warm-up, no sync, no spawned processes. */
 export async function run(ctx, input = {}, deps = {}) {
-  const options = normalizeOptions(input, ctx?.env ?? process.env);
+  const options = normalizeOptions(input, resolveEnv(ctx));
   if (!options.enabled) {
     return { options, dispose: async () => {} };
   }

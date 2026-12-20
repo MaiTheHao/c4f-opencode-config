@@ -1,4 +1,5 @@
 import { registry as defaultRegistry } from './modules/registry.js';
+import { disposeAll } from './shared/index.js';
 
 export async function setup(ctx, registry = defaultRegistry) {
   const options = ctx?.options ?? {};
@@ -15,13 +16,5 @@ export async function setup(ctx, registry = defaultRegistry) {
     }
   }
 
-  return async () => {
-    for (const handle of handles.reverse()) {
-      try {
-        await handle?.dispose?.();
-      } catch {
-        // Cleanup errors must not affect OpenCode shutdown.
-      }
-    }
-  };
+  return () => disposeAll(handles);
 }

@@ -1,4 +1,5 @@
-const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+import _ from 'lodash';
+
 const TRIGGER_TAG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 /**
@@ -6,7 +7,7 @@ const TRIGGER_TAG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
  * agent reasoning; it never controls whether OpenCode enables a model.
  */
 export function validateConfig(parsed) {
-  if (!isRecord(parsed)) {
+  if (!_.isPlainObject(parsed)) {
     throw new Error('config: expected a JSON object');
   }
 
@@ -29,7 +30,7 @@ export function validateConfig(parsed) {
   for (let index = 0; index < parsed.models.length; index += 1) {
     const entry = parsed.models[index];
     const path = `config: models[${index}]`;
-    if (!isRecord(entry)) throw new Error(`${path} must be an object`);
+    if (!_.isPlainObject(entry)) throw new Error(`${path} must be an object`);
 
     for (const key of Object.keys(entry)) {
       if (!['id', 'providerID', 'costTier', 'triggers'].includes(key)) {

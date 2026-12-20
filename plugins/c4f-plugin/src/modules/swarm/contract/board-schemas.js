@@ -1,0 +1,280 @@
+import { BusError } from './domain-errors.js';
+
+export const LIMITS = Object.freeze({
+  maxSpaces: 16,
+  maxMessagesPerSpace: 100000,
+  maxSpaceBytes: 268435456,
+  maxAddBatch: 16,
+  defaultReadLimit: 20,
+  readBoardMaxBytes: 65536,
+  maxTextChars: 65536,
+  maxTitleChars: 200,
+  maxDescriptionChars: 512,
+  maxLiveWorkers: 0,
+  rateLimitMax: 10,
+  rateLimitWindowMs: 60000,
+});
+
+const READ_BOARD_MAX_LIMIT = 500;
+const SPACE_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+const MEMBER_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
+const CHANNEL_RE = /^[a-z][a-z0-9-]{0,23}$/;
+const WORKSPACES = new Set(['inherit', 'share', 'branch']);
+const SWARM_ACTIONS = new Set(['status', 'models', 'title', 'add', 'kill', 'model', 'channel']);
+const CHANNEL_OPS = new Set(['create', 'archive', 'subscribe', 'unsubscribe', 'list']);
+
+function fail(code, details) {
+  throw new BusError(code, details);
+}
+
+function requireField(input, field) {
+  if (input[field] === undefined) fail('INVALID_ACTION', { field });
+}
+
+export function validateSpaceId(space) {
+  if (typeof space !== 'string' || space.length > 64 || !SPACE_RE.test(space)) {
+    fail('INVALID_SPACE', { space });
+  }
+  return space;
+}
+
+export function validateMemberName(name) {
+  if (typeof name !== 'string' || !MEMBER_RE.test(name)
+    || name === 'all' || name === 'coordinator' || name.startsWith('coordinator-')) {
+    fail('INVALID_ID', { name });
+  }
+  return name;
+}
+
+function validateTargetName(name) {
+  if (typeof name !== 'string' || !MEMBER_RE.test(name)
+    || name === 'all' || name.startsWith('coordinator-')) {
+    fail('INVALID_ID', { name });
+  }
+  return name;
+}
+
+export function validateChannelName(channel) {
+  if (typeof channel !== 'string' || !CHANNEL_RE.test(channel)
+    || channel === 'all' || channel === 'here') {
+    fail('INVALID_CHANNEL', { channel });
+  }
+  return channel;
+}
+
+export function validateDescription(description) {
+  if (description === undefined) return undefined;
+  if (typeof description !== 'string' || description.length > LIMITS.maxDescriptionChars) {
+    fail('INVALID_DESCRIPTION', {});
+  }
+  return description;
+}
+
+export function validateTitle(title) {
+  if (typeof title !== 'string' || title.trim().length === 0 || title.length > LIMITS.maxTitleChars) {
+    fail('INVALID_ACTION', { field: 'title' });
+  }
+  return title;
+}
+
+export function validateBoardPost(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) fail('INVALID_POST', {});
+  const { text } = input;
+  if (typeof text !== 'string' || text.trim().length === 0 || text.length > LIMITS.maxTextChars) {
+    fail('INVALID_POST', {});
+  }
+  const channel = input.channel === undefined ? undefined : validateChannelName(input.channel);
+  return { text, channel };
+}
+
+function validateBrief(brief) {
+  if (typeof brief !== 'string' || brief.trim().length === 0 || brief.length > LIMITS.maxTextChars) {
+    fail('INVALID_ACTION', { field: 'brief' });
+  }
+  return brief;
+}
+
+function validateModelName(model) {
+  if (typeof model !== 'string' || model.trim().length === 0) {
+    fail('INVALID_ACTION', { field: 'model' });
+  }
+  return model;
+}
+
+function validateAgentName(agent) {
+  if (typeof agent !== 'string' || agent.trim().length === 0) {
+    fail('INVALID_ACTION', { field: 'agent' });
+  }
+  return agent;
+}
+
+function validateAddAction(input) {
+  requireField(input, 'name');
+  const name = validateMemberName(input.name);
+  requireField(input, 'brief');
+  const brief = validateBrief(input.brief);
+
+  let n;
+  if (input.n !== undefined) {
+    if (!Number.isInteger(input.n) || input.n < 1) fail('INVALID_ACTION', { field: 'n' });
+    n = input.n;
+  }
+
+  let tasks;
+  if (input.tasks !== undefined) {
+    if (!Array.isArray(input.tasks) || input.tasks.length === 0) {
+      fail('INVALID_ACTION', { field: 'tasks' });
+    }
+    tasks = input.tasks.map((task, index) => {
+      if (typeof task !== 'string' || task.trim().length === 0 || task.length > LIMITS.maxTextChars) {
+        fail('INVALID_ACTION', { field: 'tasks', index });
+      }
+      return task;
+    });
+  }
+
+  let model;
+  if (input.model !== undefined && input.model !== '') model = validateModelName(input.model);
+
+  let agent;
+  if (input.agent !== undefined && input.agent !== '') agent = validateAgentName(input.agent);
+
+  const workspace = input.workspace === undefined ? 'inherit' : input.workspace;
+  if (typeof workspace !== 'string' || !WORKSPACES.has(workspace)) {
+    fail('INVALID_ACTION', { field: 'workspace', workspace });
+  }
+
+  let channels;
+  if (input.channels !== undefined) {
+    if (!Array.isArray(input.channels)) fail('INVALID_ACTION', { field: 'channels' });
+    channels = input.channels.map((channel) => validateChannelName(channel));
+  }
+
+  const out = { action: 'add', name, brief, workspace };
+  if (n !== undefined) out.n = n;
+  if (tasks !== undefined) out.tasks = tasks;
+  if (model !== undefined) out.model = model;
+  if (agent !== undefined) out.agent = agent;
+  if (channels !== undefined) out.channels = channels;
+  return out;
+}
+
+function validateKillAction(input) {
+  requireField(input, 'name');
+  const name = validateTargetName(input.name);
+  let discard = false;
+  if (input.discard_changes !== undefined) {
+    if (typeof input.discard_changes !== 'boolean') {
+      fail('INVALID_ACTION', { field: 'discard_changes' });
+    }
+    discard = input.discard_changes;
+  }
+  return { action: 'kill', name, discard_changes: discard };
+}
+
+function validateModelAction(input) {
+  requireField(input, 'model');
+  const model = validateModelName(input.model);
+  let all = false;
+  if (input.all !== undefined) {
+    if (typeof input.all !== 'boolean') fail('INVALID_ACTION', { field: 'all' });
+    all = input.all;
+  }
+  if (input.name === 'all') all = true;
+  if (all) {
+    if (input.name !== undefined && input.name !== 'all') fail('INVALID_ACTION', { field: 'name' });
+    return { action: 'model', all: true, model };
+  }
+  requireField(input, 'name');
+  return { action: 'model', name: validateTargetName(input.name), model };
+}
+
+function validateChannelAction(input) {
+  if (typeof input.op !== 'string' || !CHANNEL_OPS.has(input.op)) {
+    fail('INVALID_ACTION', { field: 'op', op: input.op });
+  }
+  if (input.op === 'list') return { action: 'channel', op: 'list' };
+  requireField(input, 'channel');
+  const channel = validateChannelName(input.channel);
+  if (input.op === 'create' && channel === 'main') fail('INVALID_CHANNEL', { channel });
+  const out = { action: 'channel', op: input.op, channel };
+  if (input.op === 'create' && input.topic !== undefined) {
+    out.topic = validateDescription(input.topic);
+  }
+  if ((input.op === 'subscribe' || input.op === 'unsubscribe') && input.name !== undefined) {
+    out.name = validateTargetName(input.name);
+  }
+  return out;
+}
+
+export function validateSwarmAction(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) fail('INVALID_ACTION', {});
+  const { action } = input;
+  if (typeof action !== 'string' || !SWARM_ACTIONS.has(action)) {
+    fail('INVALID_ACTION', { action });
+  }
+  if (action === 'status' || action === 'models') return { action };
+  if (action === 'title') return { action, title: validateTitle(input.title) };
+  if (action === 'add') return validateAddAction(input);
+  if (action === 'kill') return validateKillAction(input);
+  if (action === 'model') return validateModelAction(input);
+  return validateChannelAction(input);
+}
+
+export function validateReadBoard(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    fail('INVALID_ACTION', { field: 'readBoard' });
+  }
+  let limit = LIMITS.defaultReadLimit;
+  if (input.limit !== undefined) {
+    if (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > READ_BOARD_MAX_LIMIT) {
+      fail('INVALID_ACTION', { field: 'limit' });
+    }
+    limit = input.limit;
+  }
+  let seqs;
+  if (input.seqs !== undefined) {
+    if (!Array.isArray(input.seqs)) fail('INVALID_ACTION', { field: 'seqs' });
+    seqs = input.seqs.map((seq) => {
+      if (!Number.isInteger(seq) || seq < 0) fail('INVALID_ACTION', { field: 'seqs' });
+      return seq;
+    });
+  }
+  let since;
+  if (input.since !== undefined) {
+    if (!Number.isInteger(input.since) || input.since < 0) {
+      fail('INVALID_ACTION', { field: 'since' });
+    }
+    since = input.since;
+  }
+  let status = false;
+  if (input.status !== undefined) {
+    if (typeof input.status !== 'boolean') fail('INVALID_ACTION', { field: 'status' });
+    status = input.status;
+  }
+  let channel;
+  if (input.channel !== undefined) {
+    channel = input.channel === '*' ? '*' : validateChannelName(input.channel);
+  }
+  const out = { limit, status };
+  if (seqs !== undefined) out.seqs = seqs;
+  if (since !== undefined) out.since = since;
+  if (channel !== undefined) out.channel = channel;
+  return out;
+}
+
+export function validateSwarmWait(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) fail('INVALID_WAIT', {});
+  if (input.since === undefined) fail('INVALID_WAIT', { field: 'since' });
+  if (!Number.isInteger(input.since) || input.since < 0) {
+    fail('INVALID_WAIT', { field: 'since' });
+  }
+  let mentionsOnly = true;
+  if (input.mentions_only !== undefined) {
+    if (typeof input.mentions_only !== 'boolean') {
+      fail('INVALID_WAIT', { field: 'mentions_only' });
+    }
+    mentionsOnly = input.mentions_only;
+  }
+  return { since: input.since, mentions_only: mentionsOnly };
+}

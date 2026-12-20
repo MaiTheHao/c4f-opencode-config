@@ -1,3 +1,5 @@
+import _ from 'lodash';
+
 const MAX_DETAIL = 900;
 
 function oneLine(text) {
@@ -20,7 +22,7 @@ function sanitizeCell(text) {
 
 /** Pure renderer: search hits as a rank/symbol/file/lines table, best (lowest bm25) first. */
 export function renderSearch({ query, root, hits }) {
-  const ordered = [...(Array.isArray(hits) ? hits : [])].sort((a, b) => a.score - b.score);
+  const ordered = _.sortBy(Array.isArray(hits) ? hits : [], 'score');
   const lines = [
     `**${ordered.length} hit(s)** for \`${sanitizeCell(oneLine(query))}\` in \`${sanitizeCell(root)}\``,
   ];

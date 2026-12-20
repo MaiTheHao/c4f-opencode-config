@@ -1,7 +1,8 @@
-import { access } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { fileExists, isEnabled } from '../../shared/index.js';
 
 export const DEFAULT_TOP_K = 5;
 export const MAX_TOP_K = 50;
@@ -29,7 +30,7 @@ export class RetrievalConfigError extends Error {
  */
 export function normalizeOptions(input = {}, env = process.env) {
   return {
-    enabled: input.enabled !== false && env.C4F_RETRIEVAL_TOOL !== '0',
+    enabled: isEnabled(input, 'C4F_RETRIEVAL_TOOL', env),
     scriptsDir: String(input.scriptsDir ?? env.C4F_RETRIEVAL_SCRIPTS ?? DEFAULT_SCRIPTS_DIR),
     root: String(input.root ?? env.C4F_RETRIEVAL_ROOT ?? ''),
     db: String(input.db ?? env.C4F_RETRIEVAL_DB ?? ''),
@@ -107,23 +108,11 @@ export function resolveDbPath({ options, root }) {
   return canonicalize(candidate);
 }
 
-/** The database is the opt-in flag: it exists only after an explicit index. */
-export async function indexExists(dbPath) {
-  try {
-    await access(dbPath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** Fail early with an actionable message instead of a missing-file search. */
 export async function resolveScriptsDir(options) {
   const scriptsDir = options.scriptsDir;
   const entry = resolve(scriptsDir, 'index.py');
-  try {
-    await access(entry);
-  } catch {
+  if (!(await fileExists(entry))) {
     throw new RetrievalConfigError(
       `Retrieval indexer not found at ${entry}. The plugin ships scripts/ beside its module; set codeRetrieval.scriptsDir or C4F_RETRIEVAL_SCRIPTS only for a custom location.`,
       { scriptsDir, entry },

@@ -1,5 +1,6 @@
 import * as checkForUpdate from './check-for-update/index.js';
 import * as codeRetrieval from './code-retrieval/index.js';
+import * as swarm from './swarm/index.js';
 
 /**
  * Ordered module registry. Each value is a module namespace that exposes
@@ -9,4 +10,5 @@ import * as codeRetrieval from './code-retrieval/index.js';
 export const registry = {
   codeRetrieval,
   updateCheck: checkForUpdate,
+  swarm,
 };

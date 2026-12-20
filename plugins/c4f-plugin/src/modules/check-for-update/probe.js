@@ -1,14 +1,19 @@
 import { execFile } from 'node:child_process';
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
+
+import _ from 'lodash';
+import { readJsonFile, writeJsonAtomic } from '../../shared/index.js';
 
 const run = promisify(execFile);
 
 export const DEFAULT_FETCH_TIMEOUT_MS = 4_000;
 export const DEFAULT_TTL_MS = 30 * 60 * 1000;
 export const STATE_VERSION = 1;
+
+const DEFAULT_BRANCH = 'master';
 
 function expandHome(path) {
   return path.startsWith('~/') ? join(homedir(), path.slice(2)) : path;
@@ -20,13 +25,13 @@ export function defaultTargets() {
       name: 'c4f-opencode-config',
       role: 'main',
       path: join(homedir(), '.config', 'opencode'),
-      branch: 'master',
+      branch: DEFAULT_BRANCH,
     },
     {
       name: 'c4f-agent-skills',
       role: 'skills',
       path: join(homedir(), '.agents', 'skills'),
-      branch: 'master',
+      branch: DEFAULT_BRANCH,
     },
   ];
 }
@@ -38,12 +43,14 @@ export function defaultStateFile() {
 
 export function labelFor(path) {
   const home = homedir();
-  return path === home ? '~' : path.startsWith(home + '/') ? `~/${path.slice(home.length + 1)}` : path;
+  if (path === home) return '~';
+  return path.startsWith(`${home}/`) ? `~/${path.slice(home.length + 1)}` : path;
 }
 
 function firstLine(error) {
   const text = String(error?.stderr || error?.message || error || '').trim();
-  return text.split('\n')[0];
+  const newline = text.indexOf('\n');
+  return newline === -1 ? text : text.slice(0, newline);
 }
 
 function gitEnv() {
@@ -76,7 +83,7 @@ function baseFor(target) {
     role: target.role,
     path,
     label: labelFor(path),
-    branch: target.branch || 'master',
+    branch: target.branch || DEFAULT_BRANCH,
   };
 }
 
@@ -103,8 +110,20 @@ async function readCounts(repoPath, ref, timeout) {
   const counts = await git(repoPath, ['rev-list', '--left-right', '--count', `HEAD...${ref}`], timeout);
   if (!counts.ok) return undefined;
 
-  const [ahead, behind] = counts.stdout.split(/\s+/).map((value) => Number.parseInt(value, 10) || 0);
+  const [ahead = 0, behind = 0] = counts.stdout.split(/\s+/).map((value) => Number.parseInt(value, 10) || 0);
   return { ahead, behind };
+}
+
+async function resolveUpstream(repoPath, branch, timeout) {
+  // Prefer the tracked upstream; fall back to origin/<branch> for repos that
+  // were bootstrapped with init + pull (which leaves no @{u}).
+  const tracked = await git(repoPath, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], timeout);
+  if (tracked.ok) return { ok: true, upstream: tracked.stdout, inferred: false };
+
+  const fallback = `origin/${branch}`;
+  const verified = await git(repoPath, ['rev-parse', '--verify', '--quiet', fallback], timeout);
+  if (!verified.ok) return { ok: false, error: 'no upstream tracking' };
+  return { ok: true, upstream: fallback, inferred: true };
 }
 
 export async function probeRepo(target, { fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS, previous } = {}) {
@@ -116,44 +135,35 @@ export async function probeRepo(target, { fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT
     return { ...base, state: 'not-installed' };
   }
 
-  // Prefer the tracked upstream; fall back to origin/<branch> for repos that
-  // were bootstrapped with init + pull (which leaves no @{u}).
-  const upstreamResult = await git(base.path, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], fetchTimeoutMs);
-  let upstream;
-  if (upstreamResult.ok) {
-    upstream = upstreamResult.stdout;
-  } else {
-    const fallback = `origin/${base.branch}`;
-    const verified = await git(base.path, ['rev-parse', '--verify', '--quiet', fallback], fetchTimeoutMs);
-    if (!verified.ok) {
-      return { ...base, state: 'unknown', error: 'no upstream tracking' };
-    }
-    upstream = fallback;
-    base.inferredUpstream = true;
+  const resolved = await resolveUpstream(base.path, base.branch, fetchTimeoutMs);
+  if (!resolved.ok) {
+    return { ...base, state: 'unknown', error: resolved.error };
   }
+
+  const { upstream } = resolved;
   const slash = upstream.indexOf('/');
   if (slash <= 0 || slash === upstream.length - 1) {
     return { ...base, state: 'unknown', upstream, error: 'invalid upstream' };
   }
 
   const remote = upstream.slice(0, slash);
-  base.upstream = upstream;
+  const meta = resolved.inferred ? { ...base, upstream, inferredUpstream: true } : { ...base, upstream };
 
   const fetched = await git(base.path, ['fetch', '--quiet', '--no-tags', remote], fetchTimeoutMs);
   if (!fetched.ok && hasReusableState(previous, upstream)) {
-    return reuseState(previous, base, upstream, fetched.error);
+    return reuseState(previous, meta, upstream, fetched.error);
   }
 
   // Offline with no previous state: still try local refs for a best-effort answer.
   const offline = fetched.ok ? undefined : true;
   const counts = await readCounts(base.path, upstream, fetchTimeoutMs);
   if (!counts) {
-    return { ...base, state: 'unknown', offline, error: fetched.error ?? 'cannot compare with upstream' };
+    return { ...meta, state: 'unknown', offline, error: fetched.error ?? 'cannot compare with upstream' };
   }
 
   const head = await git(base.path, ['rev-parse', '--short', 'HEAD'], fetchTimeoutMs);
   return {
-    ...base,
+    ...meta,
     state: counts.behind > 0 ? 'behind' : 'up-to-date',
     ahead: counts.ahead,
     behind: counts.behind,
@@ -165,22 +175,23 @@ export async function probeRepo(target, { fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT
 
 function failedRepo(target, previous, reason) {
   const base = baseFor(target);
+  const error = firstLine(reason);
   if (hasReusableState(previous, previous?.upstream)) {
-    return reuseState(previous, base, previous.upstream, firstLine(reason));
+    return reuseState(previous, base, previous.upstream, error);
   }
-  return { ...base, state: 'unknown', offline: true, error: firstLine(reason) };
+  return { ...base, state: 'unknown', offline: true, error };
 }
 
 export async function probeAll(targets, { fetchTimeoutMs, previous = [] } = {}) {
-  const previousByName = new Map(previous.map((repo) => [repo.name, repo]));
+  const previousByName = _.keyBy(previous, 'name');
   const settled = await Promise.allSettled(
-    targets.map((target) => probeRepo(target, { fetchTimeoutMs, previous: previousByName.get(target.name) })),
+    targets.map((target) => probeRepo(target, { fetchTimeoutMs, previous: previousByName[target.name] })),
   );
 
   const repos = settled.map((result, index) => {
     if (result.status === 'fulfilled') return result.value;
     const target = targets[index];
-    return failedRepo(target, previousByName.get(target.name), result.reason);
+    return failedRepo(target, previousByName[target.name], result.reason);
   });
 
   return { version: STATE_VERSION, checkedAt: Date.now(), repos };
@@ -196,24 +207,11 @@ export function needsAction(state) {
 }
 
 export async function readState(file) {
-  try {
-    const parsed = JSON.parse(await readFile(file, 'utf8'));
-    return parsed?.version === STATE_VERSION && Array.isArray(parsed.repos) ? parsed : undefined;
-  } catch {
-    return undefined;
-  }
+  const parsed = await readJsonFile(file);
+  return parsed?.version === STATE_VERSION && Array.isArray(parsed.repos) ? parsed : undefined;
 }
 
-export async function writeState(file, state) {
-  const temp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-  try {
-    await mkdir(dirname(file), { recursive: true });
-    await writeFile(temp, JSON.stringify(state, null, 2));
-    await rename(temp, file);
-  } catch {
-    await rm(temp, { force: true }).catch(() => {});
-  }
-}
+export { writeJsonAtomic as writeState };
 
 export function createProbe({ targets = defaultTargets(), stateFile = defaultStateFile(), fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS } = {}) {
   let current;
@@ -224,7 +222,7 @@ export function createProbe({ targets = defaultTargets(), stateFile = defaultSta
     refreshing = (async () => {
       try {
         current = await probeAll(targets, { fetchTimeoutMs, previous: current?.repos });
-        await writeState(stateFile, current);
+        await writeJsonAtomic(stateFile, current);
       } finally {
         refreshing = undefined;
       }
