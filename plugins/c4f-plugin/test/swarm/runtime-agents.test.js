@@ -252,6 +252,8 @@ test('promptsNoLegacyPlanOrWorkerSymbols', () => {
   assert.match(system, /read_board/);
   assert.match(system, /post_message/);
   assert.match(system, /swarm_wait/);
+  assert.match(system, /sleep|poll/i);
+  assert.match(system, /delivered directly to your session/);
   assert.doesNotMatch(system, /worker/i);
 
   const briefing = prompts.peerBriefing({

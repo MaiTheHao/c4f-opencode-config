@@ -249,11 +249,11 @@ test('toolsDescriptionsMentionAgentNamespace', () => {
   const postTool = tools.find((tool) => tool.name === 'post_message');
   assert.match(swarmTool.description, /swarm\/<id>/);
   assert.match(swarmTool.description, /primary\/all/);
-  assert.match(swarmTool.description, /owner-only @all/);
+  assert.match(swarmTool.description, /any live peer may .*send @all/i);
   assert.match(swarmTool.description, /entire starting context/);
   assert.match(swarmTool.input.properties.agent.description, /swarm\/<id>/);
   assert.match(swarmTool.input.properties.agent.description, /primary\/all/);
-  assert.match(postTool.description, /@all is owner-only/);
+  assert.match(postTool.description, /@all to wake peers/);
 
   for (const tool of tools) {
     assert.doesNotMatch(tool.description, /worker/i);

@@ -46,13 +46,6 @@ export function createMessageActions({
         throw new BusError('INVALID_CHANNEL', { space, channel, reason: 'archived' });
       }
       const mentions = parseMentions(parsed.text);
-      if (mentions.all && !isOwner(callerMember)) {
-        throw new BusError('FORBIDDEN', {
-          space,
-          name: callerMember.name,
-          reason: 'broadcast_all',
-        });
-      }
       if (mentions.all) {
         rateLimiter.check(`${callerMember.name}:all`);
       }

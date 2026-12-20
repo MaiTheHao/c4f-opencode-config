@@ -188,6 +188,36 @@ test('countLivePeersExcludesOwnerAndKilled', async (t) => {
   assert.equal(roster.countLivePeers(), 1);
 });
 
+test('maxSpacesEvictsOldestConversationInsteadOfBlocking', async (t) => {
+  const root = await tempRoot(t);
+  let tick = 0;
+  const backend = createSqliteBoardBackend({
+    root,
+    limits: { maxSpaces: 2 },
+    clock: () => (tick += 1),
+  });
+  t.after(() => backend.close());
+
+  assert.equal(backend.spaces.create('sw-z-oldest').created, true);
+  backend.roster('sw-z-oldest').put({
+    name: 'coordinator',
+    sessionID: 'ses-oldest',
+    state: MEMBER_STATE.WORKING,
+    addedBy: null,
+  });
+  assert.equal(backend.spaces.create('sw-a-middle').created, true);
+
+  const third = backend.spaces.create('sw-m-newest');
+  assert.equal(third.created, true);
+  assert.deepEqual(third.pruned, ['sw-z-oldest']);
+  assert.deepEqual(backend.spaces.list().map((space) => space.id), ['sw-a-middle', 'sw-m-newest']);
+  assert.equal(backend.resolveSession('ses-oldest'), null);
+  assert.throws(
+    () => backend.spaces.get('sw-z-oldest'),
+    (err) => err.code === 'UNKNOWN_SPACE',
+  );
+});
+
 test('clockPortObjectWorksInBackendAndRateLimiter', async (t) => {
   const root = await tempRoot(t);
   let ticks = 0;

@@ -22,6 +22,29 @@ function spaceRow(row) {
   };
 }
 
+function pruneOldestTo(db, keepAtMost) {
+  const totalRow = db.prepare('SELECT COUNT(*) AS n FROM spaces').get();
+  let total = Number(totalRow.n) || 0;
+  if (total <= keepAtMost) return [];
+  const rows = db
+    .prepare(
+      `SELECT id FROM spaces
+        ORDER BY created_at ASC, id ASC`,
+    )
+    .all();
+  const pruned = [];
+  const deleteSpace = db.prepare('DELETE FROM spaces WHERE id = ?');
+  let idx = 0;
+  while (total > keepAtMost && idx < rows.length) {
+    const id = rows[idx].id;
+    deleteSpace.run(id);
+    pruned.push(id);
+    total -= 1;
+    idx += 1;
+  }
+  return pruned;
+}
+
 function pruneClosedTo(db, keepAtMost) {
   const totalRow = db.prepare('SELECT COUNT(*) AS n FROM spaces').get();
   let total = Number(totalRow.n) || 0;
@@ -68,15 +91,7 @@ export class SqliteSpaceStore {
       }
 
       const maxSpaces = ctx.limits.maxSpaces ?? LIMITS.maxSpaces;
-      const openRow = db
-        .prepare("SELECT COUNT(*) AS n FROM spaces WHERE state = 'open'")
-        .get();
-      const openCount = Number(openRow.n) || 0;
-      if (openCount >= maxSpaces) {
-        throw new StoreError('SPACE_LIMIT', { space, maxSpaces });
-      }
-
-      const pruned = pruneClosedTo(db, maxSpaces - 1);
+      const pruned = pruneOldestTo(db, Math.max(0, maxSpaces - 1));
 
       const createdAt = attrs.createdAt !== undefined ? attrs.createdAt : ctx.clock();
       const description = attrs.description ?? '';

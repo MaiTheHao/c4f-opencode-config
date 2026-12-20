@@ -433,21 +433,17 @@ test('postWakesTargetsWithSteerDelivery', async (t) => {
   assert.deepEqual(wakeCalls.map((target) => target.delivery), ['steer', 'steer']);
 });
 
-test('postAllOnlyOwnerWithSeparateBucket', async (t) => {
+test('postAllOpenToPeersWithSeparateBucket', async (t) => {
   const rateLimiter = createSpyLimiter();
   const { backend, service, space } = await setup(t, { rateLimiter });
   seedPeer(backend, space, 'peer1', 'coordinator');
   seedPeer(backend, space, 'group-1', 'coordinator');
   seedPeer(backend, space, 'group-2', 'coordinator');
 
-  const beforeSeq = backend.log(space).lastSeq();
-  await expectCode(
-    service.postMessage(space, 'peer1', { text: '@all hello everyone' }),
-    'FORBIDDEN',
-    (err) => err.details?.reason === 'broadcast_all',
-  );
-  assert.equal(backend.log(space).lastSeq(), beforeSeq);
-  assert.equal(rateLimiter.calls.length, 0);
+  rateLimiter.resetCalls();
+  const peerAll = await service.postMessage(space, 'peer1', { text: '@all hello everyone' });
+  assert.equal(peerAll.seq > 0, true);
+  assert.deepEqual(rateLimiter.calls, ['peer1:all', 'peer1']);
 
   rateLimiter.resetCalls();
   await service.postMessage(space, 'coordinator', { text: '@all owner broadcast' });
@@ -455,14 +451,14 @@ test('postAllOnlyOwnerWithSeparateBucket', async (t) => {
 
   rateLimiter.resetCalls();
   rateLimiter.resetCounts();
-  rateLimiter.limited.add('coordinator:all');
+  rateLimiter.limited.add('peer1:all');
   await expectCode(
-    service.postMessage(space, 'coordinator', { text: '@all limited' }),
+    service.postMessage(space, 'peer1', { text: '@all limited' }),
     'RATE_LIMITED',
   );
-  assert.deepEqual(rateLimiter.calls, ['coordinator:all']);
-  assert.equal(rateLimiter.counts.has('coordinator'), false);
-  rateLimiter.limited.delete('coordinator:all');
+  assert.deepEqual(rateLimiter.calls, ['peer1:all']);
+  assert.equal(rateLimiter.counts.has('peer1'), false);
+  rateLimiter.limited.delete('peer1:all');
 
   rateLimiter.resetCalls();
   await service.postMessage(space, 'coordinator', { text: 'normal post' });
