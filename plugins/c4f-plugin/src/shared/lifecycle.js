@@ -5,12 +5,14 @@
 export async function safeDispose(handle) {
   if (!handle) return;
   try {
-    if (typeof handle === 'function') {
-      await handle();
-    } else if (typeof handle.dispose === 'function') {
-      await handle.dispose();
-    } else if (typeof handle.close === 'function') {
-      await handle.close();
+    const target = typeof handle.then === 'function' ? await handle : handle;
+    if (!target) return;
+    if (typeof target === 'function') {
+      await target();
+    } else if (typeof target.dispose === 'function') {
+      await target.dispose();
+    } else if (typeof target.close === 'function') {
+      await target.close();
     }
   } catch {
     // Cleanup errors must not affect OpenCode shutdown.

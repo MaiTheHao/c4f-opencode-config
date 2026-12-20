@@ -302,22 +302,3 @@ export function discoverAgents(options = {}) {
 export function listAgents(options = {}) {
   return discoverAgents(options).agents;
 }
-
-export function listPrimaryAgents(options = {}) {
-  return discoverAgents({ ...options, filter: 'primary' }).agents;
-}
-
-export function formatAgentList(rows = []) {
-  return rows
-    .map((r) => {
-      const desc = String(r.description ?? '')
-        .replace(/\s+/g, ' ')
-        .trim();
-      return desc ? `${r.id}\t${desc}` : r.id;
-    })
-    .join('\n');
-}
-
-export function formatAgentJson(result) {
-  return JSON.stringify(result, null, 2);
-}

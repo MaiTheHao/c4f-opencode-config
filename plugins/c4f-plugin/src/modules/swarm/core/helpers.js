@@ -1,3 +1,5 @@
+import { parseMentions } from './mentions.js';
+
 export function resolveClock(clock, fallback = () => Date.now()) {
   if (typeof clock === 'function') return clock;
   if (clock && typeof clock.now === 'function') return () => clock.now();
@@ -10,6 +12,33 @@ export function matchesMemberName(memberName, mentionName) {
   const suffix = memberName.slice(mentionName.length + 1);
   if (!/^\d+$/.test(suffix)) return false;
   return Number(suffix) > 0;
+}
+
+export function messageMentionsMember(message, member, membersByName = null, subscriptionChannels = null) {
+  const memberName = typeof member === 'string' ? member : member?.name;
+  const parsed = parseMentions(message?.text ?? '');
+  if (parsed.all) return true;
+  if (memberName && parsed.names.some((name) => matchesMemberName(memberName, name))) return true;
+  if (subscriptionChannels
+    && parsed.channels.some((channel) => subscriptionChannels.has(channel))) {
+    return true;
+  }
+  if (memberName === 'coordinator' && membersByName) {
+    const author = membersByName.get(message?.from);
+    if (author && author.addedBy !== null && author.addedBy) {
+      const parent = membersByName.get(author.addedBy);
+      if (parent && parent.killed && parsed.names.includes(author.addedBy)) return true;
+    }
+  }
+  return false;
+}
+
+export function channelMinSeqFor(subscriptions = []) {
+  const channelMinSeq = {};
+  for (const sub of subscriptions) {
+    channelMinSeq[sub.channel] = sub.subscribedAtSeq;
+  }
+  return channelMinSeq;
 }
 
 export function normalizeSubscriptions(list) {

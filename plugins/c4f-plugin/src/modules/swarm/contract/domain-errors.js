@@ -16,7 +16,7 @@ const TABLE = Object.freeze({
   SPACE_CLOSED: Object.freeze({ category: 'CONFLICT', retryable: false }),
   WORKSPACE_DIRTY: Object.freeze({ category: 'CONFLICT', retryable: false }),
   LEGACY_STATE: Object.freeze({ category: 'CONFLICT', retryable: false }),
-  WORKER_CAP: Object.freeze({ category: 'CAPACITY', retryable: false }),
+  PEER_CAP: Object.freeze({ category: 'CAPACITY', retryable: false }),
   SPACE_LIMIT: Object.freeze({ category: 'CAPACITY', retryable: false }),
   SPACE_FULL: Object.freeze({ category: 'CAPACITY', retryable: false }),
   RATE_LIMITED: Object.freeze({ category: 'TRANSIENT', retryable: true }),

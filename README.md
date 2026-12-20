@@ -237,8 +237,8 @@ Windows: run the same commands in PowerShell with the script path
 │   └── c4f-update/          # Bootstrap, update, deps/config seeding
 ├── plugins/                 # Native plugins (loaded by OpenCode)
 │   ├── model-insights/      # Live availability, pricing, variants, task triggers (read-only)
-│   └── c4f-plugin/          # Repo update check + native code_retrieval tool
-├── package.json             # Dependencies (@opencode/plugin, effect, typescript)
+│   └── c4f-plugin/          # Repo update check + code_retrieval + native swarm plugin
+├── package.json             # Dependencies (@opencode/plugin, effect, lodash, typescript)
 └── opencode.jsonc           # Local OpenCode config (gitignored)
 ```
 
@@ -286,6 +286,7 @@ Installed agent IDs are **namespaced by directory** — e.g. `slaves/builder`, `
 |---|---|
 | `model_insights` tool (`list`, `inspect`, `pricing`, `variants`) | Live models: provider, cost class, cost tier, triggers, variants |
 | `code_retrieval` tool (`search`) | Tree-sitter AST + BM25 code search; build or refresh the index with the indexer CLI |
+| Swarm plugin (`c4f-plugin`) | Native `swarm`, `post_message`, `read_board`, `swarm_wait` tools, `/swarm` command, and `swarm/<id>` agents |
 
 `model-insights` is read-only: it never filters, blocks, enables, or disables models.
 Routing policy lives in the agent instructions and `agent-team`; availability, pricing,

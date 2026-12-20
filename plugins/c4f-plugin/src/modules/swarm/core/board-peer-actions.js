@@ -1,0 +1,491 @@
+import { BusError, StoreError } from '../contract/domain-errors.js';
+import { MEMBER_STATE, MESSAGE_KIND } from '../contract/constants.js';
+import { validateMemberName } from '../contract/board-schemas.js';
+import {
+  matchesMemberName,
+  normalizeSubscriptions,
+  toWorkspaceTarget,
+} from './helpers.js';
+import {
+  assertSpaceOpen,
+  canManageTarget,
+  ensureChannel,
+  isDescendant,
+  isDirectChild,
+  isOwner,
+  toDeliveryError,
+} from './board-support.js';
+
+export function createPeerActions({
+  backend,
+  wakeEngine,
+  peerRuntime,
+  workspaceManager,
+  limits: effectiveLimits,
+  now,
+  root,
+}) {
+  function computePeers(action) {
+    const base = action.name;
+    let count;
+    let grouped;
+    if (action.tasks !== undefined) {
+      count = action.tasks.length;
+      grouped = true;
+    } else if (action.n !== undefined) {
+      count = action.n;
+      grouped = count > 1;
+    } else {
+      count = 1;
+      grouped = false;
+    }
+    const peers = [];
+    for (let i = 0; i < count; i += 1) {
+      const index = i + 1;
+      const name = grouped ? `${base}-${index}` : base;
+      validateMemberName(name);
+      const brief = action.tasks !== undefined
+        ? `${action.brief}\n\n${action.tasks[i]}`
+        : action.brief;
+      peers.push({
+        name,
+        base,
+        index,
+        count,
+        brief,
+        groupInfo: { base, index, count },
+      });
+    }
+    return peers;
+  }
+
+  function computeAddChannels(space, caller, action) {
+    const channelStore = backend.channels(space);
+    const allChannels = new Map(channelStore.list().map((record) => [record.name, record]));
+    let effective;
+    if (action.channels !== undefined) {
+      effective = [];
+      for (const channel of action.channels) {
+        const record = ensureChannel(allChannels, space, channel);
+        if (record.archived) {
+          throw new BusError('INVALID_CHANNEL', { space, channel, reason: 'archived' });
+        }
+        if (!effective.includes(channel)) effective.push(channel);
+      }
+    } else if (isOwner(caller)) {
+      effective = ['main'];
+    } else {
+      const subs = normalizeSubscriptions(channelStore.listForMember(caller.name));
+      const callerHome = channelStore.homeChannel(caller.name) ?? 'main';
+      effective = [];
+      if (subs.some((sub) => sub.channel === callerHome) || callerHome === 'main') {
+        effective.push(callerHome);
+      }
+      for (const sub of subs) {
+        if (!effective.includes(sub.channel)) effective.push(sub.channel);
+      }
+      if (!effective.includes('main')) effective.push('main');
+    }
+    const callerHome = channelStore.homeChannel(caller.name) ?? 'main';
+    const home = effective.length > 0 ? effective[0] : callerHome;
+    return { effectiveChannels: effective, home };
+  }
+
+  async function cleanupPrepared(preparedList) {
+    for (const entry of preparedList) {
+      try {
+        await workspaceManager.cleanup(toWorkspaceTarget(entry));
+      } catch {
+        // best effort cleanup
+      }
+    }
+  }
+
+  async function handleAdd(space, caller, action) {
+    assertSpaceOpen(backend, space);
+    const roster = backend.roster(space);
+    const peers = computePeers(action);
+    if (peers.length > effectiveLimits.maxAddBatch) {
+      throw new BusError('INVALID_ACTION', {
+        field: action.tasks !== undefined ? 'tasks' : 'n',
+        maxAddBatch: effectiveLimits.maxAddBatch,
+      });
+    }
+
+    const existingByName = new Map(roster.list().map((member) => [member.name, member]));
+    for (const peer of peers) {
+      if (existingByName.has(peer.name)) {
+        throw new BusError('NAME_CONFLICT', { space, name: peer.name });
+      }
+    }
+
+    const maxLivePeers = Number(effectiveLimits.maxLivePeers) || 0;
+    if (maxLivePeers > 0) {
+      const livePeers = roster.countLivePeers();
+      if (livePeers + peers.length > maxLivePeers) {
+        throw new BusError('PEER_CAP', {
+          space,
+          maxLivePeers,
+          livePeers,
+          requested: peers.length,
+        });
+      }
+    }
+
+    const { effectiveChannels, home } = computeAddChannels(space, caller, action);
+
+    const resolvedAgentId = action.agent !== undefined
+      ? await peerRuntime.resolveAgentId(action.agent)
+      : undefined;
+
+    // Phase 1: prepare workspaces.
+    const prepared = [];
+    try {
+      for (const peer of peers) {
+        let result;
+        try {
+          result = await workspaceManager.prepare({
+            space,
+            mode: action.workspace,
+            name: peer.name,
+            rootDir: root,
+          });
+        } catch (err) {
+          throw toDeliveryError(err, { phase: 'prepare', name: peer.name });
+        }
+        prepared.push(toWorkspaceTarget({
+          space,
+          name: peer.name,
+          mode: result?.mode ?? action.workspace,
+          path: result?.path,
+          branch: result?.branch ?? null,
+          rootDir: result?.rootDir ?? root,
+        }));
+      }
+    } catch (err) {
+      await cleanupPrepared(prepared);
+      throw toDeliveryError(err, { phase: 'prepare' });
+    }
+
+    // Phase 2: create peer sessions (no prompt yet).
+    const created = [];
+    try {
+      for (let i = 0; i < prepared.length; i += 1) {
+        const entry = prepared[i];
+        const peer = peers[i];
+        let result;
+        try {
+          result = await peerRuntime.createPeerSession({
+            space,
+            name: entry.name,
+            model: action.model,
+            agent: resolvedAgentId,
+            workspacePath: entry.path,
+            rootDir: entry.rootDir,
+          });
+        } catch (err) {
+          throw toDeliveryError(err, { phase: 'create', name: entry.name });
+        }
+        created.push({
+          entry: { ...entry, ...peer, workspacePath: result?.workspacePath ?? entry.path },
+          sessionID: result?.sessionID,
+        });
+      }
+    } catch (err) {
+      await cleanupPrepared(prepared);
+      throw toDeliveryError(err, { phase: 'create' });
+    }
+
+    // Phase 3: one transaction for BRIEF + roster + subscriptions.
+    let committed;
+    try {
+      committed = backend.transaction(() => {
+        const logStore = backend.log(space);
+        const rosterStore = backend.roster(space);
+        const channelStore = backend.channels(space);
+        const out = [];
+        for (const item of created) {
+          const entry = item.entry;
+          const briefRecord = logStore.append({
+            kind: MESSAGE_KIND.BRIEF,
+            from: caller.name,
+            text: `@${entry.name} ${entry.brief}`,
+            channel: home,
+            time: now(),
+          });
+          const rosterRecord = rosterStore.put({
+            name: entry.name,
+            sessionID: item.sessionID,
+            model: action.model ?? null,
+            wakeMode: 'mentions',
+            state: MEMBER_STATE.WORKING,
+            waitSince: null,
+            lastReadSeq: briefRecord.seq,
+            lastNudgedSeq: 0,
+            killed: false,
+            addedBy: caller.name,
+            workspace: entry.mode,
+            workspacePath: entry.workspacePath,
+          });
+          channelStore.subscribe('main', entry.name, briefRecord.seq, {
+            home: home === 'main',
+          });
+          if (home !== 'main') {
+            channelStore.subscribe(home, entry.name, briefRecord.seq, { home: true });
+          }
+          for (const channel of effectiveChannels) {
+            if (channel === 'main' || channel === home) continue;
+            channelStore.subscribe(channel, entry.name, briefRecord.seq, { home: false });
+          }
+          out.push({
+            entry,
+            sessionID: item.sessionID,
+            briefRecord,
+            rosterRecord,
+          });
+        }
+        return out;
+      });
+    } catch (err) {
+      await cleanupPrepared(prepared);
+      if (err instanceof BusError || err instanceof StoreError) throw err;
+      if (err && (err.name === 'BusError' || err.name === 'StoreError')) throw err;
+      throw new StoreError('PERSIST_FAILED', {
+        cause: err?.message ?? String(err),
+      });
+    }
+
+    // Phase 4: brief each peer.
+    const briefedSessions = [];
+    try {
+      for (const item of committed) {
+        try {
+          await peerRuntime.briefPeer({
+            sessionID: item.sessionID,
+            space,
+            name: item.entry.name,
+            brief: item.entry.brief,
+            channel: home,
+            seq: item.briefRecord.seq,
+            groupInfo: item.entry.groupInfo,
+            channels: [...effectiveChannels],
+            groupIndex: item.entry.index,
+            groupCount: item.entry.count,
+            from: caller.name,
+          });
+        } catch (err) {
+          throw toDeliveryError(err, { phase: 'brief', name: item.entry.name });
+        }
+        briefedSessions.push(item.sessionID);
+      }
+    } catch (err) {
+      for (const sessionID of briefedSessions) {
+        try {
+          await peerRuntime.interruptTurn(sessionID);
+        } catch {
+          // best effort interrupt
+        }
+      }
+      await cleanupPrepared(prepared);
+      try {
+        backend.transaction(() => {
+          const rosterStore = backend.roster(space);
+          const channelStore = backend.channels(space);
+          for (const item of committed) {
+            rosterStore.delete(item.entry.name);
+            channelStore.removeMemberSubscriptions(item.entry.name);
+          }
+        });
+      } catch {
+        // best effort rollback
+      }
+      wakeEngine.invalidateSpace(space);
+      throw toDeliveryError(err, { phase: 'brief' });
+    }
+
+    for (const item of committed) {
+      wakeEngine.noteAppend(space, item.briefRecord);
+      wakeEngine.noteMember(item.rosterRecord);
+    }
+
+    return {
+      peers: committed.map((item) => ({
+        name: item.entry.name,
+        sessionID: item.sessionID,
+        seq: item.briefRecord.seq,
+        workspace: item.entry.mode,
+        workspacePath: item.entry.workspacePath,
+        channels: [...effectiveChannels],
+        agent: resolvedAgentId ?? null,
+      })),
+    };
+  }
+
+  async function handleKill(space, caller, action) {
+    assertSpaceOpen(backend, space);
+    const roster = backend.roster(space);
+    const members = roster.list();
+    const targets = members.filter((member) => matchesMemberName(member.name, action.name));
+    if (targets.length === 0) {
+      throw new BusError('UNKNOWN_TARGET', { space, name: action.name });
+    }
+    for (const target of targets) {
+      if (isOwner(target) || target.name === 'coordinator') {
+        throw new BusError('FORBIDDEN', {
+          space,
+          name: target.name,
+          reason: 'coordinator',
+        });
+      }
+      if (target.name === caller.name) {
+        throw new BusError('FORBIDDEN', {
+          space,
+          name: target.name,
+          reason: 'self',
+        });
+      }
+      if (!isOwner(caller) && !isDirectChild(caller, target)) {
+        throw new BusError('OWNERSHIP_DENIED', {
+          space,
+          name: target.name,
+          caller: caller.name,
+        });
+      }
+    }
+
+    let discarded = false;
+    for (const target of targets) {
+      if (target.killed || target.state === MEMBER_STATE.KILLED) continue;
+      if (target.workspace !== 'share' && target.workspace !== 'branch') continue;
+      let info;
+      try {
+        info = await workspaceManager.inspect(toWorkspaceTarget({
+          space,
+          mode: target.workspace,
+          path: target.workspacePath,
+          name: target.name,
+          rootDir: root,
+        }));
+      } catch (err) {
+        throw toDeliveryError(err, { phase: 'inspect', name: target.name });
+      }
+      const dirty = Boolean(info?.dirty);
+      const unmerged = Boolean(info?.unmerged);
+      if (dirty || unmerged) {
+        if (action.discard_changes !== true) {
+          throw new BusError('WORKSPACE_DIRTY', {
+            space,
+            name: target.name,
+            dirty,
+            unmerged,
+          });
+        }
+        discarded = true;
+      }
+    }
+
+    for (const target of targets) {
+      if (target.killed || target.state === MEMBER_STATE.KILLED) continue;
+      try {
+        await workspaceManager.cleanup(toWorkspaceTarget({
+          space,
+          mode: target.workspace,
+          path: target.workspacePath,
+          name: target.name,
+          rootDir: root,
+        }));
+      } catch (err) {
+        throw toDeliveryError(err, { phase: 'cleanup', name: target.name });
+      }
+    }
+
+    let outcome;
+    try {
+      outcome = backend.transaction(() => {
+        const rosterStore = backend.roster(space);
+        const updated = [];
+        for (const target of targets) {
+          updated.push(rosterStore.update(target.name, {
+            killed: true,
+            state: MEMBER_STATE.KILLED,
+            updatedAt: now(),
+          }));
+        }
+        const killedNames = new Set(targets.map((target) => target.name));
+        const orphanedHelpers = rosterStore.list()
+          .filter((member) => !member.killed
+            && member.state !== MEMBER_STATE.KILLED
+            && member.addedBy !== null
+            && member.addedBy
+            && killedNames.has(member.addedBy))
+          .map((member) => member.name);
+        return { updated, orphanedHelpers };
+      });
+    } catch (err) {
+      if (err instanceof BusError || err instanceof StoreError) throw err;
+      throw new StoreError('PERSIST_FAILED', { cause: err?.message ?? String(err) });
+    }
+    for (const member of outcome.updated) wakeEngine.noteMember(member);
+    return {
+      killed: targets.map((target) => target.name),
+      orphanedHelpers: outcome.orphanedHelpers,
+      discarded,
+    };
+  }
+
+  async function handleModel(space, caller, action) {
+    assertSpaceOpen(backend, space);
+    const roster = backend.roster(space);
+    const members = roster.list();
+    let targets;
+    if (action.all) {
+      if (isOwner(caller)) {
+        targets = members.filter((member) => !isOwner(member)
+          && !member.killed
+          && member.state !== MEMBER_STATE.KILLED);
+      } else {
+        targets = members.filter((member) => !member.killed
+          && member.state !== MEMBER_STATE.KILLED
+          && (member.name === caller.name
+            || isDescendant(members, caller.name, member.name)));
+      }
+    } else {
+      targets = members.filter((member) => matchesMemberName(member.name, action.name));
+      if (targets.length === 0) {
+        throw new BusError('UNKNOWN_TARGET', { space, name: action.name });
+      }
+    }
+    for (const target of targets) {
+      if (target.killed || target.state === MEMBER_STATE.KILLED) {
+        throw new BusError('FORBIDDEN', {
+          space,
+          name: target.name,
+          reason: MEMBER_STATE.KILLED,
+        });
+      }
+      const allowed = action.all
+        ? !isOwner(target) && (isOwner(caller)
+          || target.name === caller.name
+          || isDescendant(members, caller.name, target.name))
+        : canManageTarget(caller, target);
+      if (!allowed) {
+        throw new BusError('OWNERSHIP_DENIED', {
+          space,
+          name: target.name,
+          caller: caller.name,
+        });
+      }
+    }
+    const updated = backend.transaction(() => targets.map((target) => roster.update(target.name, {
+      model: action.model,
+      updatedAt: now(),
+    })));
+    for (const member of updated) wakeEngine.noteMember(member);
+    return {
+      updated: updated.map((member) => member.name),
+      model: action.model,
+    };
+  }
+
+  return { handleAdd, handleKill, handleModel };
+}

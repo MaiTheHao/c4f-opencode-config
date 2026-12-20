@@ -238,7 +238,7 @@ export class SqliteChannelStore {
     return ctx.guard(() => {
       const rows = ctx.db
         .prepare(
-          `SELECT a.space, a.id, a.description, a.role, a.session_id, a.model,
+          `SELECT a.space, a.id, a.description, a.session_id, a.model,
                   a.wake_mode, a.state, a.wait_since, a.last_read_seq,
                   a.last_nudged_seq, a.killed, a.added_by, a.workspace,
                   a.workspace_path, a.updated_at

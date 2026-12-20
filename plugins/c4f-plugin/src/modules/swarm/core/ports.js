@@ -39,7 +39,6 @@
  * @typedef {Object} MemberRecord
  * @property {string} name
  * @property {string} space
- * @property {'coordinator'|'worker'} role
  * @property {string} sessionID
  * @property {string|null} [model]
  * @property {'mentions'|'anything'} wakeMode
@@ -62,7 +61,7 @@
  * @property {(name: string, patch: Object) => MemberRecord} update
  * @property {(name: string) => void} delete
  * @property {(sessionID: string) => MemberRecord | null} findBySession
- * @property {() => number} countLiveWorkers
+ * @property {() => number} countLivePeers
  */
 
 /**
@@ -133,15 +132,17 @@
  */
 
 /**
- * @typedef {Object} WorkerRuntimePort
- * @property {(opts: Object) => Promise<{ sessionID: string, workspacePath: string }>} createWorkerSession
- * @property {(opts: Object) => Promise<void>} briefWorker
+ * @typedef {Object} PeerRuntimePort
+ * @property {(opts: Object) => Promise<{ sessionID: string, workspacePath: string }>} createPeerSession
+ * @property {(opts: Object) => Promise<void>} briefPeer
  * @property {(opts: Object) => Promise<void>} wakeMember
  * @property {(opts: Object) => Promise<void>} sendPrompt
  * @property {(sessionID: string) => Promise<void>} interruptTurn
  * @property {() => Promise<Array<Object>>} listModels
  * @property {(opts?: Object) => Promise<Array<Object>>} listAgents
  * @property {(opts?: Object) => Promise<Array<Object>>} listPrimaryAgents
+ * @property {() => Array<Object>} peekPrimaryAgents
+ * @property {(requested: string) => Promise<string>} resolveAgentId
  */
 
 /**

@@ -7,6 +7,8 @@ import { createSqliteBoardBackend } from '../adapters/storage-sqlite/backend.js'
 import { createWorkspaceManager } from '../adapters/workspace-git/workspace.js';
 import { createOpenCodeRuntime } from '../adapters/opencode-runtime/runtime.js';
 import * as defaultPrompts from '../adapters/opencode-plugin/prompts.js';
+import { createSwarmAgentRegistry } from '../agents/registry.js';
+import { SWARM_AGENT_DEFINITIONS } from '../agents/definitions/index.js';
 
 /**
  * Composition root for the native OpenCode swarm.
@@ -38,11 +40,15 @@ export function createSwarmContainer(opts = {}) {
     runtime: runtimeOverride,
     rateLimiter: rateLimiterOverride,
     prompts: promptsOverride,
+    definitions: definitionsOverride,
     ctx,
     workspaceRoot,
   } = options;
 
   const effectiveLimits = { ...LIMITS, ...(limits ?? {}) };
+  const registry = createSwarmAgentRegistry(
+    definitionsOverride !== undefined ? definitionsOverride : SWARM_AGENT_DEFINITIONS,
+  );
 
   const backend = backendOverride ?? createSqliteBoardBackend({
     root: rootDir,
@@ -76,6 +82,7 @@ export function createSwarmContainer(opts = {}) {
       prompts: resolvedPrompts,
       clock,
       rootDir,
+      registry,
     });
   }
 
@@ -84,7 +91,7 @@ export function createSwarmContainer(opts = {}) {
   const boardService = createBoardService({
     backend,
     wakeEngine,
-    workerRuntime: runtime,
+    peerRuntime: runtime,
     workspaceManager,
     rateLimiter,
     limits: effectiveLimits,
@@ -100,6 +107,7 @@ export function createSwarmContainer(opts = {}) {
     runtime,
     rateLimiter,
     prompts: resolvedPrompts,
+    registry,
     rootDir,
     limits: effectiveLimits,
   };

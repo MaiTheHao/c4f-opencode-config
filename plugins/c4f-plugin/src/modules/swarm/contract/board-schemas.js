@@ -10,7 +10,7 @@ export const LIMITS = Object.freeze({
   maxTextChars: 65536,
   maxTitleChars: 200,
   maxDescriptionChars: 512,
-  maxLiveWorkers: 0,
+  maxLivePeers: 0,
   rateLimitMax: 10,
   rateLimitWindowMs: 60000,
 });
@@ -101,11 +101,17 @@ function validateModelName(model) {
   return model;
 }
 
-function validateAgentName(agent) {
-  if (typeof agent !== 'string' || agent.trim().length === 0) {
+export function validateAgentName(agent) {
+  if (typeof agent !== 'string') fail('INVALID_ACTION', { field: 'agent' });
+  const trimmed = agent.trim();
+  if (
+    trimmed.length === 0
+    || trimmed.length > 128
+    || /\s/.test(trimmed)
+  ) {
     fail('INVALID_ACTION', { field: 'agent' });
   }
-  return agent;
+  return trimmed;
 }
 
 function validateAddAction(input) {

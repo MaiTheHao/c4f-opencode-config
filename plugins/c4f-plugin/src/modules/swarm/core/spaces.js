@@ -13,7 +13,7 @@ export function deriveSpaceId(sessionID) {
 }
 
 function existingCoordinatorResult(backend, { space, member }) {
-  if (member.role !== 'coordinator') {
+  if (member.addedBy !== null) {
     throw new BusError('FORBIDDEN', {
       sessionID: member.sessionID,
       space,
@@ -53,7 +53,6 @@ export function ensureCoordinatorSpace(backend, opts = {}) {
 
     const member = backend.roster(spaceId).put({
       name: 'coordinator',
-      role: 'coordinator',
       sessionID,
       model: null,
       wakeMode: 'mentions',

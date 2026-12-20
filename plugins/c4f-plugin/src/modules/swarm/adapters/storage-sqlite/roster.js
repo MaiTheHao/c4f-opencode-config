@@ -1,7 +1,7 @@
 import { StoreError } from '../../contract/domain-errors.js';
 import { MEMBER_STATE } from '../../contract/constants.js';
 
-const MEMBER_COLS = `space, id, description, role, session_id, model, wake_mode, state,
+const MEMBER_COLS = `space, id, description, session_id, model, wake_mode, state,
   wait_since, last_read_seq, last_nudged_seq, killed, added_by, workspace,
   workspace_path, updated_at`;
 
@@ -23,7 +23,6 @@ export function rowToMember(row) {
   return {
     space: row.space,
     name: row.id,
-    role: row.role,
     sessionID: row.session_id ?? null,
     model: row.model ?? null,
     wakeMode: row.wake_mode,
@@ -45,7 +44,6 @@ function coerceMember(space, name, fields) {
   return {
     space,
     name,
-    role: fields.role ?? 'worker',
     sessionID: fields.sessionID ?? null,
     model: fields.model ?? null,
     wakeMode: fields.wakeMode ?? 'mentions',
@@ -126,7 +124,6 @@ export class SqliteRosterStore {
         throw new StoreError('NAME_CONFLICT', { space, name });
       }
       const base = existing ?? {
-        role: 'worker',
         sessionID: null,
         model: null,
         wakeMode: 'mentions',
@@ -152,13 +149,12 @@ export class SqliteRosterStore {
       assertUniqueSession(db, space, name, record.sessionID);
 
       db.prepare(
-        `INSERT INTO agents(space, id, description, role, session_id, model, wake_mode,
+        `INSERT INTO agents(space, id, description, session_id, model, wake_mode,
                             state, wait_since, last_read_seq, last_nudged_seq, killed,
                             added_by, workspace, workspace_path, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(space, id) DO UPDATE SET
            description = excluded.description,
-           role = excluded.role,
            session_id = excluded.session_id,
            model = excluded.model,
            wake_mode = excluded.wake_mode,
@@ -175,7 +171,6 @@ export class SqliteRosterStore {
         space,
         name,
         description,
-        record.role,
         record.sessionID,
         record.model,
         record.wakeMode,
@@ -210,7 +205,7 @@ export class SqliteRosterStore {
       if (!existingRow) throw new StoreError('UNKNOWN_TARGET', { space, name });
       const merged = { ...rowToMember(existingRow) };
       const fields = [
-        'role', 'sessionID', 'model', 'wakeMode', 'state', 'waitSince',
+        'sessionID', 'model', 'wakeMode', 'state', 'waitSince',
         'lastReadSeq', 'lastNudgedSeq', 'killed', 'addedBy', 'workspace',
         'workspacePath',
       ];
@@ -227,13 +222,12 @@ export class SqliteRosterStore {
 
       db.prepare(
         `UPDATE agents SET
-           description = ?, role = ?, session_id = ?, model = ?, wake_mode = ?,
+           description = ?, session_id = ?, model = ?, wake_mode = ?,
            state = ?, wait_since = ?, last_read_seq = ?, last_nudged_seq = ?,
            killed = ?, added_by = ?, workspace = ?, workspace_path = ?, updated_at = ?
          WHERE space = ? AND id = ?`,
       ).run(
         description,
-        record.role,
         record.sessionID,
         record.model,
         record.wakeMode,
@@ -277,15 +271,15 @@ export class SqliteRosterStore {
     });
   }
 
-  countLiveWorkers() {
+  countLivePeers() {
     const ctx = this.ctx;
     return ctx.guard(() => {
       const row = ctx.db
         .prepare(
           `SELECT COUNT(*) AS n FROM agents
-            WHERE space = ? AND role = 'worker' AND killed = 0`,
+            WHERE space = ? AND added_by IS NOT NULL AND killed = 0 AND state != ?`,
         )
-        .get(this.space);
+        .get(this.space, MEMBER_STATE.KILLED);
       return Number(row.n) || 0;
     });
   }

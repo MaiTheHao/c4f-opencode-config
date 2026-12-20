@@ -9,8 +9,9 @@
  * `ctx?.location?.directory` (W3) and threads `ctx` into the container.
  */
 
-import { safeDispose } from '../../../shared/index.js';
+import { disposeAll, safeDispose } from '../../../shared/index.js';
 import { createSwarmContainer } from './container.js';
+import { registerSwarmAgents } from '../agents/register.js';
 import { registerTools } from '../adapters/opencode-plugin/tools.js';
 import { registerCommand } from '../adapters/opencode-plugin/command.js';
 import {
@@ -38,32 +39,47 @@ export function createSwarmPlugin(opts = {}) {
         rootDir,
       });
 
+      const registrations = [];
+      registrations.push(await registerSwarmAgents(ctx, container.registry));
+
+      try {
+        await container.runtime.listPrimaryAgents();
+      } catch {
+        // Warming the available-agent cache must never break plugin setup.
+      }
+
       await container.boardService.reconcileBoot();
 
-      registerTools(ctx, {
+      const toolsRegistration = registerTools(ctx, {
         boardService: container.boardService,
         runtime: container.runtime,
       });
+      await toolsRegistration.ready;
+      registrations.push(toolsRegistration);
 
-      registerCommand(ctx, {
+      const commandRegistration = registerCommand(ctx, {
         boardService: container.boardService,
         runtime: container.runtime,
         prompts: container.prompts,
       });
+      await commandRegistration.ready;
+      registrations.push(commandRegistration);
 
-      registerHooks(ctx, {
+      const hooksRegistration = registerHooks(ctx, {
         boardService: container.boardService,
         wakeEngine: container.wakeEngine,
         runtime: container.runtime,
         prompts: container.prompts,
       });
+      await hooksRegistration.ready;
+      registrations.push(hooksRegistration);
 
-      const stopEventRecovery = registerEventRecovery(ctx, {
+      registrations.push(registerEventRecovery(ctx, {
         boardService: container.boardService,
-      });
+      }));
 
       return async () => {
-        await safeDispose(stopEventRecovery);
+        await disposeAll(registrations);
         await safeDispose(container.backend);
       };
     },

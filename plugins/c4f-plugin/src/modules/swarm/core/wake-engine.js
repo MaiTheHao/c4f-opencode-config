@@ -5,14 +5,9 @@ import {
   resolveClock,
   matchesMemberName,
   normalizeSubscriptions,
+  messageMentionsMember,
+  channelMinSeqFor,
 } from './helpers.js';
-
-function messageMentionsMember(text, memberName, subscriptionChannels) {
-  const parsed = parseMentions(text);
-  if (parsed.all) return true;
-  if (parsed.names.some((name) => matchesMemberName(memberName, name))) return true;
-  return parsed.channels.some((channel) => subscriptionChannels.has(channel));
-}
 
 /**
  * Synchronous wake/park engine with a RAM projection of channel heads and
@@ -233,7 +228,7 @@ export function createWakeEngine({ backend, clock } = {}) {
 
       const author = from ? memberMap.get(from) : null;
       let escalationMention = null;
-      if (author && author.role === 'worker' && author.addedBy) {
+      if (author && author.addedBy !== null && author.addedBy) {
         const parent = memberMap.get(author.addedBy);
         if (parent && parent.killed && parsed.names.includes(author.addedBy)) {
           escalationMention = author.addedBy;
@@ -314,7 +309,7 @@ export function createWakeEngine({ backend, clock } = {}) {
             channel,
             from,
             text,
-            delivery: 'queue',
+            delivery: 'steer',
             previous: { ...member },
           });
           continue;
@@ -338,7 +333,7 @@ export function createWakeEngine({ backend, clock } = {}) {
             channel,
             from,
             text,
-            delivery: 'queue',
+            delivery: 'steer',
             previous: { ...member },
           });
         }
@@ -355,10 +350,7 @@ export function createWakeEngine({ backend, clock } = {}) {
   function readVisibleCandidates(space, subscriptions, since) {
     if (subscriptions.length === 0) return [];
     const channels = subscriptions.map((sub) => sub.channel);
-    const channelMinSeq = {};
-    for (const sub of subscriptions) {
-      channelMinSeq[sub.channel] = sub.subscribedAtSeq;
-    }
+    const channelMinSeq = channelMinSeqFor(subscriptions);
     return backend.log(space).readFiltered({ since, channels, channelMinSeq });
   }
 
@@ -390,7 +382,7 @@ export function createWakeEngine({ backend, clock } = {}) {
       const candidates = readVisibleCandidates(space, subscriptions, effectiveSince)
         .filter((candidate) => candidate.from !== name)
         .filter((candidate) => !mentionsOnly
-          || messageMentionsMember(candidate.text, name, subscriptionChannels));
+          || messageMentionsMember(candidate, name, null, subscriptionChannels));
 
       if (candidates.length > 0) {
         const maxSeq = candidates.reduce(
@@ -429,7 +421,7 @@ export function createWakeEngine({ backend, clock } = {}) {
       const roster = backend.roster(space);
       const member = roster.get(name);
       if (!member) throw new BusError('UNKNOWN_TARGET', { space, name });
-      if (member.role === 'coordinator') return { parked: true };
+      if (member.addedBy === null) return { parked: true };
       if (member.killed || member.state === MEMBER_STATE.KILLED) return { parked: true };
       if (member.state === MEMBER_STATE.WAITING) return { parked: true };
 
@@ -446,7 +438,7 @@ export function createWakeEngine({ backend, clock } = {}) {
       const candidates = readVisibleCandidates(space, subscriptions, seenSeq)
         .filter((candidate) => candidate.from !== name)
         .filter((candidate) =>
-          messageMentionsMember(candidate.text, name, subscriptionChannels));
+          messageMentionsMember(candidate, name, null, subscriptionChannels));
 
       if (candidates.length > 0) {
         let latest = candidates[0];
@@ -475,7 +467,7 @@ export function createWakeEngine({ backend, clock } = {}) {
           channel: latest.channel,
           from: latest.from,
           text: latest.text,
-          delivery: 'queue',
+          delivery: 'steer',
           previous: { ...member },
         };
         return { parked: false, target, messages: candidates, fallback };

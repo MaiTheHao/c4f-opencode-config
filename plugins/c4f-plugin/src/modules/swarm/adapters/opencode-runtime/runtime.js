@@ -5,6 +5,7 @@ import { buildPromptMetadata } from './origin-acl.js';
 import { listAgents as discoverAgentRows } from './agents.js';
 
 const CHAT_MODEL_TYPES = ['chat'];
+const PRIMARY_MODES = new Set(['primary', 'all']);
 
 function deterministicMessageId(kind, parts) {
   const hash = createHash('sha256')
@@ -22,7 +23,35 @@ function deliveryError(err, action) {
   });
 }
 
-export function createOpenCodeRuntime({ ctx, prompts, rootDir } = {}) {
+function isPrimaryMode(mode) {
+  return PRIMARY_MODES.has(mode);
+}
+
+function mapNativeRow(row, { includeLocation = false } = {}) {
+  if (!row || typeof row !== 'object' || typeof row.id !== 'string' || row.id.length === 0) {
+    return null;
+  }
+  const mode = typeof row.mode === 'string' ? row.mode : 'primary';
+  if (!isPrimaryMode(mode)) return null;
+  if (row.hidden === true) return null;
+  const mapped = {
+    id: row.id,
+    name: typeof row.name === 'string' && row.name.length > 0 ? row.name : row.id,
+    description: typeof row.description === 'string' ? row.description : '',
+    mode,
+    hidden: Boolean(row.hidden),
+    source: 'native',
+  };
+  if (includeLocation) {
+    if (row.scope !== undefined) mapped.scope = row.scope;
+    if (row.file !== undefined) mapped.file = row.file;
+  }
+  return mapped;
+}
+
+export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry } = {}) {
+  let primaryAgentsCache = [];
+
   async function loadChatModels() {
     try {
       if (!ctx?.model || typeof ctx.model.list !== 'function') return [];
@@ -90,10 +119,10 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir } = {}) {
     return ref;
   }
 
-  async function createWorkerSession(input = {}) {
-    const { name, model, agent, workspacePath, rootDir } = input;
+  async function createPeerSession(input = {}) {
+    const { name, model, agent, workspacePath, rootDir: sessionRootDir } = input;
     const resolvedModel = await resolveModelRef(model);
-    const directory = workspacePath ?? rootDir;
+    const directory = workspacePath ?? sessionRootDir;
 
     const createArgs = {
       title: name,
@@ -106,23 +135,23 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir } = {}) {
     try {
       created = await ctx.session.create(createArgs);
     } catch (err) {
-      throw deliveryError(err, 'createWorkerSession');
+      throw deliveryError(err, 'createPeerSession');
     }
 
     const sessionID = created?.id;
     if (typeof sessionID !== 'string' || sessionID.length === 0) {
       throw new BusError('DELIVERY_FAILED', {
         message: 'session.create did not return Session.Info.id',
-        action: 'createWorkerSession',
+        action: 'createPeerSession',
       });
     }
 
     return { sessionID, workspacePath: directory };
   }
 
-  async function briefWorker(input = {}) {
+  async function briefPeer(input = {}) {
     const { sessionID, space, name, channel, seq, from } = input;
-    const text = prompts.workerBriefing(input);
+    const text = prompts.peerBriefing(input);
     const id = deterministicMessageId('brief', [space, seq, name]);
     const metadata = buildPromptMetadata({
       sessionID,
@@ -138,12 +167,12 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir } = {}) {
         sessionID,
         id,
         text,
-        delivery: 'queue',
+        delivery: 'steer',
         resume: true,
         metadata,
       });
     } catch (err) {
-      throw deliveryError(err, 'briefWorker');
+      throw deliveryError(err, 'briefPeer');
     }
   }
 
@@ -156,7 +185,7 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir } = {}) {
       channel,
       from,
       kind = MESSAGE_KIND.POST,
-      delivery = 'queue',
+      delivery = 'steer',
     } = input;
     const opts = { ...input, kind, delivery };
     const text = prompts.boardWakeText(opts);
@@ -185,7 +214,7 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir } = {}) {
   }
 
   async function sendPrompt(input = {}) {
-    const { sessionID, text, delivery = 'queue' } = input;
+    const { sessionID, text, delivery = 'steer' } = input;
     try {
       await ctx.session.prompt({
         sessionID,
@@ -216,30 +245,116 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir } = {}) {
     }
   }
 
+  function scanOptions(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const projectDir =
+      opts.projectDir ?? opts.cwd ?? rootDir ?? ctx?.location?.directory ?? process.cwd();
+    return { ...opts, projectDir };
+  }
+
   async function listAgents(options = {}) {
     try {
-      const opts = options && typeof options === 'object' ? options : {};
-      const projectDir =
-        opts.projectDir ?? opts.cwd ?? rootDir ?? ctx?.location?.directory ?? process.cwd();
-      return discoverAgentRows({ ...opts, projectDir });
+      return discoverAgentRows(scanOptions(options));
     } catch {
       return [];
     }
   }
 
+  async function readCtxAgentRows() {
+    if (typeof ctx?.agent?.list !== 'function') return null;
+    try {
+      const result = await ctx.agent.list();
+      if (Array.isArray(result)) return result;
+      if (result && Array.isArray(result.data)) return result.data;
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  function registryRows() {
+    if (!registry || typeof registry.list !== 'function') return [];
+    const rows = [];
+    for (const definition of registry.list()) {
+      if (!definition || typeof definition.id !== 'string') continue;
+      if (!isPrimaryMode(definition.mode ?? 'primary')) continue;
+      if (definition.hidden === true) continue;
+      const canonical = typeof registry.agentId === 'function'
+        ? registry.agentId(definition.id)
+        : `swarm/${definition.id}`;
+      rows.push({
+        id: canonical,
+        name: typeof definition.name === 'string' && definition.name.length > 0
+          ? definition.name
+          : definition.id,
+        description: typeof definition.description === 'string' ? definition.description : '',
+        mode: definition.mode ?? 'primary',
+        hidden: Boolean(definition.hidden),
+        source: 'swarm',
+      });
+    }
+    return rows;
+  }
+
+  function mergeAgentRows(nativeRows) {
+    const merged = new Map();
+    for (const row of nativeRows) merged.set(row.id, row);
+    for (const row of registryRows()) merged.set(row.id, row);
+    return [...merged.values()].sort((a, b) => a.id.localeCompare(b.id));
+  }
+
   async function listPrimaryAgents(options = {}) {
-    const opts = options && typeof options === 'object' ? options : {};
-    return listAgents({ ...opts, filter: 'primary' });
+    const ctxRows = await readCtxAgentRows();
+    let nativeRows;
+    if (ctxRows !== null) {
+      nativeRows = ctxRows
+        .map((row) => mapNativeRow(row))
+        .filter(Boolean);
+    } else {
+      let scanned = [];
+      try {
+        scanned = discoverAgentRows(scanOptions(options));
+      } catch {
+        scanned = [];
+      }
+      nativeRows = scanned
+        .map((row) => mapNativeRow(row, { includeLocation: true }))
+        .filter(Boolean);
+    }
+    const merged = mergeAgentRows(nativeRows);
+    primaryAgentsCache = merged.map((row) => ({ ...row }));
+    return merged.map((row) => ({ ...row }));
+  }
+
+  function peekPrimaryAgents() {
+    return primaryAgentsCache.map((row) => ({ ...row }));
+  }
+
+  async function resolveAgentId(requested) {
+    const raw = typeof requested === 'string' ? requested.trim() : '';
+    if (raw.length === 0) {
+      throw new BusError('INVALID_ACTION', { field: 'agent' });
+    }
+    const agents = await listPrimaryAgents();
+    const match = agents.find(
+      (row) => row.id === raw && isPrimaryMode(row.mode) && row.hidden !== true,
+    );
+    if (!match) {
+      throw new BusError('INVALID_ACTION', { field: 'agent', agent: requested });
+    }
+    return match.id;
   }
 
   return {
-    createWorkerSession,
-    briefWorker,
+    createPeerSession,
+    briefPeer,
     wakeMember,
     sendPrompt,
     interruptTurn,
     listModels,
     listAgents,
     listPrimaryAgents,
+    peekPrimaryAgents,
+    resolveAgentId,
   };
 }

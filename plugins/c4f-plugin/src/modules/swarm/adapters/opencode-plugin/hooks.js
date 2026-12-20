@@ -7,6 +7,7 @@
 
 import { MEMBER_STATE } from '../../contract/constants.js';
 import { deliverWakeWithRetry } from '../../core/wake-dispatch.js';
+import { disposeAll } from '../../../../shared/index.js';
 
 const RECOVERY_EVENT_TYPES = [
   'session.execution.failed',
@@ -52,9 +53,8 @@ function eventReasonOf(event) {
   return type;
 }
 
-function isLiveWorker(member) {
+function isLiveMember(member) {
   return Boolean(member)
-    && member.role === 'worker'
     && !member.killed
     && member.state !== MEMBER_STATE.KILLED;
 }
@@ -70,18 +70,36 @@ function isLiveWorker(member) {
  * @param {Object} deps.prompts
  */
 export function registerHooks(ctx, { boardService, wakeEngine, runtime, prompts } = {}) {
-  if (!ctx?.session || typeof ctx.session.hook !== 'function') return;
+  if (!ctx?.session || typeof ctx.session.hook !== 'function') {
+    return { ready: Promise.resolve(), async dispose() {} };
+  }
 
-  ctx.session.hook('context', (event) => {
+  const registrations = [];
+
+  function addHook(name, callback) {
+    const registration = ctx.session.hook(name, callback);
+    if (registration && typeof registration.catch === 'function') {
+      registration.catch(() => {});
+    }
+    registrations.push(registration);
+  }
+
+  function swarmPromptPart() {
+    const availableAgents = typeof runtime?.peekPrimaryAgents === 'function'
+      ? runtime.peekPrimaryAgents()
+      : [];
+    return { type: 'text', text: prompts.swarmSystemPrompt({ availableAgents }) };
+  }
+
+  addHook('context', (event) => {
     try {
       if (!event || !Array.isArray(event.system)) return;
       const sessionID = sessionIdOf(event);
       const resolved = boardService.resolveSession(sessionID);
-      if (!resolved || !resolved.member) return;
+      if (!resolved || !isLiveMember(resolved.member)) return;
+      if (!boardService.isSpaceOpen(resolved.space)) return;
 
-      if (isLiveWorker(resolved.member)) {
-        event.system.push({ type: 'text', text: prompts.workerSystemPrompt() });
-      }
+      event.system.unshift(swarmPromptPart());
 
       const unread = wakeEngine.unreadHead(sessionID);
       if (unread) {
@@ -98,27 +116,28 @@ export function registerHooks(ctx, { boardService, wakeEngine, runtime, prompts 
     }
   });
 
-  ctx.session.hook('compaction', (event) => {
+  addHook('compaction', (event) => {
     try {
       if (!event || !Array.isArray(event.system)) return;
       const sessionID = sessionIdOf(event);
       const resolved = boardService.resolveSession(sessionID);
-      if (!resolved || !resolved.member) return;
+      if (!resolved || !isLiveMember(resolved.member)) return;
+      if (!boardService.isSpaceOpen(resolved.space)) return;
 
-      if (isLiveWorker(resolved.member)) {
-        event.system.push({ type: 'text', text: prompts.workerSystemPrompt() });
-      }
+      event.system.unshift(swarmPromptPart());
     } catch {
       // Hook errors must never break compaction requests.
     }
   });
 
-  ctx.session.hook('experimental.idle', async (event) => {
+  addHook('experimental.idle', async (event) => {
     try {
       const sessionID = sessionIdOf(event);
       const resolved = boardService.resolveSession(sessionID);
       if (!resolved || !resolved.member) return;
-      if (!isLiveWorker(resolved.member)) return;
+      if (!isLiveMember(resolved.member)) return;
+      if (resolved.member.addedBy === null) return;
+      if (!boardService.isSpaceOpen(resolved.space)) return;
 
       const space = resolved.space;
       const name = resolved.member.name;
@@ -147,6 +166,13 @@ export function registerHooks(ctx, { boardService, wakeEngine, runtime, prompts 
       // Idle hook errors are swallowed; never break the host.
     }
   });
+
+  return {
+    ready: Promise.allSettled(registrations),
+    async dispose() {
+      await disposeAll(registrations);
+    },
+  };
 }
 
 /**

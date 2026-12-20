@@ -1,0 +1,458 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { registerHooks } from '../../src/modules/swarm/adapters/opencode-plugin/hooks.js';
+import { registerCommand } from '../../src/modules/swarm/adapters/opencode-plugin/command.js';
+import { registerTools } from '../../src/modules/swarm/adapters/opencode-plugin/tools.js';
+import * as prompts from '../../src/modules/swarm/adapters/opencode-plugin/prompts.js';
+import { createSwarmContainer } from '../../src/modules/swarm/bootstrap/container.js';
+import { createSwarmPlugin } from '../../src/modules/swarm/bootstrap/plugin.js';
+import { defineSwarmAgent } from '../../src/modules/swarm/agents/factory.js';
+
+function makeHookCtx() {
+  const hooks = {};
+  return {
+    hooks,
+    ctx: {
+      session: {
+        hook: async (name, callback) => {
+          hooks[name] = callback;
+          return { dispose: async () => {} };
+        },
+      },
+    },
+  };
+}
+
+function hookDeps({ resolved = {}, open = true, unread = null, agents = [] } = {}) {
+  const parked = [];
+  return {
+    parked,
+    deps: {
+      boardService: {
+        resolveSession: (sessionID) => resolved[sessionID] ?? null,
+        isSpaceOpen: (space) => (typeof open === 'function' ? open(space) : open),
+      },
+      wakeEngine: {
+        unreadHead: () => unread,
+        parkOnStop: (space, name) => {
+          parked.push({ space, name });
+          return { parked: true };
+        },
+      },
+      runtime: {
+        peekPrimaryAgents: () => agents,
+        wakeMember: async () => {},
+      },
+      prompts,
+    },
+  };
+}
+
+test('hooksUnshiftSwarmPromptForLivePeer', async () => {
+  const { ctx, hooks } = makeHookCtx();
+  const resolved = {
+    'ses-owner': {
+      space: 'sw-1',
+      member: { name: 'coordinator', addedBy: null, killed: false, state: 'working' },
+    },
+    'ses-peer': {
+      space: 'sw-1',
+      member: { name: 'builder', addedBy: 'coordinator', killed: false, state: 'working' },
+    },
+  };
+  const { deps } = hookDeps({
+    resolved,
+    agents: [{ id: 'swarm/builder', mode: 'primary', source: 'swarm', description: 'Builds' }],
+    unread: { headSeq: 5, seenSeq: 2 },
+  });
+  registerHooks(ctx, deps);
+  for (const sessionID of ['ses-owner', 'ses-peer']) {
+    const event = {
+      sessionID,
+      system: [{ type: 'text', text: 'AGENT SYSTEM' }],
+    };
+    hooks.context(event);
+    assert.equal(event.system.length, 3);
+    assert.match(event.system[0].text, /<swarm_peer>/);
+    assert.match(event.system[0].text, /swarm\/builder \[primary, swarm\]: Builds/);
+    assert.equal(event.system[1].text, 'AGENT SYSTEM');
+    assert.match(event.system[2].text, /^\[board\]/);
+
+    const compactEvent = {
+      sessionID,
+      system: [{ type: 'text', text: 'AGENT SYSTEM' }],
+    };
+    hooks.compaction(compactEvent);
+    assert.equal(compactEvent.system.length, 2);
+    assert.match(compactEvent.system[0].text, /<swarm_peer>/);
+    assert.equal(compactEvent.system[1].text, 'AGENT SYSTEM');
+  }
+});
+
+test('hooksSkipClosedKilledAndNonSwarm', async () => {
+  const { ctx, hooks } = makeHookCtx();
+  const resolved = {
+    'ses-closed': {
+      space: 'sw-closed',
+      member: { name: 'builder', addedBy: 'coordinator', killed: false, state: 'working' },
+    },
+    'ses-killed': {
+      space: 'sw-open',
+      member: { name: 'builder', addedBy: 'coordinator', killed: true, state: 'killed' },
+    },
+  };
+  const { deps } = hookDeps({
+    resolved,
+    open: (space) => space === 'sw-open',
+    unread: { headSeq: 5, seenSeq: 2 },
+  });
+  registerHooks(ctx, deps);
+  for (const sessionID of ['ses-missing', 'ses-closed', 'ses-killed']) {
+    const event = {
+      sessionID,
+      system: [{ type: 'text', text: 'AGENT SYSTEM' }],
+    };
+    hooks.context(event);
+    assert.deepEqual(event.system, [{ type: 'text', text: 'AGENT SYSTEM' }]);
+
+    const compact = {
+      sessionID,
+      system: [{ type: 'text', text: 'AGENT SYSTEM' }],
+    };
+    hooks.compaction(compact);
+    assert.deepEqual(compact.system, [{ type: 'text', text: 'AGENT SYSTEM' }]);
+  }
+});
+
+test('idleHookOnlyParksSpawnedPeers', async () => {
+  const { ctx, hooks } = makeHookCtx();
+  const resolved = {
+    'ses-owner': {
+      space: 'sw-1',
+      member: { name: 'coordinator', addedBy: null, killed: false, state: 'working' },
+    },
+    'ses-peer': {
+      space: 'sw-1',
+      member: { name: 'builder', addedBy: 'coordinator', killed: false, state: 'working' },
+    },
+  };
+  const { deps, parked } = hookDeps({ resolved });
+  registerHooks(ctx, deps);
+  await hooks['experimental.idle']({ sessionID: 'ses-owner' });
+  assert.deepEqual(parked, []);
+  await hooks['experimental.idle']({ sessionID: 'ses-peer' });
+  assert.deepEqual(parked, [{ space: 'sw-1', name: 'builder' }]);
+});
+
+test('commandRemovesPlanAndStartsTask', async () => {
+  const commands = [];
+  const ctx = {
+    command: {
+      transform: (callback) => {
+        callback({
+          add(command) {
+            commands.push(command);
+          },
+        });
+      },
+    },
+  };
+  const calls = { ensure: 0, close: 0, swarm: [], read: [] };
+  const snapshot = {
+    space: { id: 'sw-1', title: 'T', state: 'open' },
+    members: [{ name: 'coordinator', addedBy: null, state: 'working' }],
+    primaryAgents: [],
+  };
+  const boardSnapshot = { messages: [], headSeq: 0, lastReadSeq: 0 };
+  const boardService = {
+    resolveSession: (sessionID) => (sessionID === 'ses-1'
+      ? { space: 'sw-1', member: { name: 'coordinator', addedBy: null } }
+      : null),
+    ensureCoordinator: async ({ sessionID }) => {
+      calls.ensure += 1;
+      assert.equal(sessionID, 'ses-1');
+      return { space: { id: 'sw-1' } };
+    },
+    swarm: async (space, caller, input) => {
+      calls.swarm.push(input);
+      return snapshot;
+    },
+    readBoard: async (space, caller, input) => {
+      calls.read.push(input);
+      return boardSnapshot;
+    },
+    closeSpace: async () => {
+      calls.close += 1;
+      return { state: 'closed' };
+    },
+  };
+  const sent = [];
+  const runtime = {
+    sendPrompt: async ({ sessionID, text, delivery }) => {
+      sent.push({ sessionID, text, delivery });
+    },
+  };
+  registerCommand(ctx, { boardService, runtime, prompts });
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].name, 'swarm');
+  assert.doesNotMatch(commands[0].description, /plan/i);
+  const execute = commands[0].execute;
+
+  await execute({ sessionID: 'ses-1', prompt: { text: '/swarm plan foo' } });
+  assert.equal(sent.at(-1).text, prompts.planRemovedText());
+  assert.equal(calls.ensure, 0);
+
+  await execute({ sessionID: 'ses-1', prompt: { text: '/swarm do the thing' } });
+  assert.equal(calls.ensure, 1);
+  assert.equal(sent.at(-1).text, prompts.swarmTaskPrompt({ task: 'do the thing', space: 'sw-1' }));
+
+  await execute({ sessionID: 'ses-1', prompt: { text: '/swarm status' } });
+  assert.equal(sent.at(-1).text, prompts.statusText(snapshot));
+  assert.deepEqual(calls.swarm.at(-1), { action: 'status' });
+
+  await execute({ sessionID: 'ses-1', prompt: { text: '/swarm board --channel ops' } });
+  assert.deepEqual(calls.read.at(-1), { channel: 'ops' });
+  assert.equal(sent.at(-1).text, prompts.boardText(boardSnapshot));
+
+  await execute({ sessionID: 'ses-1', prompt: { text: '/swarm close' } });
+  assert.equal(calls.close, 1);
+  assert.equal(sent.at(-1).text, prompts.closeText);
+
+  await execute({ sessionID: 'ses-1', prompt: { text: '/swarm' } });
+  assert.deepEqual(calls.swarm.at(-1), { action: 'status' });
+});
+
+test('toolsDescriptionsMentionAgentNamespace', () => {
+  const tools = [];
+  const ctx = {
+    tool: {
+      transform: (callback) => {
+        callback({
+          add(tool) {
+            tools.push(tool);
+          },
+        });
+      },
+    },
+  };
+  registerTools(ctx, { boardService: {}, runtime: {} });
+  assert.deepEqual(tools.map((tool) => tool.name).sort(), [
+    'post_message',
+    'read_board',
+    'swarm',
+    'swarm_wait',
+  ]);
+  const swarmTool = tools.find((tool) => tool.name === 'swarm');
+  const postTool = tools.find((tool) => tool.name === 'post_message');
+  assert.match(swarmTool.description, /swarm\/<id>/);
+  assert.match(swarmTool.description, /primary\/all/);
+  assert.match(swarmTool.description, /owner-only @all/);
+  assert.match(swarmTool.description, /entire starting context/);
+  assert.match(swarmTool.input.properties.agent.description, /swarm\/<id>/);
+  assert.match(swarmTool.input.properties.agent.description, /primary\/all/);
+  assert.match(postTool.description, /@all is owner-only/);
+
+  for (const tool of tools) {
+    assert.doesNotMatch(tool.description, /worker/i);
+    assert.deepEqual(tool.options, { codemode: false, permission: tool.name });
+  }
+});
+
+function createPluginCtx(root, events) {
+  const hooks = {};
+  const tools = [];
+  const commands = [];
+  const updates = [];
+  const ctx = {
+    location: { directory: root },
+    agent: {
+      transform: async (callback) => {
+        events.push('agent.transform');
+        callback({
+          update(id, updater) {
+            const target = { id };
+            updater(target);
+            updates.push(target);
+          },
+        });
+        return { dispose: async () => {} };
+      },
+      list: async () => {
+        events.push('agent.list');
+        return {
+          location: { directory: root },
+          data: [
+            { id: 'slaves/builder', name: 'Native Builder', description: 'Native', mode: 'all', hidden: false },
+          ],
+        };
+      },
+    },
+    session: {
+      hook: async (name, callback) => {
+        events.push(`hook:${name}`);
+        hooks[name] = callback;
+        return { dispose: async () => {} };
+      },
+      create: async () => ({ id: 'ses-created' }),
+      prompt: async () => {},
+      interrupt: async () => {},
+    },
+    tool: {
+      transform: (callback) => {
+        events.push('tool.transform');
+        callback({
+          add(tool) {
+            tools.push(tool);
+          },
+        });
+      },
+    },
+    command: {
+      transform: (callback) => {
+        events.push('command.transform');
+        callback({
+          add(command) {
+            commands.push(command);
+          },
+        });
+      },
+    },
+    model: {
+      list: async () => ({ data: [] }),
+    },
+  };
+  return { ctx, hooks, tools, commands, updates };
+}
+
+test('pluginSetupRegistersAgentsThenWarmsAndTools', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'c4f-swarm-plugin-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const events = [];
+  const { ctx, hooks, tools, commands, updates } = createPluginCtx(root, events);
+  const plugin = createSwarmPlugin({
+    rootDir: root,
+    definitions: [defineSwarmAgent({ id: 'probe', name: 'Probe', description: 'Probe agent' })],
+  });
+  const cleanup = await plugin.setup(ctx);
+  t.after(() => cleanup());
+
+  assert.equal(events.indexOf('agent.transform') >= 0, true);
+  assert.equal(events.indexOf('agent.list') >= 0, true);
+  assert.equal(events.indexOf('agent.transform') < events.indexOf('agent.list'), true);
+  assert.equal(events.indexOf('agent.transform') < events.indexOf('tool.transform'), true);
+  assert.equal(updates.some((agent) => agent.id === 'swarm/probe' && agent.name === 'Probe'), true);
+  assert.deepEqual(tools.map((tool) => tool.name).sort(), [
+    'post_message',
+    'read_board',
+    'swarm',
+    'swarm_wait',
+  ]);
+  assert.deepEqual(commands.map((command) => command.name), ['swarm']);
+  assert.equal(typeof hooks.context, 'function');
+  assert.equal(typeof hooks.compaction, 'function');
+  assert.equal(typeof hooks['experimental.idle'], 'function');
+
+  const root2 = await mkdtemp(join(tmpdir(), 'c4f-swarm-plugin-min-'));
+  t.after(() => rm(root2, { recursive: true, force: true }));
+  const events2 = [];
+  const minimal = createPluginCtx(root2, events2);
+  delete minimal.ctx.agent;
+  const plugin2 = createSwarmPlugin({ rootDir: root2, definitions: [] });
+  const cleanup2 = await plugin2.setup(minimal.ctx);
+  t.after(() => cleanup2());
+  assert.deepEqual(minimal.tools.map((tool) => tool.name).sort(), [
+    'post_message',
+    'read_board',
+    'swarm',
+    'swarm_wait',
+  ]);
+  assert.deepEqual(minimal.commands.map((command) => command.name), ['swarm']);
+});
+
+test('pluginSetupDisposesEveryRegistrationHandle', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'c4f-swarm-plugin-dispose-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const disposed = [];
+  const handle = (name) => ({ dispose: async () => { disposed.push(name); } });
+  let toolCalls = 0;
+  const ctx = {
+    location: { directory: root },
+    agent: {
+      transform: async (callback) => {
+        callback({ update() {} });
+        return handle('agent');
+      },
+    },
+    tool: {
+      transform: (callback) => {
+        toolCalls += 1;
+        callback({ add() {} });
+        return handle(`tool:${toolCalls}`);
+      },
+    },
+    command: {
+      transform: (callback) => {
+        callback({ add() {} });
+        return handle('command');
+      },
+    },
+    session: {
+      hook: async (name, callback) => {
+        callback;
+        return handle(`hook:${name}`);
+      },
+    },
+  };
+
+  const plugin = createSwarmPlugin({ rootDir: root, definitions: [] });
+  const cleanup = await plugin.setup(ctx);
+  await cleanup();
+  assert.deepEqual(disposed.sort(), [
+    'agent',
+    'command',
+    'hook:compaction',
+    'hook:context',
+    'hook:experimental.idle',
+    'tool:1',
+    'tool:2',
+    'tool:3',
+    'tool:4',
+  ].sort());
+});
+
+test('containerWiresRegistryAndPeerRuntime', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'c4f-swarm-container-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const ctx = {
+    agent: {
+      list: async () => ({
+        location: { directory: root },
+        data: [
+          { id: 'slaves/builder', name: 'Native Builder', description: 'Native', mode: 'all', hidden: false },
+        ],
+      }),
+    },
+  };
+  const container = createSwarmContainer({
+    rootDir: root,
+    ctx,
+    definitions: [defineSwarmAgent({ id: 'builder', name: 'Builder', description: 'Builds' })],
+  });
+  t.after(() => container.backend.close());
+
+  assert.equal(container.registry.get('builder').name, 'Builder');
+  const agents = await container.runtime.listPrimaryAgents();
+  assert.equal(agents.some((agent) => agent.id === 'swarm/builder' && agent.source === 'swarm'), true);
+  assert.equal(agents.some((agent) => agent.id === 'swarms/builder'), false);
+  assert.equal(agents.some((agent) => agent.id === 'slaves/builder' && agent.source === 'native'), true);
+  assert.equal(container.runtime.peekPrimaryAgents().length, agents.length);
+
+  const started = await container.boardService.ensureCoordinator({ sessionID: 'ses-container' });
+  const result = await container.boardService.swarm(started.space.id, started.member, { action: 'status' });
+  assert.equal(result.primaryAgents.some((agent) => agent.source === 'swarm'), true);
+});

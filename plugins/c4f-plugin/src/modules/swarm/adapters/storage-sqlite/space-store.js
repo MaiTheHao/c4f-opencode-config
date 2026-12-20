@@ -22,6 +22,30 @@ function spaceRow(row) {
   };
 }
 
+function pruneClosedTo(db, keepAtMost) {
+  const totalRow = db.prepare('SELECT COUNT(*) AS n FROM spaces').get();
+  let total = Number(totalRow.n) || 0;
+  if (total <= keepAtMost) return [];
+  const closedRows = db
+    .prepare(
+      `SELECT id FROM spaces
+        WHERE state = 'closed'
+        ORDER BY COALESCE(closed_at, 0) ASC, created_at ASC, id ASC`,
+    )
+    .all();
+  const pruned = [];
+  const deleteSpace = db.prepare('DELETE FROM spaces WHERE id = ?');
+  let idx = 0;
+  while (total > keepAtMost && idx < closedRows.length) {
+    const id = closedRows[idx].id;
+    deleteSpace.run(id);
+    pruned.push(id);
+    total -= 1;
+    idx += 1;
+  }
+  return pruned;
+}
+
 export class SqliteSpaceStore {
   constructor(ctx) {
     this.ctx = ctx;
@@ -52,27 +76,7 @@ export class SqliteSpaceStore {
         throw new StoreError('SPACE_LIMIT', { space, maxSpaces });
       }
 
-      const totalRow = db.prepare('SELECT COUNT(*) AS n FROM spaces').get();
-      let total = Number(totalRow.n) || 0;
-      const pruned = [];
-      if (total >= maxSpaces) {
-        const closedRows = db
-          .prepare(
-            `SELECT id FROM spaces
-              WHERE state = 'closed'
-              ORDER BY COALESCE(closed_at, 0) ASC, created_at ASC, id ASC`,
-          )
-          .all();
-        let idx = 0;
-        const deleteSpace = db.prepare('DELETE FROM spaces WHERE id = ?');
-        while (total >= maxSpaces && idx < closedRows.length) {
-          const id = closedRows[idx].id;
-          deleteSpace.run(id);
-          pruned.push(id);
-          total -= 1;
-          idx += 1;
-        }
-      }
+      const pruned = pruneClosedTo(db, maxSpaces - 1);
 
       const createdAt = attrs.createdAt !== undefined ? attrs.createdAt : ctx.clock();
       const description = attrs.description ?? '';
@@ -167,29 +171,8 @@ export class SqliteSpaceStore {
   pruneClosed() {
     const ctx = this.ctx;
     return ctx.transaction(() => {
-      const db = ctx.db;
       const maxSpaces = ctx.limits.maxSpaces ?? LIMITS.maxSpaces;
-      const totalRow = db.prepare('SELECT COUNT(*) AS n FROM spaces').get();
-      let total = Number(totalRow.n) || 0;
-      if (total <= maxSpaces) return [];
-      const closedRows = db
-        .prepare(
-          `SELECT id FROM spaces
-            WHERE state = 'closed'
-            ORDER BY COALESCE(closed_at, 0) ASC, created_at ASC, id ASC`,
-        )
-        .all();
-      const pruned = [];
-      const deleteSpace = db.prepare('DELETE FROM spaces WHERE id = ?');
-      let idx = 0;
-      while (total > maxSpaces && idx < closedRows.length) {
-        const id = closedRows[idx].id;
-        deleteSpace.run(id);
-        pruned.push(id);
-        total -= 1;
-        idx += 1;
-      }
-      return pruned;
+      return pruneClosedTo(ctx.db, maxSpaces);
     });
   }
 

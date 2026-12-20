@@ -7,7 +7,7 @@ independent and is registered in `src/modules/registry.js`.
 | --- | --- |
 | `codeRetrieval` | Native `code_retrieval` tool: Tree-sitter AST + BM25 code/docs search |
 | `updateCheck` | Background probe of both C4F config repos, surfaced as an advisory in the next prompt |
-| `swarm` | Multi-agent swarm coordination board, tools, hooks, and `/swarm` command |
+| `swarm` | Peer-to-peer swarm board with agent factory (`swarm/<id>` definitions plus native primary/all agents), tools, hooks, and `/swarm` command |
 
 ## Module: code-retrieval
 
@@ -162,6 +162,7 @@ c4f-plugin/
 │       │   └── warn.js               # Advisory block + signature
 │       └── swarm/                    # run(ctx, options) → native swarm plugin module
 │           ├── index.js              # Module entry point
+│           ├── agents/               # JS agent factory, registry, registration, definitions
 │           ├── bootstrap/            # Container wiring + plugin factory
 │           ├── contract/             # Constants, schemas, domain errors, version
 │           ├── core/                 # Board service, wake engine, spaces, mentions
@@ -201,7 +202,7 @@ Run from the repository root:
 
 ```bash
 node --check plugins/c4f-plugin/index.js
-node --test plugins/c4f-plugin/test/*.test.js
+node --test "plugins/c4f-plugin/test/**/*.test.js"
 python3 -m unittest discover -s plugins/c4f-plugin/test -p "test_*.py"
 ```
 

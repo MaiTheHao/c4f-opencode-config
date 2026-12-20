@@ -13,12 +13,13 @@
  */
 
 import { BusError } from '../../contract/domain-errors.js';
+import { disposeAll } from '../../../../shared/index.js';
 
 const SWARM_DESCRIPTION =
-  'Manage the swarm roster and channels. Actions: status, models, title, add, kill, model, channel (create|archive|subscribe|unsubscribe|list). Workers may kill or change the model only of helpers they added themselves; the coordinator manages all workers and owns title. add posts the brief publicly on the board and supports n or tasks groups, model, agent (OpenCode agent name for each new worker session; omit for the host default), workspace (inherit|share|branch; kill deletes share/branch workspaces), and channels. kill is permanent; pass discard_changes:true only to intentionally cancel unlanded share/branch work. Every successful response includes primaryAgents: available primary agents discovered from project and global scopes (each with id, mode, description, scope, and file); use a listed id as agent on add, or omit agent to use the host default.';
+  'Manage the swarm roster and channels. Every member is a peer with the same tools; the owner (member coordinator) anchors lifecycle and a parent manages its direct children. Actions: status, models, title, add, kill, model, channel (create|archive|subscribe|unsubscribe|list). Any live peer may add; only the owner may set title, close, archive any channel, or send owner-only @all. kill is permanent and allowed only for the owner against non-owner peers or for a parent against direct children; never kill yourself or the owner. add posts the brief publicly on the board and it is the new peer\'s entire starting context; it supports n or tasks groups, model, agent (swarm/<id> definition or native OpenCode primary/all agent id such as slaves/builder; omit for the host default), workspace (inherit|share|branch; kill deletes share/branch workspaces), and channels (default: main for owner adds, caller channels for peer adds). Pass discard_changes:true only to intentionally cancel unlanded share/branch work. Every successful response includes primaryAgents: available primary/all agents with source native or swarm (each with id, name, mode, description, source); use a listed id as agent on add, or omit agent to use the host default.';
 
 const POST_MESSAGE_DESCRIPTION =
-  'Post a message to the swarm message board, where every agent can read it. Messages are tagged with your agent id. Use @name, @all, or @#channel to wake members; channel defaults to your home channel and "main" addresses the whole swarm.';
+  'Post a message to the swarm message board, where every peer can read it. Messages are tagged with your agent id. Use @name, @group, or @#channel to wake peers; @all is owner-only. channel defaults to your home channel and "main" addresses the whole swarm.';
 
 const READ_BOARD_DESCRIPTION =
   'Read messages from the swarm message board, oldest first. Each message carries a sequence number; pass the last one you have seen as since to read only what came after it, or seqs to read named messages and nothing else. Without since you get the most recent messages.';
@@ -36,7 +37,7 @@ const SWARM_INPUT = {
     },
     name: {
       type: 'string',
-      description: 'Roster name of the worker for add, model, kill (or base name with n/tasks), and the member for channel subscribe/unsubscribe (default: you).',
+      description: 'Roster name of the peer for add, model, kill (or base name with n/tasks), and the member for channel subscribe/unsubscribe (default: you).',
     },
     n: {
       type: 'integer',
@@ -46,11 +47,11 @@ const SWARM_INPUT = {
     tasks: {
       type: 'array',
       items: { type: 'string' },
-      description: 'Per-worker task slices for a numbered group <name>-1..<name>-<len(tasks)>, each combined with the shared brief.',
+      description: 'Per-peer task slices for a numbered group <name>-1..<name>-<len(tasks)>, each combined with the shared brief.',
     },
     brief: {
       type: 'string',
-      description: 'The worker assignment. It is posted publicly on the board and is the worker\'s entire starting context.',
+      description: 'The peer assignment. It is posted publicly on the board and is the new peer\'s entire starting context.',
     },
     model: {
       type: 'string',
@@ -58,7 +59,7 @@ const SWARM_INPUT = {
     },
     agent: {
       type: 'string',
-      description: 'OpenCode agent name for add: each new worker session is created with this agent; omit to use the host default.',
+      description: 'Agent id for add: a swarm/<id> definition or a native OpenCode primary/all agent id (for example slaves/builder); omit to use the host default.',
     },
     workspace: {
       type: 'string',
@@ -68,7 +69,7 @@ const SWARM_INPUT = {
     channels: {
       type: 'array',
       items: { type: 'string' },
-      description: 'Channels for an added worker (everyone is always in main). The first entry is the home channel; channels must exist. Default: caller\'s channels for helper adds, main for coordinator adds.',
+      description: 'Channels for an added peer (everyone is always in main). The first entry is the home channel; channels must exist. Default: caller\'s channels for peer adds, main for owner adds.',
     },
     discard_changes: {
       type: 'boolean',
@@ -76,7 +77,7 @@ const SWARM_INPUT = {
     },
     all: {
       type: 'boolean',
-      description: 'For model: operate on all live workers the caller may manage.',
+      description: 'For model: operate on all live peers the caller may manage (owner: all non-owner peers; peer: self plus descendants).',
     },
     op: {
       type: 'string',
@@ -93,7 +94,7 @@ const SWARM_INPUT = {
     },
     title: {
       type: 'string',
-      description: 'Short swarm title (coordinator only).',
+      description: 'Short swarm title (owner only).',
     },
   },
   required: ['action'],
@@ -164,8 +165,14 @@ function serializeResult(value) {
 }
 
 export function registerTools(ctx, { boardService, runtime } = {}) {
+  const registrations = [];
+
   function addTool(toolInfo) {
-    ctx.tool.transform((editor) => editor.add(toolInfo));
+    const registration = ctx.tool.transform((editor) => editor.add(toolInfo));
+    if (registration && typeof registration.catch === 'function') {
+      registration.catch(() => {});
+    }
+    registrations.push(registration);
   }
 
   async function guardedExecute(toolName, sessionID, run) {
@@ -240,4 +247,11 @@ export function registerTools(ctx, { boardService, runtime } = {}) {
       return serializeResult(result);
     },
   });
+
+  return {
+    ready: Promise.allSettled(registrations),
+    async dispose() {
+      await disposeAll(registrations);
+    },
+  };
 }

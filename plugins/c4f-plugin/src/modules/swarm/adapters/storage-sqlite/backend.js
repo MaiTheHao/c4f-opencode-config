@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { BusError, StoreError } from '../../contract/domain-errors.js';
 import { SPACE_STATE } from '../../contract/constants.js';
 import { LIMITS, validateSpaceId } from '../../contract/board-schemas.js';
+import { resolveClock } from '../../core/helpers.js';
 import { BOARD_SCHEMA, openBoardDatabase } from './database.js';
 import { SqliteSpaceStore } from './space-store.js';
 import { SqliteRosterStore, rowToMember } from './roster.js';
@@ -17,9 +18,10 @@ function mapError(err) {
   });
 }
 
-export function createSqliteBoardBackend({ root, limits = {}, clock = () => Date.now() } = {}) {
+export function createSqliteBoardBackend({ root, limits = {}, clock } = {}) {
   const merged = { ...LIMITS, ...limits };
-  const { db, file } = openBoardDatabase({ root, limits: merged, clock });
+  const now = resolveClock(clock);
+  const { db, file } = openBoardDatabase({ root, limits: merged });
 
   try {
     db.exec('BEGIN IMMEDIATE');
@@ -27,7 +29,7 @@ export function createSqliteBoardBackend({ root, limits = {}, clock = () => Date
     const putMeta = db.prepare('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)');
     if (!getMeta.get('schema')) putMeta.run('schema', String(BOARD_SCHEMA));
     if (!getMeta.get('serverId')) putMeta.run('serverId', randomUUID());
-    if (!getMeta.get('createdAt')) putMeta.run('createdAt', String(clock()));
+    if (!getMeta.get('createdAt')) putMeta.run('createdAt', String(now()));
     db.exec('COMMIT');
   } catch (err) {
     try {
@@ -116,7 +118,7 @@ export function createSqliteBoardBackend({ root, limits = {}, clock = () => Date
   const ctx = {
     db,
     file,
-    clock,
+    clock: now,
     limits: merged,
     guard,
     transaction,

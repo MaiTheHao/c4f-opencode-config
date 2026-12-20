@@ -8,15 +8,16 @@
  * Subcommands:
  * - (empty) / `status` -> send status snapshot text
  * - `board [--channel <name>]` -> send board snapshot text
- * - `plan <path>` -> ensure coordinator, send plan handoff prompt
+ * - `plan` -> report that plan handoff was removed
  * - `close` -> close current space, send close text
- * - anything else -> `<task>`: ensure coordinator, send coordinator task prompt
+ * - anything else -> `<task>`: ensure owner, send swarm task prompt
  */
 
 import * as defaultPrompts from './prompts.js';
+import { safeDispose } from '../../../../shared/index.js';
 
 const COMMAND_DESCRIPTION =
-  'Manage the swarm: /swarm <task> starts or continues work, /swarm plan <path> hands off an approved plan, /swarm status and /swarm board show the space, /swarm close closes the current space.';
+  'Manage the swarm: /swarm <task> starts or continues work, /swarm status and /swarm board show the space, /swarm close closes the current space.';
 
 function normalizeText(raw) {
   let text = typeof raw === 'string' ? raw.trim() : '';
@@ -115,10 +116,7 @@ export function registerCommand(ctx, { boardService, runtime, prompts } = {}) {
     }
 
     if (token === 'plan') {
-      const planPath = rest.length > 0 ? rest : undefined;
-      const result = await boardService.ensureCoordinator({ sessionID });
-      const space = spaceIdOf(result?.space);
-      await send(texts.planHandoffPrompt({ planPath, space }));
+      await send(texts.planRemovedText());
       return;
     }
 
@@ -135,12 +133,22 @@ export function registerCommand(ctx, { boardService, runtime, prompts } = {}) {
 
     const result = await boardService.ensureCoordinator({ sessionID });
     const space = spaceIdOf(result?.space);
-    await send(texts.coordinatorTaskPrompt({ task: normalized, space }));
+    await send(texts.swarmTaskPrompt({ task: normalized, space }));
   }
 
-  ctx.command.transform((editor) => editor.add({
+  const registration = ctx.command.transform((editor) => editor.add({
     name: 'swarm',
     description: COMMAND_DESCRIPTION,
     execute: executeCommand,
   }));
+  if (registration && typeof registration.catch === 'function') {
+    registration.catch(() => {});
+  }
+
+  return {
+    ready: Promise.resolve(registration).then(() => undefined, () => undefined),
+    async dispose() {
+      await safeDispose(registration);
+    },
+  };
 }
