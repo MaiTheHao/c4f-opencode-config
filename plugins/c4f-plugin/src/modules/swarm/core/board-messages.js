@@ -47,9 +47,9 @@ export function createMessageActions({
       }
       const mentions = parseMentions(parsed.text);
       if (mentions.all) {
-        rateLimiter.check(`${callerMember.name}:all`);
+        rateLimiter.check(`${space}:${callerMember.name}:all`);
       }
-      rateLimiter.check(callerMember.name);
+      rateLimiter.check(`${space}:${callerMember.name}`);
       try {
         return backend.transaction(() => {
           const message = backend.log(space).append({
@@ -113,6 +113,8 @@ export function createMessageActions({
       const channelStore = backend.channels(space);
       const logStore = backend.log(space);
       const allChannels = new Map(channelStore.list().map((record) => [record.name, record]));
+      const subscriptions = normalizeSubscriptions(channelStore.listForMember(callerMember.name));
+      const subscriptionChannels = new Set(subscriptions.map((sub) => sub.channel));
 
       let explicitChannel = null;
       if (parsed.channel !== undefined && parsed.channel !== '*') {
@@ -120,28 +122,31 @@ export function createMessageActions({
         ensureChannel(allChannels, space, explicitChannel);
       }
 
-      const subscriptions = normalizeSubscriptions(channelStore.listForMember(callerMember.name));
+      const existingLastRead = Number(callerMember.lastReadSeq) || 0;
+      const maxBytes = Number(effectiveLimits.readBoardMaxBytes) || LIMITS.readBoardMaxBytes;
+      const isSeqs = parsed.seqs !== undefined;
+
+      let channels;
+      let channelMinSeq;
+      if (explicitChannel) {
+        channels = [explicitChannel];
+        channelMinSeq = {};
+      } else if (parsed.channel === '*') {
+        channels = '*';
+        channelMinSeq = {};
+      } else {
+        channels = subscriptions.map((sub) => sub.channel);
+        channelMinSeq = channelMinSeqFor(subscriptions);
+      }
 
       let messages;
-      if (parsed.seqs !== undefined) {
+      if (isSeqs) {
         messages = logStore.readBySeqs(parsed.seqs);
         if (explicitChannel) {
           messages = messages.filter((message) => message.channel === explicitChannel);
         }
         messages.sort((a, b) => Number(a.seq) - Number(b.seq));
       } else {
-        let channels;
-        let channelMinSeq;
-        if (explicitChannel) {
-          channels = [explicitChannel];
-          channelMinSeq = {};
-        } else if (parsed.channel === '*') {
-          channels = '*';
-          channelMinSeq = {};
-        } else {
-          channels = subscriptions.map((sub) => sub.channel);
-          channelMinSeq = channelMinSeqFor(subscriptions);
-        }
         const since = parsed.since;
         messages = logStore.readFiltered({
           ...(since !== undefined ? { since } : {}),
@@ -152,18 +157,77 @@ export function createMessageActions({
         messages.sort((a, b) => Number(a.seq) - Number(b.seq));
       }
 
-      const maxBytes = Number(effectiveLimits.readBoardMaxBytes) || LIMITS.readBoardMaxBytes;
       const truncatedResult = truncateMessages(messages, maxBytes);
       const kept = truncatedResult.messages;
-      const truncated = truncatedResult.truncated;
+      const byteTruncated = truncatedResult.truncated;
 
-      const existingLastRead = Number(callerMember.lastReadSeq) || 0;
-      const maxReturnedSeq = kept.length > 0
-        ? Math.max(...kept.map((message) => Number(message.seq) || 0))
-        : 0;
-      const nextLastRead = Math.max(existingLastRead, maxReturnedSeq);
+      let truncated = byteTruncated;
+      let nextSince;
+      let nextLastRead = existingLastRead;
+      let doNotAdvance = false;
 
-      if (spaceRecord.state === SPACE_STATE.OPEN && kept.length > 0) {
+      if (isSeqs) {
+        if (truncated) {
+          nextSince = kept.length > 0
+            ? kept[kept.length - 1].seq
+            : (parsed.since ?? 0);
+        }
+      } else {
+        const maxReturnedSeq = kept.length > 0
+          ? Math.max(...kept.map((message) => Number(message.seq) || 0))
+          : 0;
+        const firstReturnedSeq = kept.length > 0 ? Number(kept[0].seq) || 0 : null;
+
+        if (parsed.since !== undefined) {
+          let remaining = false;
+          if (kept.length > 0) {
+            const more = logStore.readFiltered({
+              since: maxReturnedSeq,
+              limit: 1,
+              channels,
+              channelMinSeq,
+            });
+            remaining = Array.isArray(more) && more.length > 0;
+          }
+          truncated = Boolean(byteTruncated || remaining);
+          if (truncated) {
+            nextSince = kept.length > 0 ? maxReturnedSeq : parsed.since;
+          }
+          nextLastRead = Math.max(existingLastRead, maxReturnedSeq);
+        } else {
+          let olderUnread = false;
+          if (firstReturnedSeq !== null) {
+            const older = logStore.readFiltered({
+              since: existingLastRead,
+              limit: 1,
+              channels,
+              channelMinSeq,
+            });
+            olderUnread = Array.isArray(older)
+              && older.length > 0
+              && (Number(older[0].seq) || 0) < firstReturnedSeq;
+          }
+          if (olderUnread) {
+            truncated = true;
+            nextSince = existingLastRead;
+            nextLastRead = existingLastRead;
+            doNotAdvance = true;
+          } else {
+            truncated = Boolean(byteTruncated);
+            if (truncated && kept.length > 0) {
+              nextSince = maxReturnedSeq;
+            }
+            nextLastRead = Math.max(existingLastRead, maxReturnedSeq);
+          }
+        }
+      }
+
+      if (
+        spaceRecord.state === SPACE_STATE.OPEN
+        && !isSeqs
+        && !doNotAdvance
+        && kept.length > 0
+      ) {
         const updated = backend.transaction(() => backend.roster(space).update(callerMember.name, {
           lastReadSeq: nextLastRead,
           updatedAt: now(),
@@ -175,32 +239,38 @@ export function createMessageActions({
       const response = {
         messages: kept,
         headSeq: logStore.lastSeq(),
-        lastReadSeq: nextLastRead,
+        lastReadSeq: isSeqs ? existingLastRead : nextLastRead,
       };
 
       if (truncated) {
-        const nextSince = kept.length > 0 ? kept[kept.length - 1].seq : (parsed.since ?? 0);
         response.truncated = true;
-        response.nextSince = nextSince;
-        let mentionRemaining = false;
-        try {
-          const visibleChannels = subscriptions.map((sub) => sub.channel);
-          const subSet = new Set(visibleChannels);
-          const after = logStore.readFiltered({
-            since: nextSince,
-            channels: visibleChannels,
-            channelMinSeq: channelMinSeqFor(subscriptions),
-          });
-          const membersByName = new Map(backend.roster(space).list().map((m) => [m.name, m]));
-          mentionRemaining = after.some((message) => {
-            if (message.kind && message.kind !== MESSAGE_KIND.POST) return false;
-            if (message.from === callerMember.name) return false;
-            return messageMentionsMember(message, callerMember, membersByName, subSet);
-          });
-        } catch {
-          mentionRemaining = false;
+        response.nextSince = isSeqs
+          ? nextSince
+          : (nextSince !== undefined ? nextSince : existingLastRead);
+        if (!isSeqs) {
+          let mentionRemaining = false;
+          try {
+            const after = logStore.readFiltered({
+              since: response.nextSince,
+              channels,
+              channelMinSeq,
+            });
+            const membersByName = new Map(backend.roster(space).list().map((m) => [m.name, m]));
+            mentionRemaining = after.some((message) => {
+              if (message.kind && message.kind !== MESSAGE_KIND.POST) return false;
+              if (message.from === callerMember.name) return false;
+              return messageMentionsMember(
+                message,
+                callerMember,
+                membersByName,
+                subscriptionChannels,
+              );
+            });
+          } catch {
+            mentionRemaining = false;
+          }
+          if (mentionRemaining) response.unreadMentionWarning = true;
         }
-        if (mentionRemaining) response.unreadMentionWarning = true;
       }
 
       if (parsed.status) {

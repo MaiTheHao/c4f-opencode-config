@@ -81,12 +81,14 @@ export function toWorkspaceTarget({ space, mode, path, name, branch, rootDir }) 
 }
 
 export function truncateMessages(messages, maxBytes) {
-  const kept = [];
-  for (const message of messages) {
-    const candidate = [...kept, message];
+  const list = Array.isArray(messages) ? messages : [];
+  if (list.length === 0) return { messages: [], truncated: false };
+  const kept = [list[0]];
+  for (let i = 1; i < list.length; i += 1) {
+    const candidate = [...kept, list[i]];
     const bytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8');
     if (bytes <= maxBytes) {
-      kept.push(message);
+      kept.push(list[i]);
     } else {
       return { messages: kept, truncated: true };
     }

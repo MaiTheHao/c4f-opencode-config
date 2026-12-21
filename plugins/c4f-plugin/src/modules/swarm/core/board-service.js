@@ -126,9 +126,11 @@ export function createBoardService({
   }
 
   async function swarm(space, caller, input) {
-    const action = validateSwarmAction(input);
+    const action = validateSwarmAction(input, effectiveLimits);
     if (action.action === 'models') {
-      const models = await peerRuntime.listModels();
+      resolveCaller(backend, space, caller);
+      const rawModels = await peerRuntime.listModels();
+      const models = Array.isArray(rawModels) ? rawModels : [];
       const primaryAgents = await fetchPrimaryAgents();
       return { models, primaryAgents };
     }

@@ -48,7 +48,11 @@ export function createSwarmPlugin(opts = {}) {
         // Warming the available-agent cache must never break plugin setup.
       }
 
-      await container.boardService.reconcileBoot();
+      try {
+        await container.boardService.reconcileBoot();
+      } catch {
+        // Boot reconciliation must never break plugin setup or tool registration.
+      }
 
       const toolsRegistration = registerTools(ctx, {
         boardService: container.boardService,

@@ -19,6 +19,7 @@ export async function deliverWakeWithRetry({
     return { woken: true };
   } catch (firstErr) {
     let retryTarget = null;
+    let recoveryThrew = false;
     try {
       const recovery = await recoverWakeFailure(space, name, {
         seq,
@@ -27,7 +28,23 @@ export async function deliverWakeWithRetry({
       });
       retryTarget = recovery?.retryTarget ?? null;
     } catch {
+      recoveryThrew = true;
       retryTarget = null;
+    }
+    if (recoveryThrew) {
+      try {
+        await recoverWakeFailure(space, name, {
+          seq,
+          previous: fallback,
+          allowRetry: false,
+        });
+      } catch {
+        // Best effort restore; the original delivery failure still warns.
+      }
+      return {
+        woken: false,
+        warning: { name, reason: errorReason(firstErr) },
+      };
     }
     if (!retryTarget) {
       return {

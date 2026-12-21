@@ -189,13 +189,75 @@ export function createWorkspaceManager(opts = {}) {
     const branch = resolveBranch(spaceId, name, undefined);
     await ensureDirectory(path.dirname(workspacePath));
 
-    if (mode === WORKSPACE_MODE.SHARE) {
-      await assertGit(
-        ['-C', rootDir, 'worktree', 'add', '-b', branch, workspacePath, 'HEAD'],
-      );
-    } else {
-      await assertGit(['clone', rootDir, workspacePath]);
-      await assertGit(['-C', workspacePath, 'checkout', '-b', branch]);
+    const branchRef = `refs/heads/${branch}`;
+    const rootRef = `refs/swarm/${spaceId}/${name}`;
+    const pathPreExisted = await pathExists(workspacePath);
+    const branchPreExisted = await refExists(rootDir, branchRef);
+    const rootRefPreExisted = await refExists(rootDir, rootRef);
+
+    async function rollbackPrepare() {
+      try {
+        if (mode === WORKSPACE_MODE.SHARE) {
+          if (!pathPreExisted && await pathExists(workspacePath)) {
+            try {
+              await assertGit(['-C', rootDir, 'worktree', 'remove', '--force', workspacePath]);
+            } catch {
+              try {
+                await removeDirectory(workspacePath);
+              } catch {
+                // best effort rollback
+              }
+            }
+          }
+          if (await isGitRepo(rootDir)) {
+            try {
+              await assertGit(['-C', rootDir, 'worktree', 'prune']);
+            } catch {
+              // best effort rollback
+            }
+            if (!branchPreExisted && await refExists(rootDir, branchRef)) {
+              try {
+                await assertGit(['-C', rootDir, 'update-ref', '-d', branchRef]);
+              } catch {
+                // best effort rollback
+              }
+            }
+          }
+          return;
+        }
+        if (!pathPreExisted && await pathExists(workspacePath)) {
+          try {
+            await removeDirectory(workspacePath);
+          } catch {
+            // best effort rollback
+          }
+        }
+        if (!rootRefPreExisted
+          && await isGitRepo(rootDir)
+          && await refExists(rootDir, rootRef)) {
+          try {
+            await assertGit(['-C', rootDir, 'update-ref', '-d', rootRef]);
+          } catch {
+            // best effort rollback
+          }
+        }
+      } catch {
+        // Best effort rollback must never hide the original prepare failure.
+      }
+    }
+
+    try {
+      if (mode === WORKSPACE_MODE.SHARE) {
+        await assertGit(
+          ['-C', rootDir, 'worktree', 'add', '-b', branch, workspacePath, 'HEAD'],
+        );
+      } else {
+        await assertGit(['clone', rootDir, workspacePath]);
+        await assertGit(['-C', workspacePath, 'checkout', '-b', branch]);
+      }
+    } catch (err) {
+      await rollbackPrepare();
+      throw err;
     }
 
     return { mode, path: workspacePath, branch, rootDir };
@@ -214,6 +276,18 @@ export function createWorkspaceManager(opts = {}) {
     const rootDir = resolveRootDir(input.rootDir);
     const workspacePath = resolveCallPath(spaceId, name, input.path);
     const branch = resolveBranch(spaceId, name, input.branch);
+
+    if (!(await pathExists(workspacePath))) {
+      let unmerged = false;
+      const ref = mode === WORKSPACE_MODE.SHARE
+        ? branch
+        : `refs/swarm/${spaceId}/${name}`;
+      if (await refExists(rootDir, ref)) {
+        const merged = await isAncestor(rootDir, ref, 'HEAD');
+        unmerged = !merged;
+      }
+      return { dirty: false, unmerged, head: null, missing: true };
+    }
 
     const statusOut = await assertGit(['-C', workspacePath, 'status', '--porcelain']);
     const dirty = statusOut.trim().length > 0;
@@ -242,6 +316,21 @@ export function createWorkspaceManager(opts = {}) {
     }
 
     if (!(await pathExists(workspacePath))) {
+      if (mode === WORKSPACE_MODE.SHARE) {
+        if (await isGitRepo(rootDir)) {
+          await assertGit(['-C', rootDir, 'worktree', 'prune']);
+          if (await refExists(rootDir, `refs/heads/${branch}`)) {
+            await assertGit(['-C', rootDir, 'branch', '-D', branch]);
+          }
+        }
+        return { removed: false };
+      }
+      if (await isGitRepo(rootDir)) {
+        const ref = `refs/swarm/${spaceId}/${name}`;
+        if (await refExists(rootDir, ref)) {
+          await assertGit(['-C', rootDir, 'update-ref', '-d', ref]);
+        }
+      }
       return { removed: false };
     }
 

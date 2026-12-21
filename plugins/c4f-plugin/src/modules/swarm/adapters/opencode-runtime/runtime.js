@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { BusError } from '../../contract/domain-errors.js';
+import { parseModelReferenceString } from '../../contract/board-schemas.js';
 import { MESSAGE_KIND } from '../../contract/constants.js';
 import { buildPromptMetadata } from './origin-acl.js';
 import { listAgents as discoverAgentRows } from './agents.js';
@@ -62,66 +63,210 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry } = {}) 
     }
   }
 
-  async function resolveModelRef(model) {
-    if (model === undefined || model === null || model === '') return undefined;
+  function modelValidationError(reason) {
+    return new BusError('INVALID_ACTION', {
+      field: 'model',
+      reason: reason ?? 'model must be a non-empty string',
+    });
+  }
 
-    if (typeof model === 'object' && !Array.isArray(model)) {
-      if (
-        typeof model.id !== 'string' ||
-        model.id.length === 0 ||
-        typeof model.providerID !== 'string' ||
-        model.providerID.length === 0
-      ) {
-        throw new BusError('INVALID_ACTION', { field: 'model' });
+  function variantValidationError(reason) {
+    return new BusError('INVALID_ACTION', {
+      field: 'variant',
+      reason: reason ?? 'variant must be a non-empty string',
+    });
+  }
+
+  function normalizeExplicitVariant(options) {
+    if (options === undefined) return undefined;
+    let value = options;
+    if (value && typeof value === 'object') value = value.variant;
+    if (value === undefined) return undefined;
+    if (typeof value !== 'string' || value.trim().length === 0) {
+      throw variantValidationError();
+    }
+    const variant = value.trim();
+    if (variant.includes('#')) {
+      throw variantValidationError('variant must not contain #');
+    }
+    return variant;
+  }
+
+  function variantIdsFromRow(row) {
+    if (!row || typeof row !== 'object' || !Array.isArray(row.variants)) {
+      return undefined;
+    }
+    const ids = [];
+    for (const item of row.variants) {
+      if (typeof item === 'string') {
+        const id = item.trim();
+        if (id.length > 0) ids.push(id);
+      } else if (item && typeof item === 'object' && typeof item.id === 'string') {
+        const id = item.id.trim();
+        if (id.length > 0) ids.push(id);
       }
-      return model;
     }
+    return ids;
+  }
 
-    if (typeof model !== 'string') {
-      throw new BusError('INVALID_ACTION', { field: 'model' });
+  function validateVariantForRow(row, variant, modelLabel) {
+    const ids = variantIdsFromRow(row);
+    if (ids === undefined) return;
+    if (!ids.includes(variant)) {
+      throw new BusError('INVALID_ACTION', {
+        field: 'variant',
+        reason: `unknown model variant "${variant}" for ${modelLabel}`,
+        variant,
+        availableVariants: ids,
+      });
     }
+  }
 
-    const requested = model.trim();
-    if (requested.length === 0) {
-      throw new BusError('INVALID_ACTION', { field: 'model' });
-    }
-
-    const models = await loadChatModels();
+  function findCatalogEntry(models, base) {
     let entry = models.find(
-      (m) => m && typeof m === 'object' && `${m.providerID}/${m.id}` === requested,
+      (m) => m && typeof m === 'object' && `${m.providerID}/${m.id}` === base,
     );
     if (!entry) {
-      entry = models.find((m) => m && typeof m === 'object' && m.id === requested);
+      entry = models.find((m) => m && typeof m === 'object' && m.id === base);
     }
     if (!entry) {
-      const slash = requested.indexOf('/');
-      if (slash > 0 && slash < requested.length - 1) {
-        const providerID = requested.slice(0, slash);
-        const id = requested.slice(slash + 1);
+      const slash = base.indexOf('/');
+      if (slash > 0 && slash < base.length - 1) {
+        const providerID = base.slice(0, slash);
+        const id = base.slice(slash + 1);
         entry = models.find(
           (m) => m && typeof m === 'object' && m.providerID === providerID && m.id === id,
         );
       }
     }
+    return entry;
+  }
 
-    if (
-      !entry ||
-      typeof entry.id !== 'string' ||
-      entry.id.length === 0 ||
-      typeof entry.providerID !== 'string' ||
-      entry.providerID.length === 0
-    ) {
-      throw new BusError('INVALID_ACTION', { field: 'model' });
+  function canonicalModelRef(providerID, id, variant) {
+    return {
+      id,
+      providerID,
+      ...(variant !== undefined ? { variant } : {}),
+    };
+  }
+
+  async function resolveModelRef(model, options) {
+    const explicitVariant = normalizeExplicitVariant(options);
+    if (model === undefined || model === null || model === '') {
+      if (explicitVariant !== undefined) {
+        throw modelValidationError('variant requires a model');
+      }
+      return undefined;
     }
 
-    const ref = { id: entry.id, providerID: entry.providerID };
-    if (entry.variant !== undefined) ref.variant = entry.variant;
-    return ref;
+    if (typeof model === 'object' && !Array.isArray(model)) {
+      if (
+        typeof model.id !== 'string'
+        || model.id.trim().length === 0
+        || typeof model.providerID !== 'string'
+        || model.providerID.trim().length === 0
+      ) {
+        throw modelValidationError();
+      }
+      const id = model.id.trim();
+      const providerID = model.providerID.trim();
+      if (id.includes('#')) {
+        throw modelValidationError('model.id must not contain #variant; pass model.variant');
+      }
+      let variant;
+      if (model.variant !== undefined) {
+        if (typeof model.variant !== 'string' || model.variant.trim().length === 0) {
+          throw variantValidationError();
+        }
+        variant = model.variant.trim();
+        if (variant.includes('#')) {
+          throw variantValidationError('variant must not contain #');
+        }
+      }
+      if (explicitVariant !== undefined) {
+        if (variant !== undefined && variant !== explicitVariant) {
+          throw variantValidationError('variant conflicts with model variant');
+        }
+        variant = explicitVariant;
+      }
+      if (variant !== undefined) {
+        const models = await loadChatModels();
+        const entry = models.find(
+          (m) => m && typeof m === 'object' && m.providerID === providerID && m.id === id,
+        );
+        validateVariantForRow(entry, variant, `${providerID}/${id}`);
+      }
+      return canonicalModelRef(providerID, id, variant);
+    }
+
+    if (typeof model !== 'string') {
+      throw modelValidationError();
+    }
+
+    const parsed = parseModelReferenceString(model);
+    let variant = parsed.variant;
+    if (explicitVariant !== undefined) {
+      if (variant !== undefined && variant !== explicitVariant) {
+        throw variantValidationError('variant conflicts with model #variant suffix');
+      }
+      variant = explicitVariant;
+    }
+
+    const models = await loadChatModels();
+    const entry = findCatalogEntry(models, parsed.base);
+    if (
+      !entry
+      || typeof entry.id !== 'string'
+      || entry.id.trim().length === 0
+      || typeof entry.providerID !== 'string'
+      || entry.providerID.trim().length === 0
+    ) {
+      throw modelValidationError();
+    }
+    const id = entry.id.trim();
+    const providerID = entry.providerID.trim();
+    if (variant !== undefined) {
+      validateVariantForRow(entry, variant, `${providerID}/${id}`);
+    }
+    return canonicalModelRef(providerID, id, variant);
+  }
+
+  async function resolveModel(model, options) {
+    return resolveModelRef(model, options);
+  }
+
+  async function switchModel(input = {}) {
+    const { sessionID, model, variant } = input;
+    if (typeof sessionID !== 'string' || sessionID.trim().length === 0) {
+      throw new BusError('INVALID_ACTION', { field: 'sessionID' });
+    }
+    const resolved = await resolveModelRef(
+      model,
+      variant !== undefined ? { variant } : undefined,
+    );
+    if (!resolved) throw modelValidationError();
+    if (!ctx?.session || typeof ctx.session.switchModel !== 'function') {
+      throw new BusError('DELIVERY_FAILED', {
+        message: 'session.switchModel is not available',
+        action: 'switchModel',
+      });
+    }
+    try {
+      await ctx.session.switchModel({
+        sessionID,
+        model: canonicalModelRef(resolved.providerID, resolved.id, resolved.variant),
+      });
+    } catch (err) {
+      throw deliveryError(err, 'switchModel');
+    }
   }
 
   async function createPeerSession(input = {}) {
-    const { name, model, agent, workspacePath, rootDir: sessionRootDir } = input;
-    const resolvedModel = await resolveModelRef(model);
+    const { name, model, variant, agent, workspacePath, rootDir: sessionRootDir } = input;
+    const resolvedModel = await resolveModelRef(
+      model,
+      variant !== undefined ? { variant } : undefined,
+    );
     const directory = workspacePath ?? sessionRootDir;
 
     const createArgs = {
@@ -351,6 +496,8 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry } = {}) 
     wakeMember,
     sendPrompt,
     interruptTurn,
+    resolveModel,
+    switchModel,
     listModels,
     listAgents,
     listPrimaryAgents,

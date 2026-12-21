@@ -101,6 +101,50 @@ export function createPeerActions({
     }
   }
 
+  function canonicalModelRef(ref) {
+    if (!ref) return undefined;
+    return {
+      id: ref.id,
+      providerID: ref.providerID,
+      ...(ref.variant !== undefined && ref.variant !== ''
+        ? { variant: ref.variant }
+        : {}),
+    };
+  }
+
+  function canonicalModelString(ref) {
+    if (!ref) return null;
+    const base = `${ref.providerID}/${ref.id}`;
+    return ref.variant !== undefined && ref.variant !== ''
+      ? `${base}#${ref.variant}`
+      : base;
+  }
+
+  async function resolveActionModel(action) {
+    const resolved = await peerRuntime.resolveModel(
+      action.model,
+      action.variant !== undefined ? { variant: action.variant } : undefined,
+    );
+    if (!resolved) {
+      throw new BusError('INVALID_ACTION', {
+        field: 'model',
+        reason: 'model must be a non-empty string',
+      });
+    }
+    return canonicalModelRef(resolved);
+  }
+
+  async function interruptSessionsBestEffort(sessionIDs) {
+    for (const sessionID of sessionIDs) {
+      if (typeof sessionID !== 'string' || sessionID.length === 0) continue;
+      try {
+        await peerRuntime.interruptTurn(sessionID);
+      } catch {
+        // best effort interrupt
+      }
+    }
+  }
+
   async function handleAdd(space, caller, action) {
     assertSpaceOpen(backend, space);
     const roster = backend.roster(space);
@@ -137,6 +181,11 @@ export function createPeerActions({
     const resolvedAgentId = action.agent !== undefined
       ? await peerRuntime.resolveAgentId(action.agent)
       : undefined;
+
+    const resolvedModel = action.model !== undefined
+      ? await resolveActionModel(action)
+      : undefined;
+    const rosterModel = canonicalModelString(resolvedModel);
 
     // Phase 1: prepare workspaces.
     const prepared = [];
@@ -178,7 +227,7 @@ export function createPeerActions({
           result = await peerRuntime.createPeerSession({
             space,
             name: entry.name,
-            model: action.model,
+            model: resolvedModel,
             agent: resolvedAgentId,
             workspacePath: entry.path,
             rootDir: entry.rootDir,
@@ -192,6 +241,7 @@ export function createPeerActions({
         });
       }
     } catch (err) {
+      await interruptSessionsBestEffort(created.map((item) => item.sessionID));
       await cleanupPrepared(prepared);
       throw toDeliveryError(err, { phase: 'create' });
     }
@@ -216,7 +266,7 @@ export function createPeerActions({
           const rosterRecord = rosterStore.put({
             name: entry.name,
             sessionID: item.sessionID,
-            model: action.model ?? null,
+            model: rosterModel,
             wakeMode: 'mentions',
             state: MEMBER_STATE.WORKING,
             waitSince: null,
@@ -247,6 +297,7 @@ export function createPeerActions({
         return out;
       });
     } catch (err) {
+      await interruptSessionsBestEffort(created.map((item) => item.sessionID));
       await cleanupPrepared(prepared);
       if (err instanceof BusError || err instanceof StoreError) throw err;
       if (err && (err.name === 'BusError' || err.name === 'StoreError')) throw err;
@@ -256,7 +307,6 @@ export function createPeerActions({
     }
 
     // Phase 4: brief each peer.
-    const briefedSessions = [];
     try {
       for (const item of committed) {
         try {
@@ -276,16 +326,9 @@ export function createPeerActions({
         } catch (err) {
           throw toDeliveryError(err, { phase: 'brief', name: item.entry.name });
         }
-        briefedSessions.push(item.sessionID);
       }
     } catch (err) {
-      for (const sessionID of briefedSessions) {
-        try {
-          await peerRuntime.interruptTurn(sessionID);
-        } catch {
-          // best effort interrupt
-        }
-      }
+      await interruptSessionsBestEffort(committed.map((item) => item.sessionID));
       await cleanupPrepared(prepared);
       try {
         backend.transaction(() => {
@@ -384,6 +427,12 @@ export function createPeerActions({
       }
     }
 
+    await interruptSessionsBestEffort(
+      targets
+        .filter((target) => !(target.killed || target.state === MEMBER_STATE.KILLED))
+        .map((target) => target.sessionID),
+    );
+
     for (const target of targets) {
       if (target.killed || target.state === MEMBER_STATE.KILLED) continue;
       try {
@@ -476,14 +525,26 @@ export function createPeerActions({
         });
       }
     }
+    const resolvedModel = await resolveActionModel(action);
+    const canonicalModel = canonicalModelString(resolvedModel);
+    for (const target of targets) {
+      try {
+        await peerRuntime.switchModel({
+          sessionID: target.sessionID,
+          model: canonicalModelRef(resolvedModel),
+        });
+      } catch (err) {
+        throw toDeliveryError(err, { phase: 'switchModel', name: target.name });
+      }
+    }
     const updated = backend.transaction(() => targets.map((target) => roster.update(target.name, {
-      model: action.model,
+      model: canonicalModel,
       updatedAt: now(),
     })));
     for (const member of updated) wakeEngine.noteMember(member);
     return {
       updated: updated.map((member) => member.name),
-      model: action.model,
+      model: canonicalModel,
     };
   }
 

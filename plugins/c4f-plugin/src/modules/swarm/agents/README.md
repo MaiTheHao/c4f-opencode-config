@@ -16,10 +16,11 @@ as native OpenCode agents under the `swarm/<id>` namespace through
 | `hidden` | boolean | `false` | hidden agents cannot be resolved |
 | `system` | string | `''` | agent system prompt |
 | `permissions` | rule[] | `[]` | ordered native rules `{ action, resource, effect }` |
-| `model` | object | none | `{ providerID, id, variant? }` |
+| `model` | object | none | `{ providerID, id, variant? }` (`variant` must be a non-empty string) |
 | `steps` | integer | none | positive integer |
 
 Unknown fields and invalid values are rejected with a configuration error.
+`model.variant`, when present, must be a non-empty string.
 
 ## Permission rules
 

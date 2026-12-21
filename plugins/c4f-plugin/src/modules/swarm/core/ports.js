@@ -138,6 +138,8 @@
  * @property {(opts: Object) => Promise<void>} wakeMember
  * @property {(opts: Object) => Promise<void>} sendPrompt
  * @property {(sessionID: string) => Promise<void>} interruptTurn
+ * @property {(model: string | Object) => Promise<{ id: string, providerID: string } | undefined>} resolveModel
+ * @property {(opts: { sessionID: string, model: string | Object }) => Promise<void>} switchModel
  * @property {() => Promise<Array<Object>>} listModels
  * @property {(opts?: Object) => Promise<Array<Object>>} listAgents
  * @property {(opts?: Object) => Promise<Array<Object>>} listPrimaryAgents

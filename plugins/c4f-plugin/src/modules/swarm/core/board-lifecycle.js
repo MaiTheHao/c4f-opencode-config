@@ -1,7 +1,7 @@
 import { BusError } from '../contract/domain-errors.js';
 import { MEMBER_STATE, SPACE_STATE } from '../contract/constants.js';
 import { ensureCoordinatorSpace } from './spaces.js';
-import { findLatestUndeliveredMention, isOwner, resolveCaller } from './board-support.js';
+import { findLatestUndeliveredCandidate, isOwner, resolveCaller } from './board-support.js';
 
 export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue }) {
   async function ensureCoordinator(opts = {}) {
@@ -26,23 +26,35 @@ export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue }
     let repaired = 0;
     for (const spaceRecord of spaces) {
       if (spaceRecord.state !== SPACE_STATE.OPEN) continue;
-      const updated = await enqueue(spaceRecord.id, async () => backend.transaction(() => {
-        const record = backend.spaces.get(spaceRecord.id);
-        if (record.state !== SPACE_STATE.OPEN) return [];
-        const roster = backend.roster(spaceRecord.id);
-        const changed = [];
-        for (const member of roster.list()) {
-          if (member.killed || member.state === MEMBER_STATE.KILLED) continue;
-          if (member.state !== MEMBER_STATE.WORKING && member.state !== MEMBER_STATE.WAITING) continue;
-          const next = roster.update(member.name, {
-            state: MEMBER_STATE.STOPPED,
-            waitSince: null,
-            updatedAt: now(),
-          });
-          changed.push(next);
-        }
-        return changed;
-      }));
+      let updated;
+      try {
+        updated = await enqueue(spaceRecord.id, async () => backend.transaction(() => {
+          const record = backend.spaces.get(spaceRecord.id);
+          if (record.state !== SPACE_STATE.OPEN) return [];
+          const roster = backend.roster(spaceRecord.id);
+          const changed = [];
+          for (const member of roster.list()) {
+            if (member.killed || member.state === MEMBER_STATE.KILLED) continue;
+            if (member.state !== MEMBER_STATE.WORKING
+              && member.state !== MEMBER_STATE.WAITING) continue;
+            const next = roster.update(member.name, {
+              state: MEMBER_STATE.STOPPED,
+              wakeMode: 'mentions',
+              waitSince: null,
+              lastNudgedSeq: Math.min(
+                Number(member.lastNudgedSeq) || 0,
+                Number(member.lastReadSeq) || 0,
+              ),
+              updatedAt: now(),
+            });
+            changed.push(next);
+          }
+          return changed;
+        }));
+      } catch (err) {
+        if (err?.code === 'UNKNOWN_SPACE') continue;
+        throw err;
+      }
       for (const member of updated) wakeEngine.noteMember(member);
       repaired += updated.length;
     }
@@ -69,7 +81,12 @@ export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue }
           if (member.state !== MEMBER_STATE.WORKING) return { stopped: false };
           updatedMember = roster.update(member.name, {
             state: MEMBER_STATE.STOPPED,
+            wakeMode: 'mentions',
             waitSince: null,
+            lastNudgedSeq: Math.min(
+              Number(member.lastNudgedSeq) || 0,
+              Number(member.lastReadSeq) || 0,
+            ),
             updatedAt: now(),
           });
           return {
@@ -112,8 +129,12 @@ export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue }
           Number(member.lastReadSeq) || 0,
           Number(previous?.lastNudgedSeq) || 0,
         );
+        const previousAnything = previous?.state === MEMBER_STATE.WAITING
+          && previous?.wakeMode === 'anything';
         const latest = allowRetry
-          ? findLatestUndeliveredMention(backend, space, member, baseSeen)
+          ? findLatestUndeliveredCandidate(backend, space, member, baseSeen, {
+            mentionsOnly: !previousAnything,
+          })
           : null;
         if (latest && allowRetry) {
           const updated = roster.update(name, {

@@ -1,5 +1,5 @@
 import { BusError } from '../contract/domain-errors.js';
-import { MEMBER_STATE, MESSAGE_KIND, SPACE_STATE } from '../contract/constants.js';
+import { MEMBER_STATE, SPACE_STATE } from '../contract/constants.js';
 import {
   channelMinSeqFor,
   messageMentionsMember,
@@ -89,7 +89,13 @@ export function canManageTarget(caller, target) {
   return isDirectChild(caller, target);
 }
 
-export function findLatestUndeliveredMention(backend, space, member, baseSeen) {
+export function findLatestUndeliveredCandidate(
+  backend,
+  space,
+  member,
+  baseSeen,
+  { mentionsOnly = true } = {},
+) {
   const channelStore = backend.channels(space);
   const subs = normalizeSubscriptions(channelStore.listForMember(member.name));
   const channels = subs.map((sub) => sub.channel);
@@ -102,11 +108,17 @@ export function findLatestUndeliveredMention(backend, space, member, baseSeen) {
   const subscriptionChannels = new Set(channels);
   let latest = null;
   for (const message of messages) {
-    if (message.kind && message.kind !== MESSAGE_KIND.POST) continue;
     if (message.from === member.name) continue;
     if (Number(message.seq) <= baseSeen) continue;
-    if (!messageMentionsMember(message, member, membersByName, subscriptionChannels)) continue;
+    if (mentionsOnly
+      && !messageMentionsMember(message, member, membersByName, subscriptionChannels)) {
+      continue;
+    }
     if (!latest || Number(message.seq) > Number(latest.seq)) latest = message;
   }
   return latest;
+}
+
+export function findLatestUndeliveredMention(backend, space, member, baseSeen) {
+  return findLatestUndeliveredCandidate(backend, space, member, baseSeen, { mentionsOnly: true });
 }

@@ -55,7 +55,11 @@ const SWARM_INPUT = {
     },
     model: {
       type: 'string',
-      description: 'Model name or display name for add or model; omit on add to use the caller\'s model.',
+      description: 'Model id for add or model, as provider/id or provider/id#variant (id alone is also accepted); omit on add to use the host default model.',
+    },
+    variant: {
+      type: 'string',
+      description: 'Optional model variant for add or model (non-empty; may also use provider/id#variant). Requires model on add; rejected for other actions.',
     },
     agent: {
       type: 'string',

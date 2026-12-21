@@ -6,7 +6,7 @@ export const LIMITS = Object.freeze({
   maxSpaceBytes: 268435456,
   maxAddBatch: 16,
   defaultReadLimit: 20,
-  readBoardMaxBytes: 65536,
+  readBoardMaxBytes: 524288,
   maxTextChars: 65536,
   maxTitleChars: 200,
   maxDescriptionChars: 512,
@@ -94,11 +94,97 @@ function validateBrief(brief) {
   return brief;
 }
 
-function validateModelName(model) {
-  if (typeof model !== 'string' || model.trim().length === 0) {
-    fail('INVALID_ACTION', { field: 'model' });
+export function parseModelReferenceString(model) {
+  if (typeof model !== 'string') {
+    fail('INVALID_ACTION', {
+      field: 'model',
+      reason: 'model must be a non-empty string',
+    });
   }
-  return model;
+  const trimmed = model.trim();
+  if (trimmed.length === 0) {
+    fail('INVALID_ACTION', {
+      field: 'model',
+      reason: 'model must be a non-empty string',
+    });
+  }
+  const parts = trimmed.split('#');
+  if (parts.length > 2) {
+    fail('INVALID_ACTION', {
+      field: 'model',
+      reason: 'model reference may contain at most one #variant suffix',
+    });
+  }
+  const base = parts[0].trim();
+  if (base.length === 0) {
+    fail('INVALID_ACTION', {
+      field: 'model',
+      reason: 'model must be a non-empty string',
+    });
+  }
+  if (parts.length === 2) {
+    const variant = parts[1].trim();
+    if (variant.length === 0) {
+      fail('INVALID_ACTION', {
+        field: 'model',
+        reason: 'model variant must be a non-empty string',
+      });
+    }
+    return { base, variant, model: `${base}#${variant}` };
+  }
+  return { base, variant: undefined, model: base };
+}
+
+function validateExplicitVariant(input) {
+  if (input.variant === undefined) return undefined;
+  if (typeof input.variant !== 'string' || input.variant.trim().length === 0) {
+    fail('INVALID_ACTION', {
+      field: 'variant',
+      reason: 'variant must be a non-empty string',
+    });
+  }
+  const variant = input.variant.trim();
+  if (variant.includes('#')) {
+    fail('INVALID_ACTION', {
+      field: 'variant',
+      reason: 'variant must not contain #',
+    });
+  }
+  return variant;
+}
+
+function resolveModelSelection(input, { requireModel }) {
+  let parsedBase;
+  let embeddedVariant;
+  let modelProvided = false;
+  if (input.model !== undefined && input.model !== '') {
+    const parsed = parseModelReferenceString(input.model);
+    parsedBase = parsed.base;
+    embeddedVariant = parsed.variant;
+    modelProvided = true;
+  } else if (requireModel) {
+    parseModelReferenceString(input.model);
+  }
+  const explicitVariant = validateExplicitVariant(input);
+  if (explicitVariant !== undefined && !modelProvided) {
+    fail('INVALID_ACTION', {
+      field: 'model',
+      reason: 'variant requires a model',
+    });
+  }
+  let variant = embeddedVariant;
+  if (explicitVariant !== undefined) {
+    if (variant !== undefined && variant !== explicitVariant) {
+      fail('INVALID_ACTION', {
+        field: 'variant',
+        reason: 'variant conflicts with model #variant suffix',
+      });
+    }
+    variant = explicitVariant;
+  }
+  if (!modelProvided) return { model: undefined, variant: undefined };
+  const model = variant !== undefined ? `${parsedBase}#${variant}` : parsedBase;
+  return { model, variant };
 }
 
 export function validateAgentName(agent) {
@@ -114,7 +200,7 @@ export function validateAgentName(agent) {
   return trimmed;
 }
 
-function validateAddAction(input) {
+function validateAddAction(input, options = {}) {
   requireField(input, 'name');
   const name = validateMemberName(input.name);
   requireField(input, 'brief');
@@ -131,6 +217,16 @@ function validateAddAction(input) {
     if (!Array.isArray(input.tasks) || input.tasks.length === 0) {
       fail('INVALID_ACTION', { field: 'tasks' });
     }
+  }
+  const maxAddBatch = options?.maxAddBatch ?? LIMITS.maxAddBatch;
+  const requestedCount = input.tasks !== undefined ? input.tasks.length : (n ?? 1);
+  if (requestedCount > maxAddBatch) {
+    fail('INVALID_ACTION', {
+      field: input.tasks !== undefined ? 'tasks' : 'n',
+      maxAddBatch,
+    });
+  }
+  if (input.tasks !== undefined) {
     tasks = input.tasks.map((task, index) => {
       if (typeof task !== 'string' || task.trim().length === 0 || task.length > LIMITS.maxTextChars) {
         fail('INVALID_ACTION', { field: 'tasks', index });
@@ -139,8 +235,9 @@ function validateAddAction(input) {
     });
   }
 
-  let model;
-  if (input.model !== undefined && input.model !== '') model = validateModelName(input.model);
+  const modelSelection = resolveModelSelection(input, { requireModel: false });
+  const model = modelSelection.model;
+  const variant = modelSelection.variant;
 
   let agent;
   if (input.agent !== undefined && input.agent !== '') agent = validateAgentName(input.agent);
@@ -160,6 +257,7 @@ function validateAddAction(input) {
   if (n !== undefined) out.n = n;
   if (tasks !== undefined) out.tasks = tasks;
   if (model !== undefined) out.model = model;
+  if (variant !== undefined) out.variant = variant;
   if (agent !== undefined) out.agent = agent;
   if (channels !== undefined) out.channels = channels;
   return out;
@@ -180,7 +278,9 @@ function validateKillAction(input) {
 
 function validateModelAction(input) {
   requireField(input, 'model');
-  const model = validateModelName(input.model);
+  const modelSelection = resolveModelSelection(input, { requireModel: true });
+  const model = modelSelection.model;
+  const variant = modelSelection.variant;
   let all = false;
   if (input.all !== undefined) {
     if (typeof input.all !== 'boolean') fail('INVALID_ACTION', { field: 'all' });
@@ -189,10 +289,14 @@ function validateModelAction(input) {
   if (input.name === 'all') all = true;
   if (all) {
     if (input.name !== undefined && input.name !== 'all') fail('INVALID_ACTION', { field: 'name' });
-    return { action: 'model', all: true, model };
+    const out = { action: 'model', all: true, model };
+    if (variant !== undefined) out.variant = variant;
+    return out;
   }
   requireField(input, 'name');
-  return { action: 'model', name: validateTargetName(input.name), model };
+  const out = { action: 'model', name: validateTargetName(input.name), model };
+  if (variant !== undefined) out.variant = variant;
+  return out;
 }
 
 function validateChannelAction(input) {
@@ -213,15 +317,22 @@ function validateChannelAction(input) {
   return out;
 }
 
-export function validateSwarmAction(input) {
+export function validateSwarmAction(input, options = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) fail('INVALID_ACTION', {});
   const { action } = input;
   if (typeof action !== 'string' || !SWARM_ACTIONS.has(action)) {
     fail('INVALID_ACTION', { action });
   }
+  // Variant selection is supported only on add/model; other actions reject a supplied variant.
+  if (action !== 'add' && action !== 'model' && input.variant !== undefined) {
+    fail('INVALID_ACTION', {
+      field: 'variant',
+      reason: 'variant is only supported for add and model',
+    });
+  }
   if (action === 'status' || action === 'models') return { action };
   if (action === 'title') return { action, title: validateTitle(input.title) };
-  if (action === 'add') return validateAddAction(input);
+  if (action === 'add') return validateAddAction(input, options);
   if (action === 'kill') return validateKillAction(input);
   if (action === 'model') return validateModelAction(input);
   return validateChannelAction(input);
@@ -241,6 +352,9 @@ export function validateReadBoard(input) {
   let seqs;
   if (input.seqs !== undefined) {
     if (!Array.isArray(input.seqs)) fail('INVALID_ACTION', { field: 'seqs' });
+    if (input.seqs.length > READ_BOARD_MAX_LIMIT) {
+      fail('INVALID_ACTION', { field: 'seqs', max: READ_BOARD_MAX_LIMIT });
+    }
     seqs = input.seqs.map((seq) => {
       if (!Number.isInteger(seq) || seq < 0) fail('INVALID_ACTION', { field: 'seqs' });
       return seq;

@@ -1,0 +1,457 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createSqliteBoardBackend } from '../../src/modules/swarm/adapters/storage-sqlite/backend.js';
+import { createWakeEngine } from '../../src/modules/swarm/core/wake-engine.js';
+import { createBoardService } from '../../src/modules/swarm/core/board-service.js';
+import { deliverWakeWithRetry } from '../../src/modules/swarm/core/wake-dispatch.js';
+import { createSwarmPlugin } from '../../src/modules/swarm/bootstrap/plugin.js';
+import { StoreError } from '../../src/modules/swarm/contract/domain-errors.js';
+import { MEMBER_STATE } from '../../src/modules/swarm/contract/constants.js';
+
+function createSpyLimiter() {
+  const calls = [];
+  const counts = new Map();
+  return {
+    calls,
+    counts,
+    check(key) {
+      calls.push(key);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      return true;
+    },
+    resetCalls() {
+      calls.length = 0;
+    },
+    resetCounts() {
+      counts.clear();
+    },
+  };
+}
+
+function createFakeRuntime(records, overrides = {}) {
+  return {
+    async createPeerSession(input) {
+      records.createPeerSession.push(input);
+      return { sessionID: `ses-${input.name}`, workspacePath: input.workspacePath };
+    },
+    async briefPeer() {},
+    async wakeMember(target) {
+      records.woken.push(target.name);
+    },
+    async sendPrompt() {},
+    async interruptTurn() {},
+    async resolveModel(model) {
+      if (model === undefined || model === null || model === '') return undefined;
+      return { providerID: 'openai', id: String(model).replace(/^openai\//, '') };
+    },
+    async switchModel() {},
+    async listModels() {
+      return [];
+    },
+    async listPrimaryAgents() {
+      return [];
+    },
+    peekPrimaryAgents() {
+      return [];
+    },
+    async resolveAgentId(requested) {
+      return requested;
+    },
+    ...overrides,
+  };
+}
+
+function createFakeWorkspace(records) {
+  return {
+    async prepare(input) {
+      records.prepare.push(input);
+      return {
+        mode: input.mode,
+        path: `/tmp/ws/${input.name}`,
+        branch: input.mode === 'inherit' ? null : `swarm/${input.space}/${input.name}`,
+        rootDir: input.rootDir,
+      };
+    },
+    async inspect() {
+      return { dirty: false, unmerged: false, head: null };
+    },
+    async cleanup() {
+      return { removed: true };
+    },
+  };
+}
+
+async function setup(t, options = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'c4f-swarm-wake-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let nowValue = 1000;
+  const clock = () => {
+    nowValue += 1;
+    return nowValue;
+  };
+  const backend = createSqliteBoardBackend({ root, clock });
+  t.after(() => backend.close());
+  const wakeEngine = createWakeEngine({ backend, clock });
+  const records = { prepare: [], createPeerSession: [], woken: [] };
+  const runtime = createFakeRuntime(records, options.runtimeOverrides);
+  const rateLimiter = options.rateLimiter ?? createSpyLimiter();
+  const service = createBoardService({
+    backend,
+    wakeEngine,
+    peerRuntime: runtime,
+    workspaceManager: createFakeWorkspace(records),
+    rateLimiter,
+    clock,
+    rootDir: root,
+  });
+  const started = await service.ensureCoordinator({ sessionID: options.sessionID ?? 'ses-owner' });
+  return { backend, wakeEngine, service, space: started.space.id, records };
+}
+
+function seedPeer(backend, space, name, options = {}) {
+  const channels = options.channels ?? ['main'];
+  backend.transaction(() => {
+    const channelStore = backend.channels(space);
+    const existing = new Map(channelStore.list().map((record) => [record.name, record]));
+    for (const channel of channels) {
+      if (channel !== 'main' && !existing.has(channel)) {
+        channelStore.create(channel);
+      }
+    }
+    backend.roster(space).put({
+      name,
+      sessionID: options.sessionID ?? `ses-${space}-${name}`,
+      model: options.model ?? null,
+      wakeMode: options.wakeMode ?? 'mentions',
+      state: options.state ?? MEMBER_STATE.WORKING,
+      waitSince: options.waitSince ?? null,
+      lastReadSeq: options.lastReadSeq ?? 0,
+      lastNudgedSeq: options.lastNudgedSeq ?? 0,
+      killed: options.killed ?? false,
+      addedBy: options.addedBy ?? 'coordinator',
+      workspace: options.workspace ?? 'inherit',
+      workspacePath: options.workspacePath ?? null,
+    });
+    for (const channel of channels) {
+      channelStore.subscribe(channel, name, 0, { home: channel === 'main' });
+    }
+  });
+}
+
+test('workingMemberNudgedByAllAndChannelMention', async (t) => {
+  const { backend, service, space, records } = await setup(t);
+  seedPeer(backend, space, 'chanpeer', { channels: ['main', 'ops'] });
+  seedPeer(backend, space, 'allpeer', { channels: ['main'] });
+  // Ensure unrelated channel exists so the message is valid.
+  backend.channels(space).create('other', { createdBy: 'coordinator' });
+
+  records.woken.length = 0;
+  const channelPost = await service.postMessage(space, 'coordinator', {
+    text: '@#ops channel check',
+  });
+  assert.deepEqual(channelPost.woken, ['chanpeer']);
+  assert.equal(channelPost.deliveryWarnings.length, 0);
+  assert.equal(backend.roster(space).get('chanpeer').lastNudgedSeq, channelPost.seq);
+
+  const unrelated = await service.postMessage(space, 'coordinator', {
+    text: '@#other not subscribed',
+  });
+  assert.equal(unrelated.woken.includes('chanpeer'), false);
+  assert.equal(unrelated.woken.includes('allpeer'), false);
+
+  const consecutive = await service.postMessage(space, 'coordinator', {
+    text: '@chanpeer direct duplicate',
+  });
+  assert.equal(consecutive.woken.includes('chanpeer'), true);
+  assert.equal(consecutive.deliveryWarnings.length, 0);
+  assert.equal(backend.roster(space).get('chanpeer').lastNudgedSeq, consecutive.seq);
+
+  const allPost = await service.postMessage(space, 'coordinator', {
+    text: '@all everyone move',
+  });
+  assert.equal(allPost.woken.includes('allpeer'), true);
+  assert.equal(allPost.woken.includes('chanpeer'), true);
+  assert.equal(allPost.deliveryWarnings.length, 0);
+  assert.equal(backend.roster(space).get('allpeer').lastNudgedSeq, allPost.seq);
+  assert.equal(backend.roster(space).get('chanpeer').lastNudgedSeq, allPost.seq);
+
+  const allAgain = await service.postMessage(space, 'coordinator', {
+    text: '@all duplicate',
+  });
+  assert.equal(allAgain.woken.includes('allpeer'), true);
+  assert.equal(allAgain.woken.includes('chanpeer'), true);
+  assert.equal(allAgain.deliveryWarnings.length, 0);
+  assert.equal(backend.roster(space).get('allpeer').lastNudgedSeq, allAgain.seq);
+});
+
+test('workingPendingNudgeDoesNotSuppressNewMentions', async (t) => {
+  const { backend, service, space, records } = await setup(t);
+  for (let seq = 1; seq <= 5; seq += 1) {
+    backend.log(space).append({
+      kind: 'POST',
+      from: 'seed',
+      text: `historical ${seq}`,
+      channel: 'main',
+      time: 1000 + seq,
+    });
+  }
+  backend.roster(space).update('coordinator', {
+    lastReadSeq: 3,
+    lastNudgedSeq: 4,
+  });
+  seedPeer(backend, space, 'requester', { sessionID: 'ses-requester' });
+  seedPeer(backend, space, 'spawned', {
+    sessionID: 'ses-spawned',
+    addedBy: 'coordinator',
+    state: MEMBER_STATE.WORKING,
+    lastReadSeq: 3,
+    lastNudgedSeq: 4,
+  });
+
+  records.woken.length = 0;
+  const first = await service.postMessage(space, 'requester', {
+    text: '@coordinator @spawned urgent first',
+  });
+  assert.equal(first.seq, 6);
+  assert.deepEqual([...first.woken].sort(), ['coordinator', 'spawned']);
+  assert.equal(first.deliveryWarnings.length, 0);
+  assert.equal(backend.roster(space).get('coordinator').lastNudgedSeq, 6);
+  assert.equal(backend.roster(space).get('spawned').lastNudgedSeq, 6);
+
+  const second = await service.postMessage(space, 'requester', {
+    text: '@coordinator urgent second',
+  });
+  assert.equal(second.seq, 7);
+  assert.deepEqual(second.woken, ['coordinator']);
+  assert.equal(second.deliveryWarnings.length, 0);
+  assert.equal(backend.roster(space).get('coordinator').lastNudgedSeq, 7);
+  assert.equal(backend.roster(space).get('spawned').lastNudgedSeq, 6);
+});
+
+test('anythingModeWakeRetriesNonMentionPost', async (t) => {
+  const wakeCalls = [];
+  let failNext = true;
+  const { backend, service, space } = await setup(t, {
+    runtimeOverrides: {
+      async wakeMember(target) {
+        wakeCalls.push({ ...target });
+        if (failNext) {
+          failNext = false;
+          throw new Error('temporary wake failure');
+        }
+      },
+    },
+  });
+  seedPeer(backend, space, 'waiter', {
+    state: MEMBER_STATE.WAITING,
+    wakeMode: 'anything',
+    waitSince: 0,
+  });
+
+  const posted = await service.postMessage(space, 'coordinator', {
+    text: 'plain channel update',
+  });
+  assert.equal(posted.woken.includes('waiter'), true);
+  assert.equal(posted.deliveryWarnings.length, 0);
+  assert.equal(wakeCalls.length, 2);
+  assert.equal(wakeCalls[0].name, 'waiter');
+  assert.equal(wakeCalls[1].name, 'waiter');
+  assert.equal(wakeCalls[1].seq, posted.seq);
+  assert.equal(wakeCalls[1].channel, 'main');
+  assert.equal(wakeCalls[1].text, 'plain channel update');
+
+  const member = backend.roster(space).get('waiter');
+  assert.equal(member.state, MEMBER_STATE.WORKING);
+  assert.equal(member.wakeMode, 'mentions');
+  assert.equal(member.waitSince, null);
+  assert.equal(member.lastNudgedSeq, posted.seq);
+});
+
+test('wakeRecoveryErrorFallsBackToPreviousState', async (t) => {
+  const { backend, service, space } = await setup(t, {
+    runtimeOverrides: {
+      async wakeMember() {
+        throw new Error('wake failed');
+      },
+    },
+  });
+  seedPeer(backend, space, 'waiter', {
+    sessionID: 'ses-waiter',
+    state: MEMBER_STATE.WAITING,
+    wakeMode: 'mentions',
+    waitSince: 0,
+    lastReadSeq: 0,
+    lastNudgedSeq: 0,
+  });
+
+  const originalTransaction = backend.transaction.bind(backend);
+  let transactionCount = 0;
+  backend.transaction = (fn) => {
+    transactionCount += 1;
+    if (transactionCount === 3) {
+      throw new StoreError('PERSIST_FAILED', { cause: 'simulated recovery failure' });
+    }
+    return originalTransaction(fn);
+  };
+
+  const posted = await service.postMessage(space, 'coordinator', {
+    text: '@waiter retry me',
+  });
+  assert.equal(transactionCount, 4);
+  assert.equal(posted.woken.includes('waiter'), false);
+  assert.equal(posted.deliveryWarnings.length, 1);
+  assert.equal(posted.deliveryWarnings[0].name, 'waiter');
+  assert.match(posted.deliveryWarnings[0].reason, /wake failed/);
+  const restored = backend.roster(space).get('waiter');
+  assert.equal(restored.state, MEMBER_STATE.WAITING);
+  assert.equal(restored.wakeMode, 'mentions');
+  assert.equal(restored.lastNudgedSeq, 0);
+  assert.equal(restored.waitSince, 0);
+
+  const recoveryCalls = [];
+  const bothFail = await deliverWakeWithRetry({
+    wakeMember: async () => {
+      throw new Error('delivery failed');
+    },
+    recoverWakeFailure: async (sp, name, opts) => {
+      recoveryCalls.push(opts);
+      if (opts.allowRetry) throw new Error('recovery failed');
+      throw new Error('restore failed');
+    },
+    space,
+    name: 'waiter',
+    target: { name: 'waiter' },
+    seq: 1,
+    fallback: { state: MEMBER_STATE.WAITING, wakeMode: 'mentions' },
+  });
+  assert.deepEqual(recoveryCalls.map((call) => call.allowRetry), [true, false]);
+  assert.equal(bothFail.woken, false);
+  assert.equal(bothFail.warning.name, 'waiter');
+  assert.match(bothFail.warning.reason, /delivery failed/);
+});
+
+test('stopAndBootResetPendingNudge', async (t) => {
+  const { backend, service, space, wakeEngine } = await setup(t);
+  for (let i = 0; i < 6; i += 1) {
+    backend.log(space).append({
+      kind: 'POST',
+      from: 'coordinator',
+      text: `message ${i + 1}`,
+      channel: 'main',
+      time: 1000 + i,
+    });
+  }
+  seedPeer(backend, space, 'peer1', {
+    sessionID: 'ses-peer1',
+    state: MEMBER_STATE.WORKING,
+    wakeMode: 'anything',
+    lastReadSeq: 5,
+    lastNudgedSeq: 10,
+  });
+
+  await service.markSessionStopped('ses-peer1', 'failed');
+  const stopped = backend.roster(space).get('peer1');
+  assert.equal(stopped.state, MEMBER_STATE.STOPPED);
+  assert.equal(stopped.lastNudgedSeq, 5);
+  assert.equal(stopped.wakeMode, 'mentions');
+  assert.equal(stopped.waitSince, null);
+  const unread = wakeEngine.unreadHead('ses-peer1');
+  assert.ok(unread);
+  assert.equal(unread.headSeq, 6);
+  assert.equal(unread.seenSeq, 5);
+
+  seedPeer(backend, space, 'peer2', {
+    sessionID: 'ses-peer2',
+    state: MEMBER_STATE.WAITING,
+    wakeMode: 'anything',
+    waitSince: 3,
+    lastReadSeq: 5,
+    lastNudgedSeq: 10,
+  });
+  await service.reconcileBoot();
+  const booted = backend.roster(space).get('peer2');
+  assert.equal(booted.state, MEMBER_STATE.STOPPED);
+  assert.equal(booted.lastNudgedSeq, 5);
+  assert.equal(booted.wakeMode, 'mentions');
+  assert.equal(booted.waitSince, null);
+  const bootUnread = wakeEngine.unreadHead('ses-peer2');
+  assert.ok(bootUnread);
+  assert.equal(bootUnread.seenSeq, 5);
+});
+
+test('reconcileBootSkipsMissingSpaceAndPluginSetupSurvivesFailure', async (t) => {
+  const first = await setup(t);
+  const originalList = first.backend.spaces.list.bind(first.backend.spaces);
+  const originalGet = first.backend.spaces.get.bind(first.backend.spaces);
+  first.backend.spaces.list = () => [
+    ...originalList(),
+    { id: 'sw-missing', state: 'open' },
+  ];
+  first.backend.spaces.get = (id) => {
+    if (id === 'sw-missing') throw new StoreError('UNKNOWN_SPACE', { space: id });
+    return originalGet(id);
+  };
+  const reconciled = await first.service.reconcileBoot();
+  assert.equal(typeof reconciled.repaired, 'number');
+
+  const root = await mkdtemp(join(tmpdir(), 'c4f-swarm-plugin-reconcile-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const tools = [];
+  const ctx = {
+    location: { directory: root },
+    tool: {
+      transform: (callback) => {
+        callback({
+          add(tool) {
+            tools.push(tool);
+          },
+        });
+        return { dispose: async () => {} };
+      },
+    },
+    command: {
+      transform: (callback) => {
+        callback({ add() {} });
+        return { dispose: async () => {} };
+      },
+    },
+    session: {
+      hook: async () => ({ dispose: async () => {} }),
+    },
+  };
+  const plugin = createSwarmPlugin({
+    rootDir: root,
+    definitions: [],
+    backend: {
+      spaces: {
+        list: () => {
+          throw new Error('reconcile boom');
+        },
+      },
+      close: async () => {},
+    },
+    runtime: {
+      async listPrimaryAgents() {
+        return [];
+      },
+      peekPrimaryAgents() {
+        return [];
+      },
+      async listModels() {
+        return [];
+      },
+    },
+    workspaceManager: {},
+  });
+  const cleanup = await plugin.setup(ctx);
+  t.after(() => cleanup());
+  assert.deepEqual(tools.map((tool) => tool.name).sort(), [
+    'post_message',
+    'read_board',
+    'swarm',
+    'swarm_wait',
+  ]);
+});

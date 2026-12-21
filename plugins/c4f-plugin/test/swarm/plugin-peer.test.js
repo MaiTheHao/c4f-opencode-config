@@ -253,6 +253,10 @@ test('toolsDescriptionsMentionAgentNamespace', () => {
   assert.match(swarmTool.description, /entire starting context/);
   assert.match(swarmTool.input.properties.agent.description, /swarm\/<id>/);
   assert.match(swarmTool.input.properties.agent.description, /primary\/all/);
+  assert.match(swarmTool.input.properties.model.description, /provider\/id#variant/);
+  assert.doesNotMatch(swarmTool.input.properties.model.description, /not supported/i);
+  assert.equal(swarmTool.input.properties.variant.type, 'string');
+  assert.match(swarmTool.input.properties.variant.description, /optional model variant/i);
   assert.match(postTool.description, /@all to wake peers/);
 
   for (const tool of tools) {

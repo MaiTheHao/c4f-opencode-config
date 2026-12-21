@@ -188,6 +188,41 @@ export function registerHooks(ctx, { boardService, wakeEngine, runtime, prompts 
 export function registerEventRecovery(ctx, { boardService } = {}) {
   let stopped = false;
   let iterator = null;
+  let pendingTimer = null;
+  let cancelWait = null;
+
+  function wait(ms) {
+    return new Promise((resolve) => {
+      if (stopped) {
+        resolve();
+        return;
+      }
+      cancelWait = () => {
+        if (pendingTimer !== null) {
+          clearTimeout(pendingTimer);
+          pendingTimer = null;
+        }
+        cancelWait = null;
+        resolve();
+      };
+      pendingTimer = setTimeout(() => {
+        pendingTimer = null;
+        const resolveWait = cancelWait;
+        cancelWait = null;
+        if (resolveWait) resolveWait();
+        else resolve();
+      }, ms);
+    });
+  }
+
+  async function closeIterator(active) {
+    if (!active) return;
+    try {
+      if (typeof active.return === 'function') await active.return();
+    } catch {
+      // Cleanup is best effort and never throws.
+    }
+  }
 
   async function processEvent(event) {
     if (stopped) return;
@@ -201,49 +236,76 @@ export function registerEventRecovery(ctx, { boardService } = {}) {
     }
   }
 
-  let maybeSubscription;
-  try {
-    if (!ctx?.event || typeof ctx.event.subscribe !== 'function') {
-      return async () => {};
+  async function consume() {
+    let delay = 50;
+    while (!stopped) {
+      let source;
+      try {
+        source = await ctx.event.subscribe({ types: [...RECOVERY_EVENT_TYPES] });
+      } catch {
+        if (stopped) break;
+        await wait(delay);
+        delay = Math.min(delay * 2, 5000);
+        continue;
+      }
+      if (stopped) {
+        try {
+          if (source && typeof source.return === 'function') await source.return();
+        } catch {
+          // best effort cleanup
+        }
+        break;
+      }
+      if (source === null || source === undefined) {
+        await wait(delay);
+        delay = Math.min(delay * 2, 5000);
+        continue;
+      }
+
+      let active = null;
+      try {
+        if (typeof source[Symbol.asyncIterator] === 'function') {
+          active = source[Symbol.asyncIterator]();
+        } else if (typeof source[Symbol.iterator] === 'function') {
+          active = source[Symbol.iterator]();
+        } else {
+          if (stopped) break;
+          await wait(delay);
+          delay = Math.min(delay * 2, 5000);
+          continue;
+        }
+        iterator = active;
+        let processedAny = false;
+        while (!stopped) {
+          let step;
+          try {
+            step = await active.next();
+          } catch {
+            break;
+          }
+          if (!step || step.done) break;
+          if (stopped) break;
+          await processEvent(step.value);
+          processedAny = true;
+        }
+        if (processedAny) delay = 50;
+      } catch {
+        // Best effort; reconnect after the current subscription fails.
+      } finally {
+        if (iterator === active) {
+          iterator = null;
+          await closeIterator(active);
+        }
+      }
+      if (stopped) break;
+      await wait(delay);
+      delay = Math.min(delay * 2, 5000);
     }
-    maybeSubscription = ctx.event.subscribe({ types: [...RECOVERY_EVENT_TYPES] });
-  } catch {
-    return async () => {};
   }
 
-  const consume = async () => {
-    let source;
-    try {
-      source = await maybeSubscription;
-    } catch {
-      return;
-    }
-    if (stopped || source === null || source === undefined) return;
-
-    try {
-      if (typeof source[Symbol.asyncIterator] === 'function') {
-        iterator = source[Symbol.asyncIterator]();
-      } else if (typeof source[Symbol.iterator] === 'function') {
-        iterator = source[Symbol.iterator]();
-      } else {
-        return;
-      }
-
-      while (!stopped) {
-        let step;
-        try {
-          step = await iterator.next();
-        } catch {
-          break;
-        }
-        if (!step || step.done) break;
-        if (stopped) break;
-        await processEvent(step.value);
-      }
-    } catch {
-      // Best effort; subscription/iteration errors are swallowed.
-    }
-  };
+  if (!ctx?.event || typeof ctx.event.subscribe !== 'function') {
+    return async () => {};
+  }
 
   const consuming = consume();
   if (consuming && typeof consuming.catch === 'function') {
@@ -252,13 +314,16 @@ export function registerEventRecovery(ctx, { boardService } = {}) {
 
   return async () => {
     stopped = true;
-    try {
-      const active = iterator;
-      if (active && typeof active.return === 'function') {
-        await active.return();
-      }
-    } catch {
-      // Cleanup is best effort and never throws.
+    if (cancelWait) {
+      const resolveWait = cancelWait;
+      cancelWait = null;
+      resolveWait();
+    } else if (pendingTimer !== null) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
     }
+    const active = iterator;
+    iterator = null;
+    await closeIterator(active);
   };
 }

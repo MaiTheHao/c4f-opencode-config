@@ -316,10 +316,7 @@ export function createWakeEngine({ backend, clock } = {}) {
         }
 
         if (member.state === MEMBER_STATE.WORKING) {
-          if (!(directByName || escalated)) continue;
-          const lastNudged = Number(member.lastNudgedSeq) || 0;
-          const lastRead = Number(member.lastReadSeq) || 0;
-          if (lastNudged > lastRead) continue;
+          if (!directMention) continue;
           const updated = roster.update(member.name, {
             lastNudgedSeq: seq,
             updatedAt: nowTs,

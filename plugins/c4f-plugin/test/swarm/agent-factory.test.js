@@ -77,6 +77,18 @@ test('defineSwarmAgentRejectsBadSpec', () => {
   assert.throws(() => defineSwarmAgent({ id: 'builder', permissions: 'allow' }), /permissions/);
   assert.throws(() => defineSwarmAgent({ id: 'builder', model: { providerID: 'x' } }), /model.id/);
   assert.throws(() => defineSwarmAgent({ id: 'builder', model: { id: 'x', providerID: 'p', extra: 1 } }), /Unknown model field/);
+  assert.throws(
+    () => defineSwarmAgent({ id: 'builder', model: { id: 'x', providerID: 'p', variant: '' } }),
+    /model\.variant/,
+  );
+  assert.throws(
+    () => defineSwarmAgent({ id: 'builder', model: { id: 'x', providerID: 'p', variant: '  ' } }),
+    /model\.variant/,
+  );
+  assert.throws(
+    () => defineSwarmAgent({ id: 'builder', model: { id: 'x', providerID: 'p', variant: 42 } }),
+    /model\.variant/,
+  );
   assert.throws(() => defineSwarmAgent({ id: 'builder', steps: 0 }), /steps/);
   assert.throws(() => defineSwarmAgent({ id: 'builder', steps: 1.5 }), /steps/);
 });
@@ -133,7 +145,7 @@ test('registerSwarmAgentsUpsertsOnlyNamespaced', async () => {
       hidden: false,
       system: 'Be careful.',
       permissions: [{ action: 'edit', resource: '*', effect: 'allow' }],
-      model: { providerID: 'openai', id: 'gpt-5' },
+      model: { providerID: 'openai', id: 'gpt-5', variant: 'high' },
       steps: 4,
     }),
   ]);
@@ -166,13 +178,47 @@ test('registerSwarmAgentsUpsertsOnlyNamespaced', async () => {
   assert.equal(applied.hidden, false);
   assert.equal(applied.system, 'Be careful.');
   assert.deepEqual(applied.permissions, [{ action: 'edit', resource: '*', effect: 'allow' }]);
-  assert.deepEqual(applied.model, { providerID: 'openai', id: 'gpt-5' });
+  assert.deepEqual(applied.model, { providerID: 'openai', id: 'gpt-5', variant: 'high' });
   assert.equal(applied.steps, 4);
   assert.notEqual(applied.permissions, registry.get('builder').permissions);
   assert.notEqual(applied.permissions[0], registry.get('builder').permissions[0]);
   assert.notEqual(applied.model, registry.get('builder').model);
+  assert.deepEqual(Object.keys(applied.model).sort(), ['id', 'providerID', 'variant']);
 
   await registerSwarmAgents({}, registry);
   await registerSwarmAgents(null, registry);
 });
 
+
+test('registerSwarmAgentsCopiesModelVariant', async () => {
+  const registry = createSwarmAgentRegistry([
+    {
+      id: 'forged',
+      name: 'Forged',
+      description: '',
+      mode: 'primary',
+      hidden: false,
+      system: '',
+      permissions: [],
+      model: { providerID: 'openai', id: 'gpt-5', variant: 'high' },
+    },
+  ]);
+  const updates = new Map();
+  const ctx = {
+    agent: {
+      transform: async (callback) => {
+        callback({
+          update(id, updater) {
+            const target = { id };
+            updater(target);
+            updates.set(id, target);
+          },
+        });
+      },
+    },
+  };
+  await registerSwarmAgents(ctx, registry);
+  const applied = updates.get('swarm/forged');
+  assert.deepEqual(applied.model, { providerID: 'openai', id: 'gpt-5', variant: 'high' });
+  assert.equal(applied.model.variant, 'high');
+});

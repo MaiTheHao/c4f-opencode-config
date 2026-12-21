@@ -173,6 +173,191 @@ test('createPeerSessionPassesCanonicalAgent', async () => {
   });
 });
 
+test('createPeerSessionSelectsVariantFromStringObjectAndExplicit', async () => {
+  const calls = [];
+  const ctx = {
+    session: {
+      create: async (args) => {
+        calls.push(args);
+        return { id: 'ses-new' };
+      },
+    },
+    model: {
+      list: async () => ({
+        data: [{
+          providerID: 'openai',
+          id: 'gpt-5',
+          name: 'GPT-5',
+          variants: ['high', 'low', { id: 'medium' }],
+        }],
+      }),
+    },
+  };
+  const runtime = createOpenCodeRuntime({ ctx, prompts, rootDir: '/tmp', registry: makeRegistry() });
+  await runtime.createPeerSession({
+    name: 'p1',
+    model: 'openai/gpt-5#high',
+    workspacePath: '/tmp/ws',
+  });
+  await runtime.createPeerSession({
+    name: 'p2',
+    model: 'gpt-5#low',
+    workspacePath: '/tmp/ws',
+  });
+  await runtime.createPeerSession({
+    name: 'p3',
+    model: 'openai/gpt-5',
+    variant: 'medium',
+    workspacePath: '/tmp/ws',
+  });
+  await runtime.createPeerSession({
+    name: 'p4',
+    model: { providerID: 'openai', id: 'gpt-5', variant: 'high', extra: 'dropped' },
+    workspacePath: '/tmp/ws',
+  });
+  await runtime.createPeerSession({
+    name: 'p5',
+    model: { providerID: 'openai', id: 'gpt-5', extra: 'dropped' },
+    variant: 'low',
+    workspacePath: '/tmp/ws',
+  });
+  assert.equal(calls.length, 5);
+  assert.deepEqual(calls.map((call) => call.model), [
+    { id: 'gpt-5', providerID: 'openai', variant: 'high' },
+    { id: 'gpt-5', providerID: 'openai', variant: 'low' },
+    { id: 'gpt-5', providerID: 'openai', variant: 'medium' },
+    { id: 'gpt-5', providerID: 'openai', variant: 'high' },
+    { id: 'gpt-5', providerID: 'openai', variant: 'low' },
+  ]);
+  for (const call of calls) {
+    assert.deepEqual(
+      Object.keys(call.model).sort(),
+      ['id', 'providerID', 'variant'],
+    );
+    assert.equal('extra' in call.model, false);
+  }
+});
+
+test('createPeerSessionRejectsInvalidVariantInputsWithoutCreating', async () => {
+  const calls = [];
+  const ctx = {
+    session: {
+      create: async (args) => {
+        calls.push(args);
+        return { id: 'ses-new' };
+      },
+    },
+    model: {
+      list: async () => ({
+        data: [{
+          providerID: 'openai',
+          id: 'gpt-5',
+          variants: ['high', 'low'],
+        }],
+      }),
+    },
+  };
+  const runtime = createOpenCodeRuntime({ ctx, prompts, rootDir: '/tmp', registry: makeRegistry() });
+  const cases = [
+    [{ name: 'p', model: 'openai/gpt-5#' }, 'model'],
+    [{ name: 'p', model: 'openai/gpt-5#high#low' }, 'model'],
+    [{ name: 'p', model: 'openai/gpt-5#missing' }, 'variant'],
+    [{ name: 'p', model: 'openai/gpt-5', variant: '' }, 'variant'],
+    [{ name: 'p', model: 'openai/gpt-5', variant: 42 }, 'variant'],
+    [{ name: 'p', model: { providerID: 'openai', id: 'gpt-5', variant: '' } }, 'variant'],
+    [{ name: 'p', model: 'openai/gpt-5#high', variant: 'low' }, 'variant'],
+    [{ name: 'p', model: { providerID: 'openai', id: 'gpt-5', variant: 'high' }, variant: 'low' }, 'variant'],
+    [{ name: 'p', variant: 'high' }, 'model'],
+    [{ name: 'p', model: { providerID: 'openai', id: 'gpt-5#high' } }, 'model'],
+  ];
+  for (const [input, field] of cases) {
+    await assert.rejects(
+      () => runtime.createPeerSession({ ...input, workspacePath: '/tmp/ws' }),
+      (err) => err.code === 'INVALID_ACTION' && err.details?.field === field,
+      `rejects ${JSON.stringify(input)}`,
+    );
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('runtimeModelResolutionSelectsRequestedVariantAndDropsExtras', async () => {
+  const calls = [];
+  const ctx = {
+    session: {
+      create: async (args) => {
+        calls.push(args);
+        return { id: 'ses-new' };
+      },
+    },
+    model: {
+      list: async () => ({
+        data: [
+          {
+            providerID: 'openai',
+            id: 'gpt-5',
+            name: 'GPT-5',
+            variant: 'high',
+            variants: [{ id: 'high' }, { id: 'low' }],
+          },
+          {
+            providerID: 'anthropic',
+            id: 'claude-sonnet-4',
+            name: 'Claude',
+          },
+        ],
+      }),
+    },
+  };
+  const runtime = createOpenCodeRuntime({ ctx, prompts, rootDir: '/tmp', registry: makeRegistry() });
+  await runtime.createPeerSession({ name: 'builder', model: 'openai/gpt-5', workspacePath: '/tmp/ws' });
+  await runtime.createPeerSession({ name: 'builder', model: 'gpt-5#low', workspacePath: '/tmp/ws' });
+  await runtime.createPeerSession({
+    name: 'builder',
+    model: { providerID: 'openai', id: 'gpt-5', extra: 'dropped' },
+    workspacePath: '/tmp/ws',
+  });
+  await runtime.createPeerSession({
+    name: 'builder',
+    model: 'anthropic/claude-sonnet-4#custom',
+    workspacePath: '/tmp/ws',
+  });
+  assert.equal(calls.length, 4);
+  assert.deepEqual(calls[0].model, { providerID: 'openai', id: 'gpt-5' });
+  assert.equal('variant' in calls[0].model, false);
+  assert.deepEqual(calls[1].model, {
+    providerID: 'openai',
+    id: 'gpt-5',
+    variant: 'low',
+  });
+  assert.deepEqual(calls[2].model, { providerID: 'openai', id: 'gpt-5' });
+  assert.equal('extra' in calls[2].model, false);
+  assert.deepEqual(calls[3].model, {
+    providerID: 'anthropic',
+    id: 'claude-sonnet-4',
+    variant: 'custom',
+  });
+});
+
+test('listModelsPreservesVariantFields', async () => {
+  const rows = [{
+    providerID: 'openai',
+    id: 'gpt-5',
+    name: 'GPT-5',
+    variant: 'high',
+    variants: [{ id: 'high', settings: {} }],
+    capabilities: { tools: true },
+  }];
+  const ctx = {
+    model: {
+      list: async () => ({ data: rows }),
+    },
+  };
+  const runtime = createOpenCodeRuntime({ ctx, prompts, rootDir: '/tmp', registry: makeRegistry() });
+  const models = await runtime.listModels();
+  assert.deepEqual(models, rows);
+  assert.deepEqual(models[0].variants, [{ id: 'high', settings: {} }]);
+});
+
 test('briefPeerUsesPeerBriefingAndMetadata', async () => {
   const calls = [];
   const ctx = {
@@ -285,4 +470,328 @@ test('promptsNoLegacyPlanOrWorkerSymbols', () => {
   assert.match(status, /@coordinator \[owner\]/);
   assert.match(status, /@builder \[peer\]/);
   assert.match(status, /swarm\/builder \[primary, swarm\]: Builds/);
+});
+
+test('runtimeResolveModelSelectsVariantsAndValidates', async () => {
+  const ctx = {
+    model: {
+      list: async () => ({
+        data: [
+          {
+            providerID: 'openai',
+            id: 'gpt-5',
+            variants: ['high', 'low', { id: 'medium' }],
+          },
+          {
+            providerID: 'anthropic',
+            id: 'claude-sonnet-4',
+          },
+        ],
+      }),
+    },
+  };
+  const runtime = createOpenCodeRuntime({ ctx, prompts, rootDir: '/tmp' });
+  assert.equal(await runtime.resolveModel(undefined), undefined);
+  assert.equal(await runtime.resolveModel(null), undefined);
+  assert.equal(await runtime.resolveModel(''), undefined);
+  assert.deepEqual(await runtime.resolveModel('openai/gpt-5'), {
+    id: 'gpt-5',
+    providerID: 'openai',
+  });
+  assert.deepEqual(await runtime.resolveModel(' gpt-5 '), {
+    id: 'gpt-5',
+    providerID: 'openai',
+  });
+  assert.deepEqual(await runtime.resolveModel({ providerID: 'openai', id: 'gpt-5' }), {
+    id: 'gpt-5',
+    providerID: 'openai',
+  });
+  assert.deepEqual(await runtime.resolveModel('openai/gpt-5#high'), {
+    id: 'gpt-5',
+    providerID: 'openai',
+    variant: 'high',
+  });
+  assert.deepEqual(await runtime.resolveModel('gpt-5#low'), {
+    id: 'gpt-5',
+    providerID: 'openai',
+    variant: 'low',
+  });
+  assert.deepEqual(await runtime.resolveModel(' gpt-5#medium '), {
+    id: 'gpt-5',
+    providerID: 'openai',
+    variant: 'medium',
+  });
+  assert.deepEqual(
+    await runtime.resolveModel({ providerID: 'openai', id: 'gpt-5', variant: 'high', extra: 1 }),
+    { id: 'gpt-5', providerID: 'openai', variant: 'high' },
+  );
+  assert.deepEqual(await runtime.resolveModel('gpt-5', 'low'), {
+    id: 'gpt-5',
+    providerID: 'openai',
+    variant: 'low',
+  });
+  assert.deepEqual(await runtime.resolveModel('gpt-5', { variant: 'medium' }), {
+    id: 'gpt-5',
+    providerID: 'openai',
+    variant: 'medium',
+  });
+  assert.deepEqual(
+    await runtime.resolveModel({ providerID: 'openai', id: 'gpt-5', variant: 'high' }, 'high'),
+    { id: 'gpt-5', providerID: 'openai', variant: 'high' },
+  );
+  assert.deepEqual(await runtime.resolveModel('anthropic/claude-sonnet-4#custom'), {
+    id: 'claude-sonnet-4',
+    providerID: 'anthropic',
+    variant: 'custom',
+  });
+
+  const variantErrors = [
+    'openai/gpt-5#turbo',
+    { providerID: 'openai', id: 'gpt-5', variant: 'turbo' },
+    ['gpt-5#high', 'low'],
+    [{ providerID: 'openai', id: 'gpt-5', variant: 'high' }, 'low'],
+  ];
+  for (const item of variantErrors) {
+    await assert.rejects(
+      () => (Array.isArray(item)
+        ? runtime.resolveModel(item[0], item[1])
+        : runtime.resolveModel(item)),
+      (err) => err.code === 'INVALID_ACTION'
+        && err.details?.field === 'variant'
+        && /unknown|conflict/i.test(err.details?.reason ?? ''),
+      `rejects ${JSON.stringify(item)}`,
+    );
+  }
+  const modelErrors = [
+    42,
+    [],
+    { providerID: 'openai' },
+    '  ',
+    'missing/model',
+    '#high',
+    'openai/gpt-5#',
+    'openai/gpt-5#high#low',
+    { providerID: 'openai', id: 'gpt-5#high' },
+  ];
+  for (const bad of modelErrors) {
+    await assert.rejects(
+      () => runtime.resolveModel(bad),
+      (err) => err.code === 'INVALID_ACTION' && err.details?.field === 'model',
+      `rejects ${JSON.stringify(bad)}`,
+    );
+  }
+  for (const bad of ['', 42, 'high#low']) {
+    await assert.rejects(
+      () => runtime.resolveModel('gpt-5', bad),
+      (err) => err.code === 'INVALID_ACTION' && err.details?.field === 'variant',
+      `rejects explicit variant ${JSON.stringify(bad)}`,
+    );
+  }
+  await assert.rejects(
+    () => runtime.resolveModel('gpt-5', { variant: '' }),
+    (err) => err.code === 'INVALID_ACTION' && err.details?.field === 'variant',
+  );
+  await assert.rejects(
+    () => runtime.resolveModel(undefined, 'high'),
+    (err) => err.code === 'INVALID_ACTION' && err.details?.field === 'model',
+  );
+});
+
+test('runtimeSwitchModelPassesOnlyIdProviderIDAndVariant', async () => {
+  const calls = [];
+  const ctx = {
+    model: {
+      list: async () => ({
+        data: [{ providerID: 'openai', id: 'gpt-5', variants: ['high', 'low'] }],
+      }),
+    },
+    session: {
+      switchModel: async (args) => {
+        calls.push(args);
+      },
+    },
+  };
+  const runtime = createOpenCodeRuntime({ ctx, prompts, rootDir: '/tmp' });
+  await runtime.switchModel({
+    sessionID: 'ses-1',
+    model: { providerID: 'openai', id: 'gpt-5', extra: 'dropped' },
+  });
+  await runtime.switchModel({ sessionID: 'ses-2', model: 'gpt-5' });
+  await runtime.switchModel({ sessionID: 'ses-3', model: 'openai/gpt-5#high' });
+  await runtime.switchModel({ sessionID: 'ses-4', model: 'gpt-5', variant: 'low' });
+  await runtime.switchModel({
+    sessionID: 'ses-5',
+    model: { providerID: 'openai', id: 'gpt-5', variant: 'high' },
+  });
+  assert.equal(calls.length, 5);
+  assert.deepEqual(calls[0], {
+    sessionID: 'ses-1',
+    model: { id: 'gpt-5', providerID: 'openai' },
+  });
+  assert.equal('variant' in calls[0].model, false);
+  assert.deepEqual(calls[1], {
+    sessionID: 'ses-2',
+    model: { id: 'gpt-5', providerID: 'openai' },
+  });
+  assert.deepEqual(calls[2], {
+    sessionID: 'ses-3',
+    model: { id: 'gpt-5', providerID: 'openai', variant: 'high' },
+  });
+  assert.deepEqual(calls[3], {
+    sessionID: 'ses-4',
+    model: { id: 'gpt-5', providerID: 'openai', variant: 'low' },
+  });
+  assert.deepEqual(calls[4], {
+    sessionID: 'ses-5',
+    model: { id: 'gpt-5', providerID: 'openai', variant: 'high' },
+  });
+  for (const call of calls) {
+    assert.equal('extra' in call.model, false);
+    assert.equal(
+      Object.keys(call.model).every((key) => ['id', 'providerID', 'variant'].includes(key)),
+      true,
+    );
+  }
+
+  await assert.rejects(
+    () => runtime.switchModel({
+      sessionID: 'ses-6',
+      model: 'openai/gpt-5#missing',
+    }),
+    (err) => err.code === 'INVALID_ACTION' && err.details?.field === 'variant',
+  );
+  await assert.rejects(
+    () => runtime.switchModel({
+      sessionID: 'ses-7',
+      model: 'openai/gpt-5#high',
+      variant: 'low',
+    }),
+    (err) => err.code === 'INVALID_ACTION' && err.details?.field === 'variant',
+  );
+
+  const failing = createOpenCodeRuntime({
+    ctx: {
+      session: {
+        switchModel: async () => {
+          throw new Error('host switch failed');
+        },
+      },
+    },
+    prompts,
+    rootDir: '/tmp',
+  });
+  await assert.rejects(
+    () => failing.switchModel({
+      sessionID: 'ses-8',
+      model: { providerID: 'openai', id: 'gpt-5', variant: 'high' },
+    }),
+    (err) => err.code === 'DELIVERY_FAILED' && err.details?.action === 'switchModel',
+  );
+
+  const missingApi = createOpenCodeRuntime({
+    ctx: { session: {} },
+    prompts,
+    rootDir: '/tmp',
+  });
+  await assert.rejects(
+    () => missingApi.switchModel({
+      sessionID: 'ses-9',
+      model: { providerID: 'openai', id: 'gpt-5' },
+    }),
+    (err) => err.code === 'DELIVERY_FAILED' && err.details?.action === 'switchModel',
+  );
+});
+
+test('emptyCatalogVariantsRejectsVariantWhileMissingFieldForwards', async () => {
+  const calls = [];
+  const ctx = {
+    session: {
+      create: async (args) => {
+        calls.push(args);
+        return { id: 'ses-new' };
+      },
+      switchModel: async () => {},
+    },
+    model: {
+      list: async () => ({
+        data: [
+          { providerID: 'openai', id: 'gpt-5', name: 'GPT-5', variants: [] },
+          { providerID: 'anthropic', id: 'claude-sonnet-4', name: 'Claude' },
+        ],
+      }),
+    },
+  };
+  const runtime = createOpenCodeRuntime({ ctx, prompts, rootDir: '/tmp', registry: makeRegistry() });
+
+  const rejectCases = [
+    'openai/gpt-5#high',
+    { providerID: 'openai', id: 'gpt-5', variant: 'high' },
+  ];
+  for (const model of rejectCases) {
+    await assert.rejects(
+      () => runtime.resolveModel(model),
+      (err) => err.code === 'INVALID_ACTION'
+        && err.details?.field === 'variant'
+        && err.details?.reason === 'unknown model variant "high" for openai/gpt-5'
+        && err.details?.variant === 'high'
+        && Array.isArray(err.details?.availableVariants)
+        && err.details.availableVariants.length === 0,
+      `rejects ${JSON.stringify(model)}`,
+    );
+  }
+  await assert.rejects(
+    () => runtime.createPeerSession({
+      name: 'builder',
+      model: 'openai/gpt-5#high',
+      workspacePath: '/tmp/ws',
+    }),
+    (err) => err.code === 'INVALID_ACTION'
+      && err.details?.field === 'variant'
+      && err.details?.reason === 'unknown model variant "high" for openai/gpt-5'
+      && err.details?.availableVariants?.length === 0,
+  );
+  await assert.rejects(
+    () => runtime.createPeerSession({
+      name: 'builder',
+      model: { providerID: 'openai', id: 'gpt-5', variant: 'high' },
+      workspacePath: '/tmp/ws',
+    }),
+    (err) => err.code === 'INVALID_ACTION'
+      && err.details?.field === 'variant'
+      && err.details?.reason === 'unknown model variant "high" for openai/gpt-5'
+      && err.details?.availableVariants?.length === 0,
+  );
+  await assert.rejects(
+    () => runtime.switchModel({
+      sessionID: 'ses-1',
+      model: 'openai/gpt-5#high',
+    }),
+    (err) => err.code === 'INVALID_ACTION'
+      && err.details?.field === 'variant'
+      && err.details?.availableVariants?.length === 0,
+  );
+  assert.equal(calls.length, 0);
+
+  // Row lacking `variants` array forwards the variant without catalog rejection.
+  assert.deepEqual(await runtime.resolveModel('anthropic/claude-sonnet-4#custom'), {
+    id: 'claude-sonnet-4',
+    providerID: 'anthropic',
+    variant: 'custom',
+  });
+  assert.deepEqual(await runtime.resolveModel({ providerID: 'anthropic', id: 'claude-sonnet-4', variant: 'custom' }), {
+    id: 'claude-sonnet-4',
+    providerID: 'anthropic',
+    variant: 'custom',
+  });
+  await runtime.createPeerSession({
+    name: 'builder',
+    model: 'anthropic/claude-sonnet-4#custom',
+    workspacePath: '/tmp/ws',
+  });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].model, {
+    providerID: 'anthropic',
+    id: 'claude-sonnet-4',
+    variant: 'custom',
+  });
 });
