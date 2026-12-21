@@ -33,16 +33,24 @@ function eventSource(events, { throwOnNext = false } = {}) {
 }
 
 test('systemPromptReportsToAssigner', () => {
-  const system = prompts.swarmSystemPrompt({
-    availableAgents: [
-      { id: 'swarm/builder', mode: 'primary', source: 'swarm', description: 'Builds' },
-    ],
-  });
-  assert.match(system, /assigner named in your brief/i);
-  assert.match(system, /owner-assigned/i);
-  assert.doesNotMatch(system, /finish with @coordinator \[done\]/i);
-  assert.match(system, /escalate to @coordinator/i);
-  assert.match(system, /report to your assigner/i);
+  const peer = prompts.swarmSystemPrompt({ role: 'peer' });
+  assert.match(peer, /Your assignment is your first message/);
+  assert.match(peer, /@<assigner> \[done\]/);
+  assert.match(peer, /escalate to @coordinator/);
+  assert.equal(peer.split('[done]').length - 1, 1);
+  assert.doesNotMatch(peer, /^Owner:/m);
+  assert.doesNotMatch(peer, /cherry-pick/);
+  assert.doesNotMatch(peer, /refs\/swarm/);
+  assert.doesNotMatch(peer, /mentions_only/);
+  assert.doesNotMatch(peer, /Available agents/);
+  assert.doesNotMatch(peer, /\r/);
+
+  const owner = prompts.swarmSystemPrompt({ role: 'owner' });
+  assert.match(owner, /Owner:/);
+  assert.match(owner, /Keep \[done\] peers alive/);
+  assert.match(owner, /You do not call swarm_wait/);
+  assert.match(owner, /Report to the user with a synthesis citing board #seq/);
+  assert.doesNotMatch(owner, /^Peer:/m);
 
   const briefing = prompts.peerBriefing({
     name: 'builder',
@@ -52,7 +60,7 @@ test('systemPromptReportsToAssigner', () => {
     channels: ['main'],
     seq: 4,
   });
-  assert.match(briefing, /finish with @lead \[done\] <summary>/);
+  assert.match(briefing, /Finish with @lead \[done\] <summary>/);
 });
 
 test('toolModelDescriptionDocumentsHostDefaultAndVariant', () => {

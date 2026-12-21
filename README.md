@@ -203,7 +203,8 @@ python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py install --onl
 > The script only fast-forwards. Dirty trees, local commits, diverged branches and untracked
 > clashes stop it by design — it never runs `reset --hard`, `checkout -- .`, `clean`, or a blind
 > stash. It also never stages, commits or pushes, and never rewrites an existing `opencode.jsonc`,
-> `cli.json`, `service.json`, `local/` or `node_modules`.
+> `cli.json`, `service.json`, `local/` or delete `node_modules` (`npm install` may update it in place
+> only when `package.json`/`package-lock.json` changed or `node_modules` is missing).
 
 Windows: run the same commands in PowerShell with the script path
 `"$HOME\.config\opencode\skills\c4f-update\scripts\c4f_update.py"`. There is no separate wrapper.

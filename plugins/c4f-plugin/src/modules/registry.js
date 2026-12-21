@@ -1,3 +1,4 @@
+import * as decision from './decision/index.js';
 import * as checkForUpdate from './check-for-update/index.js';
 import * as codeRetrieval from './code-retrieval/index.js';
 import * as swarm from './swarm/index.js';
@@ -8,6 +9,7 @@ import * as swarm from './swarm/index.js';
  * execution order and the option namespace under `ctx.options`.
  */
 export const registry = {
+  decision,
   codeRetrieval,
   updateCheck: checkForUpdate,
   swarm,

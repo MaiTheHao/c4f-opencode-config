@@ -69,17 +69,27 @@ test('hooksUnshiftSwarmPromptForLivePeer', async () => {
     unread: { headSeq: 5, seenSeq: 2 },
   });
   registerHooks(ctx, deps);
+  const notice = prompts.formatHeadNotice({ headSeq: 5, seenSeq: 2 });
   for (const sessionID of ['ses-owner', 'ses-peer']) {
+    const role = sessionID === 'ses-owner' ? 'owner' : 'peer';
+    const userMessage = { role: 'user', content: [{ type: 'text', text: 'hello' }] };
     const event = {
       sessionID,
       system: [{ type: 'text', text: 'AGENT SYSTEM' }],
+      messages: [userMessage],
     };
     hooks.context(event);
-    assert.equal(event.system.length, 3);
-    assert.match(event.system[0].text, /<swarm_peer>/);
-    assert.match(event.system[0].text, /swarm\/builder \[primary, swarm\]: Builds/);
-    assert.equal(event.system[1].text, 'AGENT SYSTEM');
-    assert.match(event.system[2].text, /^\[board\]/);
+    assert.equal(event.system.length, 2);
+    assert.equal(event.system[0].text, 'AGENT SYSTEM');
+    assert.equal(event.system[1].text, prompts.swarmSystemPrompt({ role }));
+    for (const part of event.system) {
+      assert.doesNotMatch(part.text, /^\[board\]/);
+      assert.notEqual(part.text, notice);
+    }
+    const parts = event.messages.at(-1).content;
+    assert.equal(parts.length, 2);
+    assert.match(parts.at(-1).text, /^\[board\]/);
+    assert.equal(parts.at(-1).text, notice);
 
     const compactEvent = {
       sessionID,
@@ -87,9 +97,35 @@ test('hooksUnshiftSwarmPromptForLivePeer', async () => {
     };
     hooks.compaction(compactEvent);
     assert.equal(compactEvent.system.length, 2);
-    assert.match(compactEvent.system[0].text, /<swarm_peer>/);
-    assert.equal(compactEvent.system[1].text, 'AGENT SYSTEM');
+    assert.equal(compactEvent.system[0].text, 'AGENT SYSTEM');
+    assert.equal(compactEvent.system[1].text, prompts.SWARM_COMPACTION_PROMPT);
+    assert.doesNotMatch(compactEvent.system[1].text, /<swarm>/);
   }
+});
+
+test('hooksPushHeadNoticeIntoSystemWhenNoMessages', async () => {
+  const { ctx, hooks } = makeHookCtx();
+  const resolved = {
+    'ses-peer': {
+      space: 'sw-1',
+      member: { name: 'builder', addedBy: 'coordinator', killed: false, state: 'working' },
+    },
+  };
+  const { deps } = hookDeps({
+    resolved,
+    unread: { headSeq: 5, seenSeq: 2 },
+  });
+  registerHooks(ctx, deps);
+  const event = {
+    sessionID: 'ses-peer',
+    system: [{ type: 'text', text: 'AGENT SYSTEM' }],
+  };
+  hooks.context(event);
+  assert.equal(event.system.length, 3);
+  assert.equal(event.system[0].text, 'AGENT SYSTEM');
+  assert.equal(event.system[1].text, prompts.swarmSystemPrompt({ role: 'peer' }));
+  assert.match(event.system[2].text, /^\[board\]/);
+  assert.equal(event.system[2].text, prompts.formatHeadNotice({ headSeq: 5, seenSeq: 2 }));
 });
 
 test('hooksSkipClosedKilledAndNonSwarm', async () => {
@@ -258,11 +294,100 @@ test('toolsDescriptionsMentionAgentNamespace', () => {
   assert.equal(swarmTool.input.properties.variant.type, 'string');
   assert.match(swarmTool.input.properties.variant.description, /optional model variant/i);
   assert.match(postTool.description, /@all to wake peers/);
+  assert.match(
+    postTool.description,
+    /Default: your home channel; channel:"main" addresses everyone\./,
+  );
 
   for (const tool of tools) {
     assert.doesNotMatch(tool.description, /worker/i);
     assert.deepEqual(tool.options, { codemode: false, permission: tool.name });
   }
+});
+
+test('toolsDescriptionsMatchUpdatedSpec', () => {
+  const tools = [];
+  const ctx = {
+    tool: {
+      transform: (callback) => {
+        callback({
+          add(tool) {
+            tools.push(tool);
+          },
+        });
+      },
+    },
+  };
+  registerTools(ctx, { boardService: {}, runtime: {} });
+  const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+
+  assert.match(
+    byName.swarm_wait.description,
+    /Ends your turn immediately; put any post_message in the same response\./,
+  );
+  assert.match(
+    byName.swarm_wait.description,
+    /mentions_only \(default true\) wakes only for @you\/@group\/@all\/@#channel; set false when free\./,
+  );
+  assert.match(
+    byName.read_board.description,
+    /Oldest first\. Each message has #seq, author, time, channel, kind\. Use since to page, seqs for exact messages\./,
+  );
+  assert.match(
+    byName.post_message.description,
+    /Default: your home channel; channel:"main" addresses everyone\./,
+  );
+  assert.match(byName.post_message.description, /@all to wake peers/);
+  assert.match(byName.swarm.input.properties.workspace.description, /workspaceLanding/);
+  assert.match(byName.swarm.input.properties.workspace.description, /landing/i);
+});
+
+test('swarmToolAddIncludesWorkspaceLandingOnlyForShareOrBranch', async () => {
+  const tools = [];
+  const ctx = {
+    tool: {
+      transform: (callback) => {
+        callback({
+          add(tool) {
+            tools.push(tool);
+          },
+        });
+      },
+    },
+    permission: { assert: async () => {} },
+  };
+  const boardService = {
+    resolveSession: () => ({ space: 'sw-1', member: { name: 'coordinator', addedBy: null } }),
+    swarm: async (space, caller, input) => ({
+      peers: [{ name: 'p1', workspace: input.workspace ?? 'inherit' }],
+      primaryAgents: [],
+    }),
+  };
+  registerTools(ctx, { boardService, runtime: {} });
+  const swarmTool = tools.find((tool) => tool.name === 'swarm');
+
+  const shared = await swarmTool.execute(
+    { action: 'add', name: 'p1', brief: 'do', workspace: 'share' },
+    { sessionID: 'ses-1' },
+  );
+  const sharedParsed = JSON.parse(shared.content);
+  assert.equal(sharedParsed.workspaceLanding, prompts.WORKSPACE_LANDING_TEXT);
+  assert.equal(shared.content.includes(prompts.WORKSPACE_LANDING_TEXT), true);
+
+  for (const input of [
+    { action: 'add', name: 'p1', brief: 'do', workspace: 'inherit' },
+    { action: 'add', name: 'p1', brief: 'do' },
+  ]) {
+    const result = await swarmTool.execute(input, { sessionID: 'ses-1' });
+    const parsed = JSON.parse(result.content);
+    assert.equal(parsed.workspaceLanding, undefined);
+    assert.equal(result.content.includes(prompts.WORKSPACE_LANDING_TEXT), false);
+  }
+
+  const status = await swarmTool.execute({ action: 'status' }, { sessionID: 'ses-1' });
+  const statusParsed = JSON.parse(status.content);
+  assert.equal(statusParsed.workspaceLanding, undefined);
+  assert.equal(status.content.includes(prompts.WORKSPACE_LANDING_TEXT), false);
 });
 
 function createPluginCtx(root, events) {

@@ -5,9 +5,78 @@ independent and is registered in `src/modules/registry.js`.
 
 | Module | Purpose |
 | --- | --- |
+| `decision` | Code-only Decision Port API (`getDecisionPort(ctx)` / `createDecisionPort`) with multi-provider routing, fallback and cooldown |
 | `codeRetrieval` | Native `code_retrieval` tool: Tree-sitter AST + BM25 code/docs search |
 | `updateCheck` | Background probe of both C4F config repos, surfaced as an advisory in the next prompt |
 | `swarm` | Peer-to-peer swarm board with agent factory (`swarm/<id>` definitions plus native primary/all agents), tools, hooks, and `/swarm` command |
+
+## Module: decision
+
+Code-only **Decision Port API** for calling decision models on `opencode`, `opencode-go`,
+`openai` (GPT), `google` (Gemini) and custom providers. `opencode` / `opencode-go` models route
+through OpenCode's `ctx.experimental.generate.decisions`; OpenAI/Google/custom providers have
+direct HTTP adapters. The module registers **no** OpenCode tools, slash commands, hooks, or
+network servers; it only exposes a JavaScript port.
+
+```js
+import { createDecisionPort, getDecisionPort } from './src/modules/decision/index.js';
+
+const port = getDecisionPort(ctx); // wired by run(ctx) into a WeakMap, or:
+const standalone = createDecisionPort({ models: ['opencode-go/jev-1.14', 'openai/gpt-6-luna'] });
+
+const result = await standalone.predicate({ state: 'Refund requested', instructions: 'Is this urgent?' });
+const choice = await standalone.choice({ state: '...', instructions: 'Pick one', criteria: { calm: 'Calm', firm: 'Firm' } });
+const score = await standalone.score({ state: '...', instructions: 'Rate severity', criteria: ['low', 'mid', 'high'] });
+```
+
+Port methods: `decide(request)`, `predicate(input)`, `choice(input)`, `score(input)`, `ping(opts?)`,
+`listModels()`, `health()`, `dispose()`. `health()` exposes only provider/credential metadata
+(`configured`, `source`, `kind`, `expiresAt`), never raw keys or tokens.
+
+| Option (`ctx.options.decision`) | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Disable the module entirely (`C4F_DECISION=0` also disables) |
+| `model` / `models` / `fallbacks` | `opencode/jev-1.13-free` | Primary/fallback chain (`C4F_DECISION_MODELS`, `DECISION_MODEL` fallback) |
+| `profiles` | `{}` | Named model chains with optional `longContext` and `timeoutMs` |
+| `providers` | built-in presets | Per-provider `baseURL`, `protocol`, `apiKey` (`{env:VAR}`), `apiKeyEnv`, headers/limits |
+| `preferOpencodeApi` | `true` | Route calls through `ctx.experimental.generate.decisions` when available |
+| `cooldownMs` | `3600000` | Per-model cooldown after retryable failure (max `86400000`; `0` disables) |
+| `timeoutMs` | `30000` | Per-attempt timeout |
+| `allowInsecureHttp` | `false` | Permit non-loopback `http://` base URLs (loopback is always allowed) |
+
+Built-in presets: `opencode` and `opencode-go` require the OpenCode Decision API
+(`ctx.experimental.generate.decisions`, available in `@opencode/plugin@2.6.6`; no direct HTTP
+transport), `openai` uses the `openai-decisions` direct adapter and `google` uses
+`google-decisions`; alias `gemini/<id>` maps to `google` unless `providers.gemini` is configured.
+Direct-adapter credentials resolve per provider in isolation: registry `apiKey` / `settings.apiKey`
+(`{env:VAR}`) → OpenCode integration or CLI export/SQLite read-only store → legacy `auth.json` →
+provider env (`OPENAI_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`).
+
+| Failure | Kind | Fallback | Cooldown |
+| --- | --- | --- | --- |
+| `402`, `429` quota | `quota` | yes | yes |
+| other `429` | `rate_limit` | yes | yes |
+| `413`, `400` context length, request > model cap | `context_overflow` | yes | no |
+| `408`, `425`, attempt timeout | `timeout` | yes | yes |
+| `5xx`, `422` upstream unavailable | `outage` | yes | yes |
+| DNS/socket/network error | `network` | yes | yes |
+| `401` (after one CLI/integration refresh), `403`, unknown model `400` | `credential` / `gate` / `model` | no | no |
+| refusal, malformed response, invalid request, caller abort | `refusal` / `malformed` / `invalid_request` / `aborted` | no | no |
+
+Startup is non-blocking: catalog discovery (GO limits, models.dev, provider registry, host model
+catalog) and credential reads are lazy and single-flight. The module never calls
+`ctx.tool.transform`.
+
+> **Experimental dependency:** the only experimental API used is
+> `ctx.experimental.generate.decisions` in `src/modules/decision/transports/opencode.js`
+> (feature-detected; shape faults demote the OpenCode transport for the port instance and fall
+> through to Direct HTTP for providers that have one). Verified against `@opencode/plugin@2.6.6`,
+> which now exposes it and returns the unwrapped `GenerateDecisionResult`. Required for
+> `opencode` / `opencode-go` models. Set `preferOpencodeApi: false` (or
+> `providers.<id>.allowOpencodeApi: false`) to bypass it for direct providers entirely. Details:
+> [`src/modules/decision/README.md`](src/modules/decision/README.md).
+
+Full usage guide: [`src/modules/decision/README.md`](src/modules/decision/README.md).
 
 ## Module: code-retrieval
 
@@ -147,6 +216,14 @@ c4f-plugin/
 │   ├── shared/                       # Shared option, env, fs, and lifecycle helpers
 │   └── modules/
 │       ├── registry.js               # Ordered module registry
+│       ├── decision/                 # Code-only Decision Port API (getDecisionPort / createDecisionPort)
+│       │   ├── index.js              # Public barrel (createDecisionPort, getDecisionPort, run, DecisionError)
+│       │   ├── shared/               # guards, clock, usage, host-client helpers
+│       │   ├── core/                 # Pure domain: constants, model-ref, endpoint, options, errors/, schema/, resilience/
+│       │   ├── credentials/          # 4-tier provider-isolated resolver + sources/
+│       │   ├── catalog/              # Lazy 4-source model/endpoint discovery, snapshot + sources/
+│       │   ├── transports/           # OpenCode Decision API + OpenAI / Google HTTP adapters + shared/
+│       │   └── runtime/              # port, executor, facade, lifecycle
 │       ├── code-retrieval/           # Native tool + Python indexer
 │       │   ├── index.js              # run(ctx, options) + tool registration
 │       │   ├── config.js             # Options, root/db/scripts resolution

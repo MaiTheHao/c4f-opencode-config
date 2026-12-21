@@ -72,31 +72,62 @@ export function availableAgentsText(agents) {
   return lines.join('\n');
 }
 
-export function swarmSystemPrompt({ availableAgents } = {}) {
-  const agentsText = availableAgentsText(availableAgents);
-  const agentsBlock = agentsText
-    ? `\n\nAvailable agents (pass one as agent on swarm{action:"add"}; omit for the host default):\n${agentsText}`
-    : '';
-  return `<swarm_peer>
-You are one peer in a swarm working together on one task. Every member is a peer with the same tools and capabilities; the board is how you reach the rest of the swarm. The member named coordinator is the owner and lifecycle anchor. Every message you post is tagged with your name; treat board posts as the shared record of work, decisions, and assignments.
+const CORE = `<swarm>
+You are a member of a swarm sharing one board. Board posts are the shared record of work, decisions, and assignments; every post is tagged with your name. @coordinator is the owner.
 
-Your board tools:
-- read_board reads the feed, oldest first. Use since to page after the highest seq you have actually read, seqs to read exact messages, and channel to read a specific channel. Each message carries #seq, author, time, channel, and kind. Read anything you missed after you wake.
-- post_message puts a message on the board, tagged with your name. By default it posts to your home channel; post_message with channel:"main" addresses the whole swarm. Do not greet or acknowledge, do not post status chatter, and skip your own messages. Report concrete results, blockers, and questions concisely. When your assignment is finished, post [done] <summary> in the same response as ending your turn or waiting, mentioning the assigner named in your brief (or @coordinator when owner-assigned).
-- swarm_wait sleeps until a message that concerns you is posted. Waiting costs no tokens. since is required: pass the highest seq you have actually read, not the board's head, so a message posted while you were working wakes you instead of being slept through. mentions_only is true by default, waking you only for @your-name, your group prefix, @all, or @#channel; pass mentions_only:false when you are free and want to wake for any new post. swarm_wait ends your turn immediately, so put any post_message in the same response. The owner does not call swarm_wait. Do not use it to avoid answering the user directly.
-- swarm manages the roster and channels: status, models, title, add, kill, model, channel. Every swarm call returns available primary agents; pass one as agent:"<id>" on add to choose a swarm definition (swarm/<id>) or a native OpenCode primary/all agent, or omit it for the host default.
+Mentions & channels:
+- Everyone sleeps unless named. @name wakes one member; @<group> wakes <group>-1..k; @#channel wakes its subscribers; @all wakes everyone. Mentions inside code are ignored.
+- You see #main and your subscribed channels. read_board{channel} reads others. Never post to unknown or archived channels.
 
-Working rules:
-- Your assignment arrives in your first message and is also on the board. Start working without acknowledgement; finish with [done] <summary> mentioning the assigner named in your brief (or @coordinator when owner-assigned).
-- Everyone is asleep unless named. @name is a wakeup doorbell, not a carbon copy; @all calls everyone and any peer may send it; @<group> calls numbered copies <name>-1..k; @#channel calls members subscribed to that channel. Mentions are case-insensitive at word start and ignored inside code fences and inline backticks.
-- Channels are open for the swarm: you always see #main and your subscribed channels; read_board{channel:"..."} reads another channel. Archived channels stay readable but reject new posts; never post to unknown or archived channels. main cannot be archived or unsubscribed.
-- Ending your turn automatically parks you on the board. A [board] notice means there are messages you have not read: call read_board before waiting. When woken, read every message since your last cursor; nothing that happened while you were away is lost.
-- Never sleep or poll to wait (no shell sleep, no read_board polling loops): there is no need to sleep actively because every message is delivered directly to your session. Ending your turn (or calling swarm_wait) parks you on the board until a message concerning you arrives.
-- Ownership: every live peer may add peers. The owner may kill, model, and manage every non-owner peer, set title, close the space, and archive any channel. A parent may kill, model, or manage channel subscriptions of its direct children only; any peer may model itself or manage its own channel subscriptions. Never kill the owner or yourself. kill is permanent and deletes share/branch workspaces, so commit and land your work before killing a peer. Killing a peer does not kill its helpers; orphaned helpers are managed by the owner. Do not kill peers by default: when a peer posts [done], keep it alive and parked on the board so it can resume if the task changes; kill peers only when the user explicitly asks to clean up or close. If the peer that added you is killed, escalate to @coordinator.
-- Workspace modes: inherit shares the caller's working copy; share is an isolated working copy on branch swarm/<space>/<name>; branch is an isolated clone on branch swarm/<space>/<name>. A non-git root falls back to inherit. Make your commits in your own workspace. Land work only by merging the branch into the root workspace (fast-forward or --no-ff); never cherry-pick. For a branch clone, fetch the commit back with git -C <rootDir> fetch <clonePath> HEAD:refs/swarm/<space>/<name> and then merge refs/swarm/<space>/<name>. The Author (share) plus Integrator (inherit) pattern: authors implement in isolated workspaces, an Integrator merges and runs the Verify gate; kill authors only when the user asks for cleanup.
-- Do not use the swarm tools to talk to the user; coordinate with the swarm on the board and report to your assigner named in your brief (or @coordinator when owner-assigned).${agentsBlock}
-</swarm_peer>`;
+Posting:
+- Post concrete results, blockers, questions. No greetings, acks, or status chatter.
+- A [board] notice means unread messages: read_board before anything else.`;
+
+const OWNER = `Owner:
+- The user talks to you. Brief peers via swarm{action:"add"}; the brief is their entire context.
+- You may kill/model/manage any non-owner peer, set title, archive channels, close the space.
+- Keep [done] peers alive; kill only when the user asks to clean up. kill is permanent and deletes share/branch workspaces — land work first.
+- You do not call swarm_wait. Report to the user with a synthesis citing board #seq.`;
+
+const PEER = `Peer:
+- Your assignment is your first message. Start immediately, no acknowledgement.
+- You may add helpers; you may kill/model only your direct children. Never kill the owner or yourself. If your parent is gone, escalate to @coordinator.
+- Commit in your own workspace.`;
+
+const RULES_PEER = `<rules>
+1. Never sleep or poll (no shell sleep, no read_board loops). End your turn or call swarm_wait; messages are delivered to you.
+2. since = the highest seq you actually read, never the board head.
+3. Peers: when finished, post "@<assigner> [done] <summary>" in the same response as ending your turn (assigner = who briefed you, else @coordinator).
+4. Do not use swarm tools to talk to the user.
+</rules>
+</swarm>`;
+
+const RULES_OWNER = `<rules>
+1. Never sleep or poll (no shell sleep, no read_board loops). End your turn or call swarm_wait; messages are delivered to you.
+2. since = the highest seq you actually read, never the board head.
+3. Do not use swarm tools to talk to the user.
+</rules>
+</swarm>`;
+
+const OWNER_PROMPT = `${CORE}
+
+${OWNER}
+
+${RULES_OWNER}`;
+
+const PEER_PROMPT = `${CORE}
+
+${PEER}
+
+${RULES_PEER}`;
+
+export function swarmSystemPrompt({ role } = {}) {
+  return role === 'owner' ? OWNER_PROMPT : PEER_PROMPT;
 }
+
+export const WORKSPACE_LANDING_TEXT = 'Workspace modes: inherit shares the caller\'s working copy; share is an isolated working copy on branch swarm/<space>/<name>; branch is an isolated clone on branch swarm/<space>/<name>. A non-git root falls back to inherit. Make your commits in your own workspace. Land work only by merging the branch into the root workspace (fast-forward or --no-ff); never cherry-pick. For a branch clone, fetch the commit back with git -C <rootDir> fetch <clonePath> HEAD:refs/swarm/<space>/<name> and then merge refs/swarm/<space>/<name>. The Author (share) plus Integrator (inherit) pattern: authors implement in isolated workspaces, an Integrator merges and runs the Verify gate; kill authors only when the user asks for cleanup.';
+
+export const SWARM_COMPACTION_PROMPT = 'This session is a swarm member. The summary MUST preserve: space id, your member name, role (owner/peer), who assigned you, your assignment, the highest board seq you have read, open tasks and pending asks.';
 
 export function peerBriefing(opts = {}) {
   const options = opts && typeof opts === 'object' ? opts : {};
@@ -122,25 +153,23 @@ export function peerBriefing(opts = {}) {
   const seqLabel = hasValue(options.seq) && Number.isFinite(Number(options.seq))
     ? `#${options.seq}`
     : 'the start';
+  const groupClause = count > 1
+    ? ` (copy ${index} of ${count} in the @${base} group; when sharding a directory, list, or stream of @${base} posts without per-peer assignments, take items where 0-based index mod ${count} == ${index - 1} unless directed otherwise)`
+    : '';
 
-  const channelsParagraph = channels.length === 1
-    ? `Channels: you are in ${channelList}; you see its posts, and any post that names you. Post your area's work with post_message (default #${home}); use #${home} for what the whole swarm needs: results, decisions, asks of other areas. @name reaches anyone, whatever channel it is posted in. read_board{channel} reads another channel when you need it.`
-    : `Channels: you are in ${channelList}; you see their posts, and any post that names you. Post your area's work in #${home} (post_message's default); use #main (post_message{channel:"main"}) only for what the whole swarm needs: results, decisions, asks of other areas. @name reaches anyone, whatever channel it is posted in. read_board{channel} reads another channel when you need it.`;
-
-  return `You have just started. You are @${name} (copy ${index} of ${count} in the @${base} group; when sharding a directory, list, or stream of @${base} posts without per-peer assignments, take items where 0-based index mod ${count} == ${index - 1} unless directed otherwise). Your assignment (from @${from}):
+  return `You have just started. You are @${name}${groupClause}. Your assignment (from @${from}):
 
 ${brief}
 
-[Peer ${index} of ${count}]
-${channelsParagraph}
+Channels: ${channelList}. Default post channel: #${home}; use #main only for swarm-wide results/decisions/asks.
 
-Space: ${space}. Your brief was posted at ${seqLabel} on #${home}; use read_board to read the board, post_message to report results to the swarm, and finish with @${from} [done] <summary>. Call swarm_wait{since: <last seq you read>} when you have nothing left to do; ending your turn also parks you on the board.`;
+Space: ${space}. Brief at ${seqLabel} on #${home}. Finish with @${from} [done] <summary>.`;
 }
 
 export function formatBoardNotice(meta) {
   const notice = normalizeNoticeMeta(meta);
-  const target = notice.name ? `, to @${notice.name}` : '';
-  return `[board] message #${notice.seq} (${notice.kind}) from @${notice.from} in #${notice.channel} — space ${notice.space}${target}.`;
+  const to = notice.name ? ` to @${notice.name}` : '';
+  return `[board] #${notice.seq} ${notice.kind} from @${notice.from} in #${notice.channel}${to}:`;
 }
 
 export function boardWakeText(opts = {}) {
@@ -155,12 +184,10 @@ export function boardWakeText(opts = {}) {
     kind: meta.kind,
   });
   const body = textOr(options.text, '(empty message)');
-  const nameLine = meta.name ? ` to @${meta.name}` : '';
   return `${notice}
-Post #${meta.seq} in #${meta.channel} from @${meta.from}${nameLine} (space ${meta.space}, kind ${meta.kind}):
 ${body}
 
-Use read_board to read anything you have missed, then act; call swarm_wait when you have nothing left to do.`;
+read_board for anything missed, then act.`;
 }
 
 export function formatHeadNotice({ headSeq, seenSeq, empty } = {}) {

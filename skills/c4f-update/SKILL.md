@@ -25,7 +25,7 @@ Two commands, one script. `install` is idempotent: it is both the first-run boot
 | Path missing or empty | `git clone` (creates parent dirs) |
 | Path is a git repo | `pull --ff-only` when clean and behind, otherwise report and leave the tree untouched |
 | Path is not a git repo and not empty | **Refuse.** Nothing is moved, renamed or deleted; print the one manual step |
-| Deps | `npm install` when `package.json` exists and `node_modules` is missing (`--no-deps` skips; an existing `node_modules` is never touched) |
+| Deps | `npm install` when `package.json` exists and either `node_modules` is missing or `package.json`/`package-lock.json` changed since the last install (fingerprint stamped in `node_modules/.c4f-deps.json`); `--no-deps` skips |
 | Config | Create `opencode.jsonc` (`$schema`, `experimental.subagent_depth: 2`) **only when absent**; an existing file is never rewritten (`--no-config` skips) |
 | Advisory cache | Drop the entries of the repos this run cloned or pulled from `$XDG_CACHE_HOME/opencode/c4f-update-state.json`, so the next session is not told they are behind |
 
@@ -40,7 +40,7 @@ Priority when two rules disagree: this Contract > an explicit user request > the
 | Forbidden in these repos | Why |
 |---|---|
 | `git reset --hard`, `git checkout -- .`, `git clean`, blind `git stash --include-untracked`, wholesale `--ours`/`--theirs` | Discards user work the script cannot restore |
-| Overwriting `opencode.jsonc`, `cli.json`, `service.json`, `local/`, an existing `node_modules`, tracked `plugins/model-insights/*.json` | Runtime state and credentials, not repo content |
+| Overwriting `opencode.jsonc`, `cli.json`, `service.json`, `local/`, deleting `node_modules`, tracked `plugins/model-insights/*.json` | Runtime state and credentials, not repo content |
 | Editing agent, skill or plugin files during an install/update | Upstream content is reported as drift, not repaired |
 
 - **Fast-forward only.** Dirty, diverged, untracked-clash and in-progress states are user decisions: `references/manual-update.md`.
@@ -95,7 +95,7 @@ A blocked or fatal repo gets its verdict and one next move, never a success tabl
 
 ## Notes
 
-- The first `install` on a fresh clone runs `npm install`; give the tool call a generous timeout (5-10 minutes) instead of killing it. Re-running `install` skips what is already done, so after a timeout simply run it again.
+- The first `install` on a fresh clone runs `npm install`; give the tool call a generous timeout (5-10 minutes) instead of killing it. Later runs re-run `npm install` only when `package.json`/`package-lock.json` changed since the last successful install, and skip it otherwise. Re-running `install` skips what is already done, so after a timeout simply run it again.
 - Windows: run the same `python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py …` commands in PowerShell. There is no separate PowerShell wrapper.
 
 **Final reminder:** fast-forward only — never `reset --hard`, `checkout -- .` or `clean` in these repos; report the drift, do not repair it.

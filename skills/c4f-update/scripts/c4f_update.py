@@ -3,7 +3,8 @@
 
 Two commands:
     status   read-only preflight + divergence + verdict (replaces 4-6 hand-written git calls)
-    install  clone what is missing, fast-forward what is behind, install deps, seed config
+    install  clone what is missing, fast-forward what is behind, install deps when
+             node_modules is missing or package.json/lockfile changed, seed config
 
 The script never stashes, resets, cleans, checks out, or resolves conflicts. Anything
 beyond a clean fast-forward is manual on purpose; see references/manual-update.md.
@@ -14,12 +15,14 @@ Exit codes: 0 ok, 10 update available, 11 manual action required, 20 fatal.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -43,6 +46,10 @@ VERDICT_EXIT = {
 
 FATAL_VERDICTS = {v for v, code in VERDICT_EXIT.items() if code == EXIT_FATAL}
 MAX_INCOMING = 8
+IN_PROGRESS_MARKERS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
+DEPS_FILES = ("package.json", "package-lock.json", "npm-shrinkwrap.json")
+DEPS_STAMP = ".c4f-deps.json"
+DEPS_STAMP_VERSION = 1
 
 
 # --------------------------------------------------------------------------- targets
@@ -185,7 +192,7 @@ def collect(target: Target, do_fetch: bool = True) -> Snapshot:
         return snap
     snap.is_repo = True
 
-    snap.branch = target.branch or git(repo, "rev-parse", "--abbrev-ref", "HEAD")[1]
+    snap.branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD")[1] or "HEAD"
     code, out, _ = git(repo, "remote", "get-url", "origin")
     snap.origin = out if code == 0 else ""
     if target.origin is None:
@@ -202,24 +209,26 @@ def collect(target: Target, do_fetch: bool = True) -> Snapshot:
     else:
         snap.head = git(repo, "rev-parse", "--short", "HEAD")[1]
 
-    for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"):
-        _, path, _ = git(repo, "rev-parse", "--git-path", marker)
-        if path and Path(repo, path).exists():
-            snap.in_progress.append(marker)
+    code, git_dir, _ = git(repo, "rev-parse", "--absolute-git-dir")
+    if code == 0 and git_dir:
+        base = Path(git_dir)
+        snap.in_progress = [marker for marker in IN_PROGRESS_MARKERS if (base / marker).exists()]
 
-    if do_fetch and snap.origin:
+    if do_fetch and snap.origin and snap.origin_ok is not False:
         code, _, err = git(repo, "fetch", "origin", timeout=120)
         if code != 0:
             snap.fetch_error = err.splitlines()[0] if err else f"git fetch exited {code}"
 
     remote_ref = f"origin/{snap.branch}"
-    if git(repo, "rev-parse", "--verify", "--quiet", remote_ref)[0] == 0:
-        _, counts, _ = git(repo, "rev-list", "--left-right", "--count", f"{snap.branch}...{remote_ref}")
-        parts = counts.replace("\t", " ").split()
+    if snap.branch not in ("", "HEAD"):
+        code, counts, _ = git(repo, "rev-list", "--left-right", "--count",
+                              f"{snap.branch}...{remote_ref}")
+        parts = counts.replace("\t", " ").split() if code == 0 else []
         if len(parts) == 2 and all(p.isdigit() for p in parts):
             snap.ahead, snap.behind = int(parts[0]), int(parts[1])
         if snap.behind:
-            _, log, _ = git(repo, "log", "--oneline", "--no-decorate", f"{snap.branch}..{remote_ref}")
+            _, log, _ = git(repo, "log", f"-n{MAX_INCOMING}", "--oneline", "--no-decorate",
+                            f"{snap.branch}..{remote_ref}")
             snap.incoming = [line[:100] for line in log.splitlines() if line.strip()]
 
     _, porcelain, _ = git(repo, "status", "--porcelain", "-z", strip=False)
@@ -297,11 +306,11 @@ def _print_snapshot(snap: Snapshot, verbose: bool) -> None:
         for path in snap.clash[:6]:
             print(f"  clash     untracked path is also upstream: {path}")
     if snap.incoming:
-        print(f"  incoming  {len(snap.incoming)} commit(s):")
+        print(f"  incoming  {snap.behind} commit(s):")
         for line in snap.incoming[:MAX_INCOMING]:
             print(f"    {line}")
-        if len(snap.incoming) > MAX_INCOMING:
-            print(f"    (+{len(snap.incoming) - MAX_INCOMING} more)")
+        if snap.behind > MAX_INCOMING:
+            print(f"    (+{snap.behind - MAX_INCOMING} more)")
     print(f"  verdict   {snap.verdict} — {ADVICE.get(snap.verdict, '')}")
 
 
@@ -351,7 +360,11 @@ def _summary(snaps: list[Snapshot]) -> int:
 
 
 def cmd_status(targets: list[Target], as_json: bool, do_fetch: bool) -> int:
-    snaps = [collect(t, do_fetch) for t in targets]
+    if len(targets) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+            snaps = list(pool.map(lambda target: collect(target, do_fetch), targets))
+    else:
+        snaps = [collect(target, do_fetch) for target in targets]
     if as_json:
         print(json.dumps({"targets": [snap.__dict__ | {"target": snap.target.name, "path": str(snap.target.path),
                                                         "label": snap.target.label} for snap in snaps]}, indent=2,
@@ -405,17 +418,81 @@ def _clone(target: Target) -> tuple[bool, str]:
     return True, "cloned"
 
 
+def _deps_fingerprint(repo: Path) -> str:
+    digest = hashlib.sha256()
+    for name in DEPS_FILES:
+        try:
+            data = (repo / name).read_bytes()
+        except OSError:
+            continue
+        digest.update(name.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(data)
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _deps_stamp_path(repo: Path) -> Path:
+    return repo / "node_modules" / DEPS_STAMP
+
+
+def _deps_stamp_matches(repo: Path, fingerprint: str) -> bool:
+    try:
+        data = json.loads(_deps_stamp_path(repo).read_text("utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(data, dict)
+        and data.get("version") == DEPS_STAMP_VERSION
+        and data.get("fingerprint") == fingerprint
+    )
+
+
+def _write_deps_stamp(repo: Path, fingerprint: str) -> None:
+    path = _deps_stamp_path(repo)
+    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp.write_text(json.dumps({"version": DEPS_STAMP_VERSION, "fingerprint": fingerprint}), "utf-8")
+        os.replace(temp, path)
+    except OSError:
+        temp.unlink(missing_ok=True)
+
+
+def _legacy_node_modules_current(repo: Path) -> bool:
+    """Existing node_modules without a stamp is adopted only if npm's hidden
+    lockfile is at least as new as the manifests it was installed from."""
+    try:
+        installed_at = (repo / "node_modules" / ".package-lock.json").stat().st_mtime
+        return all((repo / name).stat().st_mtime <= installed_at
+                   for name in DEPS_FILES if (repo / name).is_file())
+    except OSError:
+        return False
+
+
 def _ensure_deps(repo: Path, enabled: bool) -> tuple[str, int]:
     if not (repo / "package.json").is_file():
         return "n/a", EXIT_OK
-    if (repo / "node_modules").is_dir():
-        return "present (node_modules)", EXIT_OK
+    node_modules = repo / "node_modules"
+    fingerprint = _deps_fingerprint(repo)
+    stamp_exists = _deps_stamp_path(repo).exists()
+
+    if not node_modules.is_dir():
+        reason = "node_modules missing"
+    elif _deps_stamp_matches(repo, fingerprint):
+        return "present (package.json unchanged)", EXIT_OK
+    elif not stamp_exists and _legacy_node_modules_current(repo):
+        _write_deps_stamp(repo, fingerprint)
+        return "present (package.json unchanged)", EXIT_OK
+    else:
+        reason = "package.json/lockfile changed" if stamp_exists else "no dependency stamp"
+
     if not enabled:
-        return "skipped (--no-deps; run npm install when plugins are needed)", EXIT_OK
+        return f"skipped (--no-deps; {reason})", EXIT_OK
     npm = shutil.which("npm")
     if not npm:
         return "missing npm — install Node.js, then: npm --prefix " + str(repo) + " install", EXIT_MANUAL
-    print("  deps       npm install (first run can take minutes)", flush=True)
+    print(f"  deps       npm install ({reason}; first run can take minutes)", flush=True)
     try:
         proc = subprocess.run(
             [npm, "install", "--no-audit", "--no-fund"],
@@ -426,7 +503,9 @@ def _ensure_deps(repo: Path, enabled: bool) -> tuple[str, int]:
     if proc.returncode != 0:
         lines = (proc.stderr or proc.stdout).strip().splitlines()
         return "npm install failed: " + (lines[-1][:120] if lines else f"exit {proc.returncode}"), EXIT_MANUAL
-    return "installed (npm install)", EXIT_OK
+    # npm may rewrite the lockfile during install; stamp the post-install state.
+    _write_deps_stamp(repo, _deps_fingerprint(repo))
+    return f"installed (npm install; {reason})", EXIT_OK
 
 
 def _ensure_config(repo: Path, enabled: bool) -> tuple[str, int]:
@@ -507,14 +586,16 @@ def _install_one(target: Target, deps: bool, config: bool,
     if not ready:
         return EXIT_MANUAL, [f"  blocked    {state}"]
 
+    cloned = False
     if state in ("missing", "empty"):
         ok, message = _clone(target)
         if not ok:
             return EXIT_MANUAL, [f"  clone      FAILED: {message}"]
+        cloned = True
         changed_repos.add(target.name)
         lines.append(f"  clone      ok -> {git(target.path, 'rev-parse', '--short', 'HEAD')[1]}")
 
-    snap = collect(target, do_fetch=True)
+    snap = collect(target, do_fetch=not cloned)
     branch = target.branch or snap.branch
     if snap.verdict in FATAL_VERDICTS:
         code = EXIT_FATAL
@@ -586,6 +667,9 @@ def cmd_install(targets: list[Target], deps: bool, config: bool) -> int:
 
 
 def main(argv: list[str]) -> int:
+    if not shutil.which("git"):
+        sys.stderr.write("fatal: git is not on PATH\n")
+        return EXIT_FATAL
     parser = argparse.ArgumentParser(
         prog="c4f_update.py",
         description="Bootstrap and update the C4F config repositories.",

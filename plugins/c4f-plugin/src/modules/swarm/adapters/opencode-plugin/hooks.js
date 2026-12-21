@@ -84,11 +84,21 @@ export function registerHooks(ctx, { boardService, wakeEngine, runtime, prompts 
     registrations.push(registration);
   }
 
-  function swarmPromptPart() {
-    const availableAgents = typeof runtime?.peekPrimaryAgents === 'function'
-      ? runtime.peekPrimaryAgents()
-      : [];
-    return { type: 'text', text: prompts.swarmSystemPrompt({ availableAgents }) };
+  function swarmPromptPart(resolved) {
+    const role = resolved?.member?.addedBy === null ? 'owner' : 'peer';
+    return { type: 'text', text: prompts.swarmSystemPrompt({ role }) };
+  }
+
+  function lastUserMessageContent(messages) {
+    if (!Array.isArray(messages)) return null;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (!message || message.role !== 'user') continue;
+      if (Array.isArray(message.content)) return message.content;
+      if (Array.isArray(message.parts)) return message.parts;
+      return null;
+    }
+    return null;
   }
 
   addHook('context', (event) => {
@@ -99,17 +109,23 @@ export function registerHooks(ctx, { boardService, wakeEngine, runtime, prompts 
       if (!resolved || !isLiveMember(resolved.member)) return;
       if (!boardService.isSpaceOpen(resolved.space)) return;
 
-      event.system.unshift(swarmPromptPart());
+      event.system.push(swarmPromptPart(resolved));
 
       const unread = wakeEngine.unreadHead(sessionID);
-      if (unread) {
-        event.system.push({
-          type: 'text',
-          text: prompts.formatHeadNotice({
-            headSeq: unread.headSeq,
-            seenSeq: unread.seenSeq,
-          }),
-        });
+      if (!unread) return;
+      const notice = prompts.formatHeadNotice({
+        headSeq: unread.headSeq,
+        seenSeq: unread.seenSeq,
+      });
+      const content = lastUserMessageContent(event.messages);
+      if (content) {
+        // Append to the last user message rather than the system prompt so the
+        // system prefix stays stable across turns. The SDK request TextPart has
+        // no `synthetic` field, so the notice is appended as plain text.
+        content.push({ type: 'text', text: notice });
+      } else {
+        // TODO: move out of system — breaks prefix cache
+        event.system.push({ type: 'text', text: notice });
       }
     } catch {
       // Hook errors must never break model requests.
@@ -124,7 +140,7 @@ export function registerHooks(ctx, { boardService, wakeEngine, runtime, prompts 
       if (!resolved || !isLiveMember(resolved.member)) return;
       if (!boardService.isSpaceOpen(resolved.space)) return;
 
-      event.system.unshift(swarmPromptPart());
+      event.system.push({ type: 'text', text: prompts.SWARM_COMPACTION_PROMPT });
     } catch {
       // Hook errors must never break compaction requests.
     }

@@ -426,19 +426,16 @@ test('promptsNoLegacyPlanOrWorkerSymbols', () => {
     assert.equal(legacy in prompts, false, `${legacy} is removed`);
   }
 
-  const system = prompts.swarmSystemPrompt({
-    availableAgents: [
-      { id: 'swarm/builder', mode: 'primary', source: 'swarm', description: 'Builds things' },
-      { id: 'slaves/builder', mode: 'all', source: 'native', description: 'Native builder' },
-    ],
-  });
-  assert.match(system, /swarm\/builder \[primary, swarm\]: Builds things/);
-  assert.match(system, /slaves\/builder \[all, native\]: Native builder/);
+  const system = prompts.swarmSystemPrompt({ role: 'peer' });
+  assert.match(system, /<swarm>/);
   assert.match(system, /read_board/);
-  assert.match(system, /post_message/);
+  assert.match(system, /Post concrete results/);
   assert.match(system, /swarm_wait/);
   assert.match(system, /sleep|poll/i);
-  assert.match(system, /delivered directly to your session/);
+  assert.match(system, /messages are delivered to you/);
+  assert.doesNotMatch(system, /available agents/i);
+  assert.doesNotMatch(system, /swarm\/builder \[primary/);
+  assert.doesNotMatch(system, /slaves\/builder \[all/);
   assert.doesNotMatch(system, /worker/i);
 
   const briefing = prompts.peerBriefing({

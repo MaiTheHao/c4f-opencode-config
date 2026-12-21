@@ -14,18 +14,19 @@
 
 import { BusError } from '../../contract/domain-errors.js';
 import { disposeAll } from '../../../../shared/index.js';
+import { WORKSPACE_LANDING_TEXT } from './prompts.js';
 
 const SWARM_DESCRIPTION =
   'Manage the swarm roster and channels. Every member is a peer with the same tools; the owner (member coordinator) anchors lifecycle and a parent manages its direct children. Actions: status, models, title, add, kill, model, channel (create|archive|subscribe|unsubscribe|list). Any live peer may add and send @all; only the owner may set title, close, or archive any channel. kill is permanent and allowed only for the owner against non-owner peers or for a parent against direct children; never kill yourself or the owner. Do not kill peers by default after they finish; keep them parked so they can resume, and kill only when the user explicitly requests cleanup or close. add posts the brief publicly on the board and it is the new peer\'s entire starting context; it supports n or tasks groups, model, agent (swarm/<id> definition or native OpenCode primary/all agent id such as slaves/builder; omit for the host default), workspace (inherit|share|branch; kill deletes share/branch workspaces), and channels (default: main for owner adds, caller channels for peer adds). Pass discard_changes:true only to intentionally cancel unlanded share/branch work. Every successful response includes primaryAgents: available primary/all agents with source native or swarm (each with id, name, mode, description, source); use a listed id as agent on add, or omit agent to use the host default.';
 
 const POST_MESSAGE_DESCRIPTION =
-  'Post a message to the swarm message board, where every peer can read it. Messages are tagged with your agent id. Use @name, @group, @#channel, or @all to wake peers. channel defaults to your home channel and "main" addresses the whole swarm.';
+  'Post a message to the swarm message board, where every peer can read it. Messages are tagged with your agent id. Default: your home channel; channel:"main" addresses everyone. Use @name, @group, @#channel, or @all to wake peers.';
 
 const READ_BOARD_DESCRIPTION =
-  'Read messages from the swarm message board, oldest first. Each message carries a sequence number; pass the last one you have seen as since to read only what came after it, or seqs to read named messages and nothing else. Without since you get the most recent messages.';
+  'Read messages from the swarm message board. Oldest first. Each message has #seq, author, time, channel, kind. Use since to page, seqs for exact messages. Without since you get the most recent messages.';
 
 const SWARM_WAIT_DESCRIPTION =
-  'Sleep until another member of the swarm posts to the board. Waiting costs nothing: you consume no tokens while waiting, and you wake as soon as a message that concerns you arrives. It ends your turn immediately, so put any post_message in the same response. Pass the highest seq you have actually read as since (not the board head) so a message posted while you worked wakes you. mentions_only defaults to true (@name, group, @all, @#channel); pass false to wake for any new post.';
+  'Sleep until another member of the swarm posts to the board. Waiting costs nothing: you consume no tokens while waiting, and you wake as soon as a message that concerns you arrives. Ends your turn immediately; put any post_message in the same response. since is required: pass the highest seq you have actually read (not the board head) so a message posted while you worked wakes you. mentions_only (default true) wakes only for @you/@group/@all/@#channel; set false when free.';
 
 const SWARM_INPUT = {
   type: 'object',
@@ -68,7 +69,7 @@ const SWARM_INPUT = {
     workspace: {
       type: 'string',
       enum: ['inherit', 'share', 'branch'],
-      description: 'inherit shares the caller workspace; share is an isolated working copy on branch swarm/<space>/<name>; branch is an isolated clone; kill deletes share/branch workspaces.',
+      description: 'inherit shares the caller workspace; share is an isolated working copy on branch swarm/<space>/<name>; branch is an isolated clone; kill deletes share/branch workspaces. Adds with share/branch return workspace landing instructions in workspaceLanding.',
     },
     channels: {
       type: 'array',
@@ -168,6 +169,13 @@ function serializeResult(value) {
   return { content: JSON.stringify(value) };
 }
 
+function needsWorkspaceLanding(input, result) {
+  if (input?.workspace === 'share' || input?.workspace === 'branch') return true;
+  if (input?.workspace === 'inherit') return false;
+  return Array.isArray(result?.peers)
+    && result.peers.some((peer) => peer?.workspace === 'share' || peer?.workspace === 'branch');
+}
+
 export function registerTools(ctx, { boardService, runtime } = {}) {
   const registrations = [];
 
@@ -206,7 +214,10 @@ export function registerTools(ctx, { boardService, runtime } = {}) {
       const sessionID = context?.sessionID;
       const result = await guardedExecute('swarm', sessionID, (resolved) =>
         boardService.swarm(resolved.space, resolved.member, input ?? {}));
-      return serializeResult(result);
+      const payload = input?.action === 'add' && needsWorkspaceLanding(input, result)
+        ? { ...result, workspaceLanding: WORKSPACE_LANDING_TEXT }
+        : result;
+      return serializeResult(payload);
     },
   });
 
