@@ -1,29 +1,30 @@
 ---
 name: agent-team
-description: "Lightweight runtime discipline for multi-model subagent dispatch and true session reuse. Ensures valid model selection via model_insights, real sessionID-based resumption to save tokens, and clean error/stop handling without prescribing how the caller splits work or chooses agents."
+description: "Lightweight runtime discipline for subagent dispatch with optional model selection and true session reuse. Use model_insights at most once when deliberately choosing a model (independent audit, cost); otherwise rely on the session default. Real sessionID-based resumption saves tokens, with clean error/stop handling and no permission bypass."
 ---
 
 # agent-team
 
 ## Mission & Runtime Overrides
 
-This skill governs **how** subagent calls are dispatched at the runtime boundary — never **what** work to split, **how** to organize waves/lanes, or **which** agent/model must handle a given task. Those decisions belong entirely to the calling agent.
+This skill governs **how** subagent calls are dispatched at the runtime boundary — never **what** work to split, **how** to organize waves/lanes, or **which** agent must handle a given task. Those decisions belong entirely to the calling agent.
 
 Loading this skill overrides two default `subagent` tool behaviors:
-1. **Always specify `model` explicitly** (format `provider/model`) so the caller can leverage multiple models freely instead of defaulting to a single model.
+1. **`model` is optional.** Omit it to inherit the session default model. Set `model` (format `provider/model`) only when deliberately choosing a different model or family — e.g. an independent audit/verification from another family, or a cheaper/faster model for routine work.
 2. **Pass `sessionID` explicitly to reuse sessions** rather than spawning a fresh session on every turn.
 
-## Multi-Model Selection
+## Model Selection
 
-- **Discover, never invent.** Call `model_insights` (`action="list"`) to see currently available models and variants. Never guess or fabricate a `provider/model` string; if `model_insights` fails or returns no usable model, stop (`BLOCKED`) and report the failure.
-- **Caller's choice.** Pick whichever available model and variant best fit the task (cost, reasoning depth, speed, or model diversity for independent review). This skill imposes no fixed mapping between tasks and models.
+- **Default is no `model`.** Do not call `model_insights` for routine dispatches; just let the session default apply.
+- **Discover, never invent.** When you actually need to choose a model, call `model_insights` (`action="list"`) **at most once per session**. Never guess or fabricate a `provider/model` string.
+- **Fallback on failure.** If `model_insights` fails or returns no usable model, proceed with the session default model — do not stop (`BLOCKED`) or report the failure as blocking.
 - **Respect `paid_type` bounds.** Keep the default (`CONFIGURED`) unless a run explicitly requires `FREE` (never fall back to paid) or `ALL` (only when a needed model sits outside the configured set).
 
 ## Session Reuse Rules
 
 The runtime reads arguments, not prose. **Writing "resume" in the prompt without passing `sessionID` silently spawns a brand-new session and wastes tokens.**
 
-- **Track active sessions.** Keep lightweight internal state for sessions you open: `sessionID`, `agent`, `model`, current scope/topic, and `status` (`running` vs `idle`).
+- **Track active sessions.** Keep lightweight internal state for sessions you open: `sessionID`, `agent`, `model` (or "default"), current scope/topic, and `status` (`running` vs `idle`).
 - **Reuse when context matches.** If an `idle` session already holds relevant context for the same `agent` and `model`, pass its `sessionID` as a top-level argument and send **only the new delta/follow-up** — do not re-send full background context.
 - **Start fresh when reuse hurts.** Omit `sessionID` to open a new session when:
   - Switching to a different `agent` or `model`.
@@ -40,12 +41,7 @@ The runtime reads arguments, not prose. **Writing "resume" in the prompt without
 
 ## Trade-off Rules
 
-When goals or constraints conflict, resolve in this order:
-
-1. **Authority & runtime safety** (no permission bypass, no invented models, respect `paid_type` and slot caps)
-2. **Runtime correctness** (real `sessionID` on resume, never join a running session, valid `provider/model`)
-3. **Context cleanliness** (spawn fresh whenever prior context is contaminated or independence is required)
-4. **Token & cost efficiency** (reuse idle sessions with delta prompts; avoid overpaying on routine subtasks)
+When goals conflict, resolve in order: **1. authority & runtime safety** (no permission bypass, no invented models, respect `paid_type` and slot caps) → **2. runtime correctness** (real `sessionID` on resume, never join a running session, valid `provider/model` when given) → **3. context cleanliness** (spawn fresh when context is contaminated or independence is needed) → **4. token & cost efficiency** (reuse idle sessions with delta prompts).
 
 ## Error & Stop Conditions
 
