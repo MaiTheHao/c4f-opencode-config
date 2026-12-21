@@ -602,7 +602,9 @@ test('isSpaceOpenReflectsState', async (t) => {
 
 test('swarmPrimaryAgentsIncludesSource', async (t) => {
   const { service, space } = await setup(t);
+  await service.postMessage(space, 'coordinator', { text: 'hello' });
   const result = await service.swarm(space, 'coordinator', { action: 'status' });
+  assert.equal(result.headSeq, 1);
   assert.equal(Array.isArray(result.primaryAgents), true);
   assert.equal(result.primaryAgents.length, 2);
   assert.equal(result.primaryAgents[0].source, 'swarm');

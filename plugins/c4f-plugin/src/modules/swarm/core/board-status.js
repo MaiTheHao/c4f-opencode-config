@@ -32,6 +32,12 @@ export function buildStatusSnapshot(backend, space, now) {
       idleOrWorkingMs: active ? Math.max(0, ts - (Number(member.updatedAt) || 0)) : 0,
     };
   });
+  let headSeq = 0;
+  try {
+    headSeq = Number(backend.log(space).lastSeq()) || 0;
+  } catch {
+    headSeq = 0;
+  }
   return {
     space: {
       id: spaceRecord.id,
@@ -39,5 +45,6 @@ export function buildStatusSnapshot(backend, space, now) {
       state: spaceRecord.state,
     },
     members,
+    headSeq,
   };
 }

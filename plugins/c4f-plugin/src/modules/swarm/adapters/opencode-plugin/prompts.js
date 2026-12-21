@@ -56,22 +56,6 @@ function listChannels(channels, home) {
   return out;
 }
 
-export function availableAgentsText(agents) {
-  if (!Array.isArray(agents) || agents.length === 0) return '';
-  const lines = [];
-  for (const agent of agents) {
-    if (!agent || typeof agent !== 'object') continue;
-    const id = textOr(agent.id, 'unknown');
-    const mode = textOr(agent.mode, 'primary');
-    const source = textOr(agent.source, 'native');
-    const description = textOr(agent.description, '').replace(/\s+/g, ' ').trim();
-    lines.push(description
-      ? `${id} [${mode}, ${source}]: ${description}`
-      : `${id} [${mode}, ${source}]`);
-  }
-  return lines.join('\n');
-}
-
 const CORE = `<swarm>
 You are a member of a swarm sharing one board. Board posts are the shared record of work, decisions, and assignments; every post is tagged with your name. @coordinator is the owner.
 
@@ -210,34 +194,69 @@ ${taskText}
 Use the swarm tools to coordinate peers and inspect the board. Keep the user informed with concise progress and a final synthesis citing board message #seq values.`;
 }
 
-export function planRemovedText() {
-  return '/swarm plan has been removed. Use /swarm <task> to start a swarm task.';
+function escapeTableCell(value) {
+  return String(value).replace(/\r?\n/g, ' ').replace(/\|/g, '\\|');
 }
 
-function formatMember(member) {
-  if (!member || typeof member !== 'object') return '- (unknown member)';
-  const channels = Array.isArray(member.channels) && member.channels.length > 0
-    ? member.channels.map((channel) => `#${channel}`).join(',')
-    : '#main';
-  const idle = hasValue(member.idleOrWorkingMs) ? `${member.idleOrWorkingMs}ms` : '-';
+function markdownText(value, fallback = '—') {
+  return escapeTableCell(hasValue(value) ? value : fallback);
+}
+
+function inlineCode(value, fallback = '—') {
+  if (!hasValue(value)) return fallback;
+  const text = escapeTableCell(value).replace(/`/g, '\\`');
+  return `\`${text}\``;
+}
+
+function progressBar(lastReadSeq, headSeq) {
+  const total = Number.isFinite(Number(headSeq)) && Number(headSeq) > 0
+    ? Math.floor(Number(headSeq))
+    : 0;
+  const read = Number.isFinite(Number(lastReadSeq)) && Number(lastReadSeq) > 0
+    ? Math.floor(Number(lastReadSeq))
+    : 0;
+  const ratio = total > 0 ? Math.min(1, read / total) : 0;
+  const filled = Math.round(ratio * 20);
+  return `[${'#'.repeat(filled)}${'-'.repeat(20 - filled)}] ${read}/${total}`;
+}
+
+function formatDuration(ms) {
+  const value = Number(ms);
+  if (!Number.isFinite(value) || value < 0) return '—';
+  const totalSeconds = Math.floor(value / 1000);
+  if (totalSeconds < 1) return `${Math.max(0, Math.floor(value))}ms`;
+  const days = Math.floor(totalSeconds / 86400);
+  const hours = Math.floor((totalSeconds % 86400) / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${seconds}s`;
+  return `${seconds}s`;
+}
+
+function formatMemberRow(member, headSeq) {
+  if (!member || typeof member !== 'object') {
+    return '| _(unknown)_ | — | — | — | — | — | — | — | — |';
+  }
   const owner = member.addedBy === null;
-  return [
-    `- @${textOr(member.name, 'unknown')}`,
-    `[${owner ? 'owner' : 'peer'}]`,
-    `state=${textOr(member.state, 'unknown')}`,
-    `killed=${member.killed ? 'yes' : 'no'}`,
-    `model=${textOr(member.model, '-')}`,
-    `wakeMode=${textOr(member.wakeMode, '-')}`,
-    `waitSince=${hasValue(member.waitSince) ? member.waitSince : '-'}`,
-    `lastReadSeq=${textOr(member.lastReadSeq, '0')}`,
-    `lastNudgedSeq=${textOr(member.lastNudgedSeq, '0')}`,
-    `addedBy=${textOr(member.addedBy, '-')}`,
-    `workspace=${textOr(member.workspace, '-')}`,
-    `workspacePath=${textOr(member.workspacePath, '-')}`,
-    `channels=${channels}`,
-    `updatedAt=${textOr(member.updatedAt, '-')}`,
-    `idleOrWorkingMs=${idle}`,
-  ].join(' ');
+  const rawName = textOr(member.name, 'unknown');
+  const name = `\`@${escapeTableCell(rawName).replace(/`/g, '\\`')}\``;
+  const rawState = member.killed === true || member.state === 'killed'
+    ? 'killed'
+    : textOr(member.state, 'unknown');
+  const state = escapeTableCell(rawState);
+  const model = inlineCode(member.model);
+  const wake = markdownText(member.wakeMode);
+  const read = inlineCode(progressBar(member.lastReadSeq, headSeq));
+  const nudged = `\`#${Number(member.lastNudgedSeq) || 0}\``;
+  const active = rawState === 'working' || rawState === 'waiting';
+  const idle = active ? formatDuration(member.idleOrWorkingMs) : '—';
+  const workspace = markdownText(member.workspace);
+  const channels = Array.isArray(member.channels) && member.channels.length > 0
+    ? member.channels.map((channel) => `#${channel}`).join(', ')
+    : '#main';
+  return `| ${name} _(${owner ? 'owner' : 'peer'})_ | ${state} | ${model} | ${wake} | ${read} | ${nudged} | ${idle} | ${workspace} | ${escapeTableCell(channels)} |`;
 }
 
 export function statusText(snapshot) {
@@ -246,65 +265,27 @@ export function statusText(snapshot) {
   }
   const space = snapshot.space && typeof snapshot.space === 'object' ? snapshot.space : {};
   const members = Array.isArray(snapshot.members) ? snapshot.members : [];
+  const headSeq = Number.isFinite(Number(snapshot.headSeq)) ? Number(snapshot.headSeq) : 0;
+  const rawTitle = textOr(space.title, '(untitled)').replace(/\r?\n/g, ' ');
+  const title = rawTitle.replace(/([_*`\\])/g, '\\$1');
   const lines = [
-    `Swarm status for space ${textOr(space.id, 'unknown')} — ${textOr(space.title, '(untitled)')} [${textOr(space.state, 'unknown')}]`,
-    `Members (${members.length}):`,
+    '## Swarm status',
+    '',
+    `\`space ${textOr(space.id, 'unknown')}\` · **State** \`${textOr(space.state, 'unknown')}\` · **Title** _${title}_`,
+    `**Members** ${members.length} · **Board head** \`#${headSeq}\``,
+    '',
+    '| Member | State | Model | Wake | Read | Nudged | Idle / working | Workspace | Channels |',
+    '| :--- | :---: | :--- | :---: | :--- | :---: | :--- | :--- | :--- |',
   ];
   if (members.length === 0) {
-    lines.push('- (no members)');
+    lines.push('| _(no members)_ | — | — | — | — | — | — | — | — |');
   } else {
-    for (const member of members) lines.push(formatMember(member));
-  }
-  if (Array.isArray(snapshot.primaryAgents)) {
-    lines.push(`Available agents (${snapshot.primaryAgents.length}):`);
-    const agentLines = availableAgentsText(snapshot.primaryAgents);
-    if (agentLines.length === 0) {
-      lines.push('- (none)');
-    } else {
-      for (const line of agentLines.split('\n')) lines.push(`- ${line}`);
-    }
+    for (const member of members) lines.push(formatMemberRow(member, headSeq));
   }
   return lines.join('\n');
 }
 
-function formatBoardMessage(message) {
-  if (!message || typeof message !== 'object') return '- (unknown message)';
-  const kind = textOr(message.kind, MESSAGE_KIND.POST);
-  const channel = textOr(message.channel, 'main');
-  const from = textOr(message.from, 'unknown');
-  const seq = textOr(message.seq, '?');
-  const text = textOr(message.text, '');
-  return `#${seq} [${kind}] #${channel} @${from}: ${text}`;
-}
-
-export function boardText(snapshot) {
-  if (!snapshot || typeof snapshot !== 'object') {
-    return 'Swarm board: no board data available.';
-  }
-  const messages = Array.isArray(snapshot.messages) ? snapshot.messages : [];
-  const headSeq = textOr(snapshot.headSeq, '0');
-  const lastReadSeq = textOr(snapshot.lastReadSeq, '0');
-  const lines = [
-    `Swarm board — head #${headSeq}, last read #${lastReadSeq}`,
-  ];
-  if (messages.length === 0) {
-    lines.push('No messages on the board.');
-  } else {
-    for (const message of messages) lines.push(formatBoardMessage(message));
-  }
-  if (snapshot.truncated) {
-    const nextSince = textOr(snapshot.nextSince, lastReadSeq);
-    lines.push(`... truncated: read on with since=${nextSince}.`);
-  }
-  if (snapshot.unreadMentionWarning) {
-    lines.push('Unread mentions remain after this page; read on with since before waiting.');
-  }
-  if (snapshot.status) {
-    lines.push('');
-    lines.push(statusText(snapshot.status));
-  }
-  return lines.join('\n');
-}
+export const swarmUsageText = 'Usage: /swarm <task>. Use /swarm-status to inspect the swarm or /swarm-close to close it.';
 
 export const noSwarmText = 'No swarm is active in this conversation. Start one with /swarm <task>.';
 

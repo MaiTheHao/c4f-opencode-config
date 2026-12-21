@@ -8,7 +8,7 @@ independent and is registered in `src/modules/registry.js`.
 | `decision` | Code-only Decision Port API (`getDecisionPort(ctx)` / `createDecisionPort`) with multi-provider routing, fallback and cooldown |
 | `codeRetrieval` | Native `code_retrieval` tool: Tree-sitter AST + BM25 code/docs search |
 | `updateCheck` | Background probe of both C4F config repos, surfaced as an advisory in the next prompt |
-| `swarm` | Peer-to-peer swarm board with agent factory (`swarm/<id>` definitions plus native primary/all agents), tools, hooks, and `/swarm` command |
+| `swarm` | Peer-to-peer swarm board with agent factory (`swarm/<id>` definitions plus native primary/all agents), tools, hooks, and `/swarm`, `/swarm-status`, `/swarm-close` commands |
 
 ## Module: decision
 

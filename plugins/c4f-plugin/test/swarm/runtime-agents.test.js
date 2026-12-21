@@ -450,23 +450,49 @@ test('promptsNoLegacyPlanOrWorkerSymbols', () => {
   assert.doesNotMatch(briefing, /@coordinator \[done\]/);
   assert.doesNotMatch(briefing, /worker/i);
 
-  assert.match(prompts.planRemovedText(), /\/swarm plan/);
-  assert.match(prompts.planRemovedText(), /\/swarm <task>/);
+  assert.match(prompts.swarmUsageText, /\/swarm <task>/);
   assert.doesNotMatch(prompts.noSwarmText, /plan/i);
   assert.doesNotMatch(prompts.noSwarmText, /worker/i);
   assert.doesNotMatch(prompts.closeText, /worker/i);
 
   const status = prompts.statusText({
     space: { id: 'sw-1', title: 'T', state: 'open' },
+    headSeq: 10,
     members: [
-      { name: 'coordinator', addedBy: null, state: 'working' },
-      { name: 'builder', addedBy: 'coordinator', state: 'stopped' },
+      {
+        name: 'coordinator',
+        addedBy: null,
+        state: 'working',
+        model: 'opencode-go/gpt-5#high',
+        wakeMode: 'mentions',
+        lastReadSeq: 5,
+        lastNudgedSeq: 4,
+        idleOrWorkingMs: 12000,
+        workspace: 'inherit',
+        channels: ['main'],
+      },
+      {
+        name: 'builder',
+        addedBy: 'coordinator',
+        state: 'stopped',
+        model: null,
+        wakeMode: 'mentions',
+        lastReadSeq: 10,
+        lastNudgedSeq: 8,
+        idleOrWorkingMs: 0,
+        workspace: 'share',
+        channels: ['main', 'ops'],
+      },
     ],
     primaryAgents: [{ id: 'swarm/builder', mode: 'primary', source: 'swarm', description: 'Builds' }],
   });
-  assert.match(status, /@coordinator \[owner\]/);
-  assert.match(status, /@builder \[peer\]/);
-  assert.match(status, /swarm\/builder \[primary, swarm\]: Builds/);
+  assert.match(status, /\| Member \| State \| Model \| Wake \| Read \| Nudged \| Idle \/ working \| Workspace \| Channels \|/);
+  assert.match(status, /\| `@coordinator` _\(owner\)_ \| working \|/);
+  assert.match(status, /\[##########----------\] 5\/10/);
+  assert.match(status, /\| `@builder` _\(peer\)_ \| stopped \|/);
+  assert.match(status, /\[####################\] 10\/10/);
+  assert.match(status, /12s/);
+  assert.doesNotMatch(status, /Available agents|swarm\/builder|skills?|mcps?/i);
 });
 
 test('runtimeResolveModelSelectsVariantsAndValidates', async () => {

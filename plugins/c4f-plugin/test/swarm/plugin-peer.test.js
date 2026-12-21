@@ -183,7 +183,7 @@ test('idleHookOnlyParksSpawnedPeers', async () => {
   assert.deepEqual(parked, [{ space: 'sw-1', name: 'builder' }]);
 });
 
-test('commandRemovesPlanAndStartsTask', async () => {
+test('commandsExposeTaskStatusAndCloseDirectly', async () => {
   const commands = [];
   const ctx = {
     command: {
@@ -196,13 +196,24 @@ test('commandRemovesPlanAndStartsTask', async () => {
       },
     },
   };
-  const calls = { ensure: 0, close: 0, swarm: [], read: [] };
+  const calls = { ensure: 0, close: 0, swarm: [], read: 0 };
   const snapshot = {
     space: { id: 'sw-1', title: 'T', state: 'open' },
-    members: [{ name: 'coordinator', addedBy: null, state: 'working' }],
-    primaryAgents: [],
+    headSeq: 10,
+    members: [{
+      name: 'coordinator',
+      addedBy: null,
+      state: 'working',
+      model: 'opencode-go/gpt-5#high',
+      wakeMode: 'mentions',
+      lastReadSeq: 5,
+      lastNudgedSeq: 4,
+      idleOrWorkingMs: 12000,
+      workspace: 'inherit',
+      channels: ['main'],
+    }],
+    primaryAgents: [{ id: 'swarm/builder', mode: 'primary', source: 'swarm', description: 'Builds' }],
   };
-  const boardSnapshot = { messages: [], headSeq: 0, lastReadSeq: 0 };
   const boardService = {
     resolveSession: (sessionID) => (sessionID === 'ses-1'
       ? { space: 'sw-1', member: { name: 'coordinator', addedBy: null } }
@@ -216,9 +227,9 @@ test('commandRemovesPlanAndStartsTask', async () => {
       calls.swarm.push(input);
       return snapshot;
     },
-    readBoard: async (space, caller, input) => {
-      calls.read.push(input);
-      return boardSnapshot;
+    readBoard: async () => {
+      calls.read += 1;
+      return { messages: [], headSeq: 0, lastReadSeq: 0 };
     },
     closeSpace: async () => {
       calls.close += 1;
@@ -232,33 +243,40 @@ test('commandRemovesPlanAndStartsTask', async () => {
     },
   };
   registerCommand(ctx, { boardService, runtime, prompts });
-  assert.equal(commands.length, 1);
-  assert.equal(commands[0].name, 'swarm');
-  assert.doesNotMatch(commands[0].description, /plan/i);
-  const execute = commands[0].execute;
 
-  await execute({ sessionID: 'ses-1', prompt: { text: '/swarm plan foo' } });
-  assert.equal(sent.at(-1).text, prompts.planRemovedText());
-  assert.equal(calls.ensure, 0);
+  assert.deepEqual(commands.map((command) => command.name), ['swarm', 'swarm-status', 'swarm-close']);
+  const byName = Object.fromEntries(commands.map((command) => [command.name, command]));
+  assert.equal(commands.some((command) => /board/i.test(command.name) || /board/i.test(command.description)), false);
+  assert.equal(commands.some((command) => /plan/i.test(command.description)), false);
 
-  await execute({ sessionID: 'ses-1', prompt: { text: '/swarm do the thing' } });
+  await byName.swarm.execute({ sessionID: 'ses-1', prompt: { text: 'do the thing' }, delivery: 'queue' });
   assert.equal(calls.ensure, 1);
   assert.equal(sent.at(-1).text, prompts.swarmTaskPrompt({ task: 'do the thing', space: 'sw-1' }));
+  assert.equal(sent.at(-1).sessionID, 'ses-1');
+  assert.equal(sent.at(-1).delivery, 'queue');
 
-  await execute({ sessionID: 'ses-1', prompt: { text: '/swarm status' } });
-  assert.equal(sent.at(-1).text, prompts.statusText(snapshot));
+  await byName.swarm.execute({ sessionID: 'ses-1', prompt: { text: '   ' }, delivery: 'steer' });
+  assert.equal(calls.ensure, 1);
+  assert.equal(sent.at(-1).text, prompts.swarmUsageText);
+
+  await byName.swarm.execute({ sessionID: 'ses-1', prompt: { text: 'status' }, delivery: 'steer' });
+  assert.equal(calls.ensure, 2);
+  assert.equal(sent.at(-1).text, prompts.swarmTaskPrompt({ task: 'status', space: 'sw-1' }));
+
+  await byName['swarm-status'].execute({ sessionID: 'ses-1', prompt: { text: '' }, delivery: 'steer' });
   assert.deepEqual(calls.swarm.at(-1), { action: 'status' });
+  assert.equal(sent.at(-1).text, prompts.statusText(snapshot));
 
-  await execute({ sessionID: 'ses-1', prompt: { text: '/swarm board --channel ops' } });
-  assert.deepEqual(calls.read.at(-1), { channel: 'ops' });
-  assert.equal(sent.at(-1).text, prompts.boardText(boardSnapshot));
+  await byName['swarm-status'].execute({ sessionID: 'ses-other', prompt: { text: '' }, delivery: 'steer' });
+  assert.equal(sent.at(-1).text, prompts.noSwarmText);
 
-  await execute({ sessionID: 'ses-1', prompt: { text: '/swarm close' } });
+  await byName['swarm-close'].execute({ sessionID: 'ses-1', prompt: { text: '' }, delivery: 'steer' });
   assert.equal(calls.close, 1);
   assert.equal(sent.at(-1).text, prompts.closeText);
 
-  await execute({ sessionID: 'ses-1', prompt: { text: '/swarm' } });
-  assert.deepEqual(calls.swarm.at(-1), { action: 'status' });
+  await byName['swarm-close'].execute({ sessionID: 'ses-other', prompt: { text: '' }, delivery: 'steer' });
+  assert.equal(sent.at(-1).text, prompts.noSwarmText);
+  assert.equal(calls.read, 0);
 });
 
 test('toolsDescriptionsMentionAgentNamespace', () => {
@@ -480,7 +498,7 @@ test('pluginSetupRegistersAgentsThenWarmsAndTools', async (t) => {
     'swarm',
     'swarm_wait',
   ]);
-  assert.deepEqual(commands.map((command) => command.name), ['swarm']);
+  assert.deepEqual(commands.map((command) => command.name), ['swarm', 'swarm-status', 'swarm-close']);
   assert.equal(typeof hooks.context, 'function');
   assert.equal(typeof hooks.compaction, 'function');
   assert.equal(typeof hooks['experimental.idle'], 'function');
@@ -499,7 +517,7 @@ test('pluginSetupRegistersAgentsThenWarmsAndTools', async (t) => {
     'swarm',
     'swarm_wait',
   ]);
-  assert.deepEqual(minimal.commands.map((command) => command.name), ['swarm']);
+  assert.deepEqual(minimal.commands.map((command) => command.name), ['swarm', 'swarm-status', 'swarm-close']);
 });
 
 test('pluginSetupDisposesEveryRegistrationHandle', async (t) => {
