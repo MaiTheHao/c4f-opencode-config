@@ -1,6 +1,6 @@
 import { BusError } from '../contract/domain-errors.js';
 import { MEMBER_STATE, SPACE_STATE } from '../contract/constants.js';
-import { parseMentions } from './mentions.js';
+import { parseCodeMentions, parseMentions } from './mentions.js';
 import {
   resolveClock,
   matchesMemberName,
@@ -218,6 +218,7 @@ export function createWakeEngine({ backend, clock } = {}) {
       const from = message?.from ?? null;
       const text = typeof message?.text === 'string' ? message.text : '';
       const parsed = parseMentions(text);
+      const codeMentions = parseCodeMentions(text);
 
       const roster = backend.roster(space);
       const channelStore = backend.channels(space);
@@ -264,6 +265,27 @@ export function createWakeEngine({ backend, clock } = {}) {
       for (const mentionChannel of parsed.channels) {
         if (!channelSet.has(mentionChannel)) {
           warnings.push({ channel: mentionChannel, reason: 'unknown' });
+        }
+      }
+
+      if (!parsed.all) {
+        const liveMembers = members.filter(
+          (member) => !member.killed && member.state !== MEMBER_STATE.KILLED,
+        );
+        for (const mention of codeMentions.names) {
+          if (parsed.names.includes(mention)) continue;
+          if (liveMembers.some((member) => matchesMemberName(member.name, mention))) {
+            warnings.push({ mention, reason: 'in-code' });
+          }
+        }
+        if (codeMentions.all) {
+          warnings.push({ mention: 'all', reason: 'in-code' });
+        }
+        for (const mentionChannel of codeMentions.channels) {
+          if (parsed.channels.includes(mentionChannel)) continue;
+          if (channelSet.has(mentionChannel)) {
+            warnings.push({ channel: mentionChannel, reason: 'in-code' });
+          }
         }
       }
 

@@ -1,0 +1,10 @@
+{
+  "name": "opencode-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Lifecycle-bound MCP server embedded in OpenCode (Streamable HTTP + stdio proxy)",
+  "bin": {
+    "opencode-mcp-stdio": "./bin/mcp-stdio.js"
+  }
+}

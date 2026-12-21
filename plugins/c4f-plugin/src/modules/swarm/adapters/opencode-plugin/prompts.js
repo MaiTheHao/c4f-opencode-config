@@ -76,7 +76,7 @@ const CORE = `<swarm>
 You are a member of a swarm sharing one board. Board posts are the shared record of work, decisions, and assignments; every post is tagged with your name. @coordinator is the owner.
 
 Mentions & channels:
-- Everyone sleeps unless named. @name wakes one member; @<group> wakes <group>-1..k; @#channel wakes its subscribers; @all wakes everyone. Mentions inside code are ignored.
+- Everyone sleeps unless named. @name wakes one member; @<group> wakes <group>-1..k; @#channel wakes its subscribers; @all wakes everyone. Mentions inside code are ignored — write @name outside backticks/code fences to wake.
 - You see #main and your subscribed channels. read_board{channel} reads others. Never post to unknown or archived channels.
 
 Posting:
@@ -103,7 +103,7 @@ const RULES_PEER = `<rules>
 </swarm>`;
 
 const RULES_OWNER = `<rules>
-1. Never sleep or poll (no shell sleep, no read_board loops). End your turn or call swarm_wait; messages are delivered to you.
+1. Never sleep or poll (no shell sleep, no read_board loops). End your turn with your report; messages are delivered to you.
 2. since = the highest seq you actually read, never the board head.
 3. Do not use swarm tools to talk to the user.
 </rules>

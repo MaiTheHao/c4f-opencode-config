@@ -1,337 +1,75 @@
 <div align="center">
 
-# OpenCode Configuration & Agents
+# ⚙️ C4F OpenCode Config
 
-**Custom agent definitions, model routing policies, and configuration optimized for OpenCode 2.x**
+**Bộ cấu hình OpenCode 2.x cho phát triển và nghiên cứu — agent, skill, plugin và công cụ hỗ trợ.**
 
-[![OpenCode 2.x](https://img.shields.io/badge/OpenCode-2.x-1f6feb?style=for-the-badge)](#)
+[![OpenCode 2.x](https://img.shields.io/badge/OpenCode-2.x-1f6feb?style=for-the-badge)](https://opencode.ai)
+[![Phiên bản](https://img.shields.io/badge/version-3.1.0-2ea043?style=for-the-badge)](package.json)
+[![Giấy phép MIT](https://img.shields.io/badge/license-MIT-yellow?style=for-the-badge)](LICENSE)
+[![Hướng dẫn cài đặt](https://img.shields.io/badge/install-guide-8957e5?style=for-the-badge)](INSTALLATION.md)
+
+**[📦 Cài đặt & cập nhật](INSTALLATION.md)** · **[🧩 Bản đồ thành phần](#-bản-đồ-thành-phần)** · **[🔄 Cập nhật thủ công](skills/c4f-update/references/manual-update.md)**
 
 </div>
 
 ---
 
-> [!IMPORTANT]
-> **OpenCode 2.x Compatibility**
-> Agent configs adhere to the **V2 specification** — ordered permissions, action renaming (`shell` / `subagent` / `edit`), and native reasoning settings.
+## 🎯 Tổng quan
 
----
+**C4F OpenCode Config** là cấu hình OpenCode 2.x gồm các agent chuyên biệt, skill quy trình, plugin native và công cụ hỗ trợ phát triển, nghiên cứu. Cấu hình được tổ chức để:
 
-## Table of Contents
+- chia công việc thành các **wave song song** hoặc **phiên nghiên cứu có kiểm chứng**;
+- tái sử dụng phiên subagent và chọn model dựa trên dữ liệu runtime;
+- tra cứu code/docs, theo dõi model và cập nhật cấu hình an toàn.
 
-| Section | Section |
-|---|---|
-| [Overview](#overview) | [Agents](#agents) |
-| [Quick Start](#quick-start) | [Routing & Skills](#routing--skills) |
-| [External Skills Setup](#external-skills-setup-required) | [Sync & Update](#sync--update) |
-| [Installation](#installation) | [Tooling & Diagnostics](#tooling--diagnostics) |
-| [Directory Structure](#directory-structure) | [FAQ & Troubleshooting](#faq--troubleshooting) |
+## ✨ Tính năng chính
 
----
+- 🐝 **Swarm peer-to-peer** — agent phối hợp qua board và nhắn tin trực tiếp, có công cụ chờ đồng bộ (`swarm`, `post_message`, `read_board`, `swarm_wait`), lệnh `/swarm` và agent `swarm/<id>` được tạo theo phiên.
+- 🤖 **Bộ agent cấu hình sẵn** — agent triển khai theo quy trình lập kế hoạch, thực thi theo từng phần và review; agent nghiên cứu chia nhiệm vụ, thu thập nguồn và kiểm chứng kết luận. Có agent chuyên biệt cho phân tích, phản biện, review, worker và tìm nguồn web.
+- 🔎 **Tìm kiếm code/docs** — công cụ `code_retrieval` dùng Tree-sitter AST + BM25 trên chỉ mục SQLite FTS5, hỗ trợ Java, TypeScript/JavaScript, Python, YAML, Markdown, JSON, HTML, CSS và XML.
+- 🔌 **Plugin đi kèm**
+  - `c4f-plugin`: swarm, `code_retrieval`, kiểm tra cập nhật repo và Decision Port API cho plugin nội bộ.
+  - `model-insights`: tra cứu model đang khả dụng, giá, biến thể và metadata gợi ý theo loại tác vụ. Plugin chỉ đọc thông tin, không tự thay đổi hay lọc danh sách model.
+- 🛠️ **Skill bổ trợ** — `agent-team` điều phối subagent và tái sử dụng phiên; `c4f-agent-optimize` audit/refactor cấu hình agent; `metric` đọc số liệu phiên OpenCode qua HTTP API chính thức.
+- 🔄 **Cài đặt và cập nhật an toàn** — một lệnh bootstrap/cập nhật cấu hình cùng repo skills; chỉ fast-forward và dừng khi phát hiện thay đổi cục bộ cần xử lý.
 
-## Overview
+## 🧩 Bản đồ thành phần
 
-This repository ships **two families of agents** plus the skills and tooling that keep them honest:
+| Đường dẫn | Thành phần | Vai trò |
+|---|---|---|
+| [`agents/`](agents/) | Agent definitions | Agent triển khai (`slaves/`), nghiên cứu (`research/`) và `unrestricted` |
+| [`skills/agent-team/`](skills/agent-team/) | Skill | Điều phối subagent đa model, tái sử dụng `sessionID`, xử lý lỗi và dừng |
+| [`skills/c4f-update/`](skills/c4f-update/) | Skill + script | Cài đặt, kiểm tra và cập nhật hai repo C4F |
+| [`skills/c4f-agent-optimize/`](skills/c4f-agent-optimize/) | Skill + script | Audit, refactor và chấm điểm cấu hình multi-agent |
+| [`skills/metric/`](skills/metric/) | Skill + CLI | Số liệu phiên: token delta, throughput, latency |
+| [`plugins/c4f-plugin/`](plugins/c4f-plugin/) | Plugin | Swarm, `code_retrieval`, kiểm tra cập nhật, Decision Port API |
+| [`plugins/model-insights/`](plugins/model-insights/) | Plugin | Tra cứu model read-only: khả dụng, giá, biến thể, metadata gợi ý |
+| [`plugins/opencode-mcp/`](plugins/opencode-mcp/) | Plugin + Proxy | MCP server nhúng theo vòng đời OpenCode service (Streamable HTTP + `bin/mcp-stdio.js` proxy) |
+| [`cross-harness/`](cross-harness/) | Skill + TUI | Skill `opencode` (MCP) và `sync.py` đồng bộ skill + cấu hình MCP sang Claude Code, Codex, Antigravity |
+| [`package.json`](package.json) | Dependencies | Khai báo package và dependency npm cho repo |
+| `opencode.jsonc` | Cấu hình cục bộ | Thiết lập riêng của máy, không được đưa vào Git |
 
-| | Family | What it does |
-|:--:|---|---|
-| | **Implementation** | Plan-driven and direct-edit build pipelines, split by effort. |
-| | **Research** | Web research pipelines with evidence tiering, adversarial checking, and structured reports. |
-| | **Routing** | Strict routing for dev and research lanes plus lite delegation for standard tasks; HIGH primaries pin roles and models. |
-| | **Tooling** | Model routing table, catalog queries, retrieval indexer, and plugin tests. |
+### Agent theo vai trò
 
----
+| Agent | Vai trò | Subagent |
+|---|---|---|
+| `slaves/planner` | Lập kế hoạch đối kháng, kiểm chứng và tạo blueprint | `analyzer`, `critic`, `rival`, `webscout` |
+| `slaves/builder` | Thực thi theo wave, kiểm chứng kết quả tích hợp | `scout`, `worker`, `reviewer` |
+| `research/research-high`, `research/research-medium` | Nghiên cứu đa nguồn có kiểm chứng độc lập | `researcher`, `auditor`, `scout` |
+| `unrestricted` | Agent primary đa dụng với quyền build-level, không có instruction body | — |
 
-## Quick Start
+Agent được nhận diện theo đường dẫn, ví dụ `slaves/builder` và `research/research-high`. Chi tiết vai trò nằm trong từng file ở [`agents/`](agents/).
+
+## 🚀 Bắt đầu
 
 > [!TIP]
-> The two commands below are the fastest path to a working global install (Linux / macOS).
-> Windows equivalents are in [Installation](#installation).
+> Hướng dẫn cài đặt, cập nhật, xử lý trạng thái Git và cấu hình cục bộ nằm trong **[INSTALLATION.md](INSTALLATION.md)**.
 
-```bash
-# 1) Config
-git clone https://github.com/MaiTheHao/c4f-opencode-config.git ~/.config/opencode
+- [Cài đặt thủ công hoặc bằng AI agent](INSTALLATION.md)
+- [Kiểm tra và cập nhật cấu hình](INSTALLATION.md)
+- [Quy trình cập nhật thủ công khi có thay đổi cục bộ](skills/c4f-update/references/manual-update.md)
 
-# 2) Bootstrap: clones c4f-agent-skills, installs deps, seeds opencode.jsonc
-python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py install
-```
+## 📄 Giấy phép
 
-`install` is idempotent — the same command is the first-run bootstrap and the everyday
-[sync](#sync--update), so it is safe to re-run at any time.
-
----
-
-## External Skills Setup (Required)
-
-General agent workflow skills are managed in **[c4f-agent-skills](https://github.com/MaiTheHao/c4f-agent-skills.git)**.
-Clone them into your **user agents directory**:
-
-| OS | Target directory |
-|---|---|
-| Linux / macOS | `~/.agents/skills` |
-| Windows | `%USERPROFILE%\.agents\skills` |
-
-<details open>
-<summary><b>Linux / macOS</b></summary>
-
-```bash
-mkdir -p ~/.agents
-git clone https://github.com/MaiTheHao/c4f-agent-skills.git ~/.agents/skills
-```
-
-**Update:**
-
-```bash
-python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py install --only skills
-```
-
-</details>
-
-<details>
-<summary><b>Windows (PowerShell / Command Prompt)</b></summary>
-
-```powershell
-# PowerShell
-New-Item -ItemType Directory -Force -Path "$HOME\.agents"
-git clone https://github.com/MaiTheHao/c4f-agent-skills.git "$HOME\.agents\skills"
-```
-
-**Update:**
-
-```powershell
-python3 "$HOME\.config\opencode\skills\c4f-update\scripts\c4f_update.py" install --only skills
-```
-
-</details>
-
-### Bundled skills in the external repo
-
-| Skill | Purpose |
-|---|---|
-| `brainstorming` | Design thinking for direct-executor sessions; not for orchestration agents |
-| `writing-plans` | Implementation plan drafting standard |
-| `executing-plans` | Checkpoint-driven execution process |
-| `git-commit` | Conventional commit analysis and staging |
-| `mermaid` | Workflow and architectural diagrams |
-| `skill-creator` | Skill creation, iteration, and evaluation workflow |
-| `find-skills` | Skill discovery and installation |
-
-> [!NOTE]
-> `skills/agent-team` is the stateful routing skill for dev and research subagents.
-> Primary agents embed their lane parameters and audit rules in their own files, while research primaries keep a `### Routing` section.
-> Source-tiering and confidence rules live inside each research subagent; there is no separate tiering skill.
-
----
-
-## Installation
-
-### Global Usage (Recommended)
-
-Clone this repository into your **global OpenCode configuration directory**:
-
-| OS | Config directory |
-|---|---|
-| Linux / macOS | `~/.config/opencode` |
-| Windows | `%USERPROFILE%\.config\opencode` *(or `%APPDATA%\opencode`)* |
-
-<details open>
-<summary><b>Linux / macOS</b></summary>
-
-```bash
-# Clone opencode config
-git clone https://github.com/MaiTheHao/c4f-opencode-config.git ~/.config/opencode
-
-# Bootstrap or update: deps, skills repo, opencode.jsonc, verification
-python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py install
-```
-
-</details>
-
-<details>
-<summary><b>Windows (PowerShell)</b></summary>
-
-```powershell
-# Clone opencode config
-git clone https://github.com/MaiTheHao/c4f-opencode-config.git "$HOME\.config\opencode"
-
-# Bootstrap or update: deps, skills repo, opencode.jsonc, verification
-python3 "$HOME\.config\opencode\skills\c4f-update\scripts\c4f_update.py" install
-```
-
-</details>
-
-### Per-Project Usage
-
-1. Place `agents/` inside `.opencode/` at the project root.
-2. Ensure skills exist in `~/.agents/skills` (or `.opencode/skills/`).
-
-> [!WARNING]
-> `opencode.jsonc` is gitignored and holds machine-local configuration; it is never pushed. Keep a local backup.
-
----
-
-## Sync & Update
-
-Both C4F repos are synced by **one idempotent script**, not by hand-written `git pull`
-sequences — a bare `git pull` skips dependency installs, the skills repo, and `opencode.jsonc`
-seeding.
-
-| Command | What it does |
-|---|---|
-| `status` | Read-only preflight + divergence verdict (`--json`, `--no-fetch`) |
-| `install` | Clone what is missing, fast-forward what is behind, install deps, seed `opencode.jsonc` |
-
-```bash
-# Am I behind? (read-only, changes nothing)
-python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py status
-
-# Bootstrap or update both repos
-python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py install
-
-# One repo only
-python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py install --only main
-python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py install --only skills
-```
-
-| Exit | Meaning | Next move |
-|:---:|---|---|
-| `0` | Done / already up to date | Nothing to pull |
-| `10` | Update available (`status` only) | Run `install` |
-| `11` | Human decision required | Manual flow in [`references/manual-update.md`](skills/c4f-update/references/manual-update.md) |
-| `20` | Fatal precondition | Fix the clone: wrong origin/branch, detached HEAD, merge/rebase in progress |
-
-> [!IMPORTANT]
-> The script only fast-forwards. Dirty trees, local commits, diverged branches and untracked
-> clashes stop it by design — it never runs `reset --hard`, `checkout -- .`, `clean`, or a blind
-> stash. It also never stages, commits or pushes, and never rewrites an existing `opencode.jsonc`,
-> `cli.json`, `service.json`, `local/` or delete `node_modules` (`npm install` may update it in place
-> only when `package.json`/`package-lock.json` changed or `node_modules` is missing).
-
-Windows: run the same commands in PowerShell with the script path
-`"$HOME\.config\opencode\skills\c4f-update\scripts\c4f_update.py"`. There is no separate wrapper.
-
----
-
-## Directory Structure
-
-```text
-.
-├── agents/                  # OpenCode agent definitions
-│   ├── unrestricted.md      # Unrestricted all-mode agent: build-level permissions, empty instruction body
-│   ├── slaves/              # Implementation: plan first, then wave builds
-│   │   ├── builder.md       # Delegating orchestrator: dispatches approved plans, selective review
-│   │   ├── planner.md       # Adversarial planner: evidence, rival designs, critic-audited plans
-│   │   └── sub/             # Specialist subagents
-│   │       ├── analyzer.md     # Read-only code tracing, `file:line` evidence
-│   │       ├── critic.md       # Pre-implementation attack on designs/plans (ATTACK/PREMORTEM/PLAN_AUDIT)
-│   │       ├── reviewer.md     # Independent diff review against the plan (EXEC/AUDIT)
-│   │       ├── webscout.md     # External evidence: URL-cited API, version and deprecation claims
-│   │       └── worker.md       # Executes one unit of an approved plan test-first, edits only its `Files`
-│   └── research/            # Web research pipelines
-│       ├── research-medium.md # Delegating orchestrator: scouts, units, one selective audit
-│       ├── research-high.md   # Master orchestrator: waves, paired independent audits
-│       └── sub/               # Research subagents
-│           ├── auditor.md     # Independent claim audit (SKEPTIC/VERIFY)
-│           ├── researcher.md  # Evidence gathering for one research unit
-│           └── scout.md       # Web reconnaissance: tagged sub-questions, no answers
-├── skills/                  # Local repo skills
-│   ├── agent-team/          # Stateful routing & session reuse (dev + research lanes)
-│   └── c4f-update/          # Bootstrap, update, deps/config seeding
-├── plugins/                 # Native plugins (loaded by OpenCode)
-│   ├── model-insights/      # Live availability, pricing, variants, task triggers (read-only)
-│   └── c4f-plugin/          # Repo update check + code_retrieval + native swarm plugin
-├── package.json             # Dependencies (@opencode/plugin, effect, lodash, typescript)
-└── opencode.jsonc           # Local OpenCode config (gitignored)
-```
-
----
-
-## Agents
-
-Two agent families plus shared routing. The **authoritative, up-to-date list of primaries and subagents** lives in the [`agents/`](agents/) directory — treat the file tree above as the source of truth rather than duplicating it here.
-
-| Family | Directory | Role |
-|---|---|---|
-| Implementation | [`agents/slaves/`](agents/slaves/) | Plan-first builds: `planner` produces a critic-audited plan, `builder` runs it in waves with independent review |
-| Research | [`agents/research/`](agents/research/) | Effort-tiered research pipelines with shared research subagents |
-
-Installed agent IDs are **namespaced by directory** — e.g. `slaves/builder`, `slaves/planner`, `slaves/planner/critic`, `research/research-high`, `unrestricted`.
-
-> [!NOTE]
-> The two primaries split the work: `planner` owns evidence, design and the
-> approved plan; `builder` owns waves, workers and review pairing. How many
-> workers run in parallel and how reviews pair lives in those agent files;
-> `skills/agent-team` owns only session identity, model choice, slot limits and
-> the ledger — not the split.
-
----
-
-## Routing & Skills
-
-| Layer | Location | Notes |
-|---|---|---|
-| Routing skill | `skills/agent-team/` | Stateful routing for **dev + research** lanes; session reuse |
-| Repo update | `skills/c4f-update/` | `status` / `install` for both C4F repos |
-
-**How routing resolves:**
-
-1. Primary agents embed their **lane parameters** and **audit rules** in their own files.
-2. **HIGH primaries** pin both roles and models explicitly.
-3. All other primaries select the model from the `agent-team` routing skill's rules.
-4. Research primaries dispatch `research/sub/*` units; each subagent applies the source-tier rubric inline.
-
----
-
-## Tooling & Diagnostics
-
-| Surface | Purpose |
-|---|---|
-| `model_insights` tool (`list`, `inspect`, `pricing`, `variants`) | Live models: provider, cost class, cost tier, triggers, variants |
-| `code_retrieval` tool (`search`) | Tree-sitter AST + BM25 code search; build or refresh the index with the indexer CLI |
-| Swarm plugin (`c4f-plugin`) | Native `swarm`, `post_message`, `read_board`, `swarm_wait` tools, `/swarm` command, and `swarm/<id>` agents |
-
-`model-insights` is read-only: it never filters, blocks, enables, or disables models.
-Routing policy lives in the agent instructions and `agent-team`; availability, pricing,
-and variants come from the live OpenCode registry through `model_insights`, not a shell command.
-
----
-
-## FAQ & Troubleshooting
-
-<details>
-<summary><b>Skills aren't being picked up</b></summary>
-
-Verify the skills actually exist at the expected path:
-
-```bash
-ls ~/.agents/skills                    # Linux / macOS
-dir "%USERPROFILE%\.agents\skills"     # Windows
-```
-
-For per-project installs, skills may also live in `.opencode/skills/`.
-Update an existing clone with `python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py install --only skills`.
-
-</details>
-
-<details>
-<summary><b>Windows paths differ from the docs</b></summary>
-
-Use `%USERPROFILE%\.config\opencode` — or `%APPDATA%\opencode` if your OpenCode build resolves there. Skills go to `%USERPROFILE%\.agents\skills`.
-
-</details>
-
-<details>
-<summary><b>Do I need the external skills repo?</b></summary>
-
-Yes. The workflow skills are **required**; the local `skills/` folder only contains routing and repo update.
-
-</details>
-
----
-
-<div align="center">
-
-**Built for OpenCode 2.x** · Run → ship
-
-[Back to top](#opencode-configuration--agents)
-
-</div>
+Phát hành theo giấy phép [MIT](LICENSE) © MaiTheHao.

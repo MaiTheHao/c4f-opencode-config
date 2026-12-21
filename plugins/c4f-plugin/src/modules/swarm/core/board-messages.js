@@ -288,7 +288,7 @@ export function createMessageActions({
       assertSpaceOpen(backend, space);
       if (isOwner(callerMember)) {
         throw new BusError('FORBIDDEN', {
-          message: 'Answer the user directly and end your turn without calling swarm_wait — ending your turn already parks you on the board.',
+          message: 'Answer the user directly and end your turn without calling swarm_wait — the owner is not parked on the board; ending your turn returns control to the user.',
         });
       }
       const result = wakeEngine.park(space, callerMember.name, {

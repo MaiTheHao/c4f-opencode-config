@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import argparse
 import filecmp
+import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -18,12 +20,19 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python < 3.11 fallback
+    tomllib = None
+
 
 @dataclass(frozen=True)
 class Harness:
     key: str
     label: str
     skills_dir: Path
+    mcp_config: Path | None = None
+    mcp_format: str = "json"
 
 
 @dataclass
@@ -45,16 +54,38 @@ def _env_path(name: str, default: Path) -> Path:
 
 
 def harness_targets(home: Path) -> list[Harness]:
-    """Resolve per-OS default skill directories for each supported harness."""
-    claude_root = _env_path("CLAUDE_CONFIG_DIR", home / ".claude")
+    """Resolve per-OS default skill & MCP config paths for each supported harness."""
+    claude_env = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    claude_root = Path(claude_env).expanduser() if claude_env else home / ".claude"
+    claude_mcp = (
+        claude_root / ".claude.json" if claude_env else home / ".claude.json"
+    )
     codex_root = _env_path("CODEX_HOME", home / ".codex")
     antigravity_root = _env_path(
         "ANTIGRAVITY_CONFIG_DIR", home / ".gemini" / "config"
     )
     return [
-        Harness("claude", "Claude Code", claude_root / "skills"),
-        Harness("codex", "Codex", codex_root / "skills"),
-        Harness("antigravity", "Antigravity", antigravity_root / "skills"),
+        Harness(
+            "claude",
+            "Claude Code",
+            claude_root / "skills",
+            mcp_config=claude_mcp,
+            mcp_format="json",
+        ),
+        Harness(
+            "codex",
+            "Codex",
+            codex_root / "skills",
+            mcp_config=codex_root / "config.toml",
+            mcp_format="toml",
+        ),
+        Harness(
+            "antigravity",
+            "Antigravity",
+            antigravity_root / "skills",
+            mcp_config=antigravity_root / "mcp_config.json",
+            mcp_format="json",
+        ),
     ]
 
 
@@ -780,11 +811,461 @@ def run_tui(
                 return chosen
 
 
+def _mcp_state_file(home: Path) -> Path:
+    raw = os.environ.get("OPENCODE_MCP_STATE_FILE", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else home / ".local" / "state"
+    return base / "opencode" / "mcp-server.json"
+
+
+def _mcp_proxy_path() -> Path:
+    here = Path(__file__).resolve().parent
+    for candidate in (
+        here.parent / "plugins" / "opencode-mcp" / "bin" / "mcp-stdio.js",
+        here / "plugins" / "opencode-mcp" / "bin" / "mcp-stdio.js",
+    ):
+        if candidate.is_file():
+            return candidate
+    return here.parent / "plugins" / "opencode-mcp" / "bin" / "mcp-stdio.js"
+
+
+def _mcp_values(home: Path) -> dict[str, str]:
+    """Return live url/token/port from mcp-server.json (or env), else placeholders."""
+    state_file = _mcp_state_file(home)
+    url = ""
+    token = ""
+    port = ""
+    source = "placeholder (start `opencode service` for live values)"
+    data = None
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        if isinstance(data.get("url"), str):
+            url = data["url"]
+        if isinstance(data.get("token"), str):
+            token = data["token"]
+        if isinstance(data.get("port"), (int, str)):
+            port = str(data["port"])
+        if url or token:
+            source = f"live values from {state_file}"
+    env_url = os.environ.get("OPENCODE_MCP_URL", "").strip()
+    env_token = os.environ.get("OPENCODE_MCP_TOKEN", "").strip()
+    if env_url and env_token:
+        url, token = env_url, env_token
+        source = "live values from OPENCODE_MCP_URL / OPENCODE_MCP_TOKEN"
+    if not port and url:
+        # best-effort parse host:port from url
+        try:
+            from urllib.parse import urlparse
+
+            parsed = urlparse(url)
+            if parsed.port:
+                port = str(parsed.port)
+        except ValueError:
+            pass
+    if not url:
+        url = "http://127.0.0.1:<port>/mcp"
+    if not token:
+        token = "<token>"
+    if not port:
+        port = "<port>"
+    return {
+        "url": url,
+        "token": token,
+        "port": port,
+        "state_file": str(state_file),
+        "proxy": str(_mcp_proxy_path()),
+        "source": source,
+    }
+
+
+def print_mcp_config(home: Path) -> int:
+    vals = _mcp_values(home)
+    url = vals["url"]
+    token = vals["token"]
+    state_file = vals["state_file"]
+    proxy = vals["proxy"]
+    auth = f"Bearer {token}"
+
+    def j(obj: object) -> str:
+        return json.dumps(obj, indent=2, ensure_ascii=False)
+
+    antigravity_http = j(
+        {
+            "mcpServers": {
+                "opencode": {
+                    "serverUrl": url,
+                    "headers": {"Authorization": auth},
+                }
+            }
+        }
+    )
+    antigravity_stdio = j(
+        {
+            "mcpServers": {
+                "opencode": {
+                    "command": "node",
+                    "args": [proxy],
+                    "env": {"OPENCODE_MCP_STATE_FILE": state_file},
+                }
+            }
+        }
+    )
+    claude_http = j(
+        {
+            "mcpServers": {
+                "opencode": {
+                    "type": "http",
+                    "url": url,
+                    "headers": {"Authorization": auth},
+                }
+            }
+        }
+    )
+    claude_stdio = j(
+        {
+            "mcpServers": {
+                "opencode": {
+                    "type": "stdio",
+                    "command": "node",
+                    "args": [proxy],
+                    "env": {"OPENCODE_MCP_STATE_FILE": state_file},
+                }
+            }
+        }
+    )
+    cursor_http = claude_http
+    cursor_stdio = j(
+        {
+            "mcpServers": {
+                "opencode": {
+                    "command": "node",
+                    "args": [proxy],
+                    "env": {"OPENCODE_MCP_STATE_FILE": state_file},
+                }
+            }
+        }
+    )
+
+    lines: list[str] = []
+    lines.append("OpenCode MCP server — client registration snippets")
+    lines.append(f"Values: {vals['source']}")
+    lines.append(f"  endpoint: {url}")
+    lines.append(f"  state:    {state_file}")
+    lines.append(f"  proxy:    {proxy}")
+    lines.append("")
+    lines.append("WARNING: NEVER add the opencode MCP server to ~/.config/opencode/opencode.jsonc.")
+    lines.append("OpenCode must not load its own MCP server (self-recursion). Register it only")
+    lines.append("in the external harness configs below (Antigravity, Claude Code, Codex, Cursor).")
+    lines.append("")
+    lines.append("Note: Streamable HTTP uses the local port/token; if it is unavailable or")
+    lines.append("rejected, use the stdio proxy entry, which auto-discovers the state file and")
+    lines.append("reconnects transparently if the OpenCode service restarts. Never commit tokens.")
+    lines.append("")
+    lines.append("## Antigravity — ~/.gemini/config/mcp_config.json")
+    lines.append("Streamable HTTP (serverUrl):")
+    lines.append(antigravity_http)
+    lines.append("Stdio proxy:")
+    lines.append(antigravity_stdio)
+    lines.append("")
+    lines.append("## Claude Code — ~/.claude.json or project .mcp.json / `claude mcp add`")
+    lines.append("Streamable HTTP:")
+    lines.append(claude_http)
+    lines.append("CLI (Streamable HTTP):")
+    lines.append(f'  claude mcp add --transport http opencode "{url}" --header "Authorization: {auth}"')
+    lines.append("Stdio proxy:")
+    lines.append(claude_stdio)
+    lines.append("CLI (stdio):")
+    lines.append(
+        f'  claude mcp add opencode --env OPENCODE_MCP_STATE_FILE="{state_file}" -- node "{proxy}"'
+    )
+    lines.append("")
+    lines.append("## Codex — ~/.codex/config.toml")
+    lines.append("Streamable HTTP:")
+    lines.append("[mcp_servers.opencode]")
+    lines.append(f'url = "{url}"')
+    lines.append('bearer_token_env_var = "OPENCODE_MCP_TOKEN"')
+    lines.append("")
+    lines.append("Stdio proxy:")
+    lines.append("[mcp_servers.opencode]")
+    lines.append('command = "node"')
+    lines.append(f'args = ["{proxy}"]')
+    lines.append(f'env = {{ OPENCODE_MCP_STATE_FILE = "{state_file}" }}')
+    lines.append("")
+    lines.append("## Cursor — ~/.cursor/mcp.json")
+    lines.append("Streamable HTTP:")
+    lines.append(cursor_http)
+    lines.append("Stdio proxy:")
+    lines.append(cursor_stdio)
+    lines.append("")
+    lines.append("Reminder: do NOT register this server in ~/.config/opencode/opencode.jsonc.")
+    print("\n".join(lines))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# MCP Config Sync (Safe Merge — Preserves Other Servers & Comments)
+# ---------------------------------------------------------------------------
+
+def _assert_not_opencode_config(path: Path) -> None:
+    name = path.name.lower()
+    if name in ("opencode.json", "opencode.jsonc"):
+        raise ValueError(
+            f"Refusing to write opencode MCP into {path} (self-recursion guard)."
+        )
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    target = path.resolve() if path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = None
+    if target.exists():
+        try:
+            mode = target.stat().st_mode & 0o777
+        except OSError:
+            mode = None
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.tmp-", dir=str(target.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        if mode is not None:
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                pass
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _mcp_entry_for_harness(
+    harness_key: str, vals: dict[str, str], transport: str = "stdio"
+) -> dict[str, object]:
+    if transport == "http":
+        url = vals["url"]
+        token = vals["token"]
+        if url.startswith("http://127.0.0.1:<port>") or token == "<token>":
+            raise ValueError(
+                "Live MCP server url/token unavailable in state file. "
+                "Start `opencode service` or use `--mcp-transport stdio`."
+            )
+        auth = f"Bearer {token}"
+        if harness_key == "antigravity":
+            return {"serverUrl": url, "headers": {"Authorization": auth}}
+        if harness_key == "claude":
+            return {"type": "http", "url": url, "headers": {"Authorization": auth}}
+        if harness_key == "codex":
+            return {"url": url, "bearer_token_env_var": "OPENCODE_MCP_TOKEN"}
+        return {"type": "http", "url": url, "headers": {"Authorization": auth}}
+
+    # Default: durable stdio proxy (auto-discovers state file & reconnects on restart)
+    base: dict[str, object] = {
+        "command": "node",
+        "args": [vals["proxy"]],
+        "env": {"OPENCODE_MCP_STATE_FILE": vals["state_file"]},
+    }
+    if harness_key == "claude":
+        return {"type": "stdio", **base}
+    return base
+
+
+def _toml_str(value: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
+def _render_toml_mcp_block(server_name: str, entry: dict[str, object]) -> str:
+    lines = [f"[mcp_servers.{server_name}]"]
+    for key, val in entry.items():
+        if isinstance(val, str):
+            lines.append(f"{key} = {_toml_str(val)}")
+        elif isinstance(val, list):
+            items = ", ".join(_toml_str(str(v)) for v in val)
+            lines.append(f"{key} = [{items}]")
+        elif isinstance(val, dict):
+            pairs = ", ".join(
+                f"{k} = {_toml_str(str(v))}" for k, v in val.items()
+            )
+            lines.append(f"{key} = {{ {pairs} }}")
+        elif isinstance(val, bool):
+            lines.append(f"{key} = {'true' if val else 'false'}")
+        elif isinstance(val, (int, float)):
+            lines.append(f"{key} = {val}")
+    return "\n".join(lines) + "\n"
+
+
+def sync_mcp_json(
+    path: Path, server_name: str, entry: dict[str, object]
+) -> str:
+    """Safely merge mcpServers.<server_name> into a JSON config file."""
+    _assert_not_opencode_config(path)
+    target = path.resolve() if path.is_symlink() else path
+    existed = target.is_file()
+    if existed:
+        raw = target.read_text(encoding="utf-8")
+        if raw.strip():
+            data = json.loads(raw)
+        else:
+            data = {}
+        if not isinstance(data, dict):
+            raise ValueError(f"{path} must contain a JSON object at top level.")
+    else:
+        data = {}
+
+    servers = data.get("mcpServers")
+    if servers is None:
+        servers = {}
+        data["mcpServers"] = servers
+    elif not isinstance(servers, dict):
+        raise ValueError(f"{path}: 'mcpServers' must be a JSON object.")
+
+    had_key = server_name in servers
+    if had_key and servers[server_name] == entry:
+        return "up-to-date"
+
+    servers[server_name] = entry
+    rendered = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    _atomic_write_text(path, rendered)
+    return "updated" if (existed and had_key) else "created"
+
+
+_TOML_SECTION_RE = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
+
+
+def _toml_section_matches(header: str, server_name: str) -> bool:
+    parts = [p.strip().strip('"').strip("'") for p in header.split(".")]
+    return parts == ["mcp_servers", server_name]
+
+
+def sync_mcp_toml(
+    path: Path, server_name: str, entry: dict[str, object]
+) -> str:
+    """Safely merge [mcp_servers.<server_name>] into a TOML config file."""
+    _assert_not_opencode_config(path)
+    target = path.resolve() if path.is_symlink() else path
+    existed = target.is_file()
+    existing_text = target.read_text(encoding="utf-8") if existed else ""
+
+    if existing_text.strip() and tomllib is not None:
+        parsed = tomllib.loads(existing_text)
+        current = (parsed.get("mcp_servers") or {}).get(server_name)
+        if current == entry:
+            return "up-to-date"
+
+    block = _render_toml_mcp_block(server_name, entry)
+    lines = existing_text.splitlines(keepends=True)
+
+    start_idx: int | None = None
+    end_idx: int | None = None
+    for idx, line in enumerate(lines):
+        m = _TOML_SECTION_RE.match(line)
+        if not m:
+            continue
+        if start_idx is None:
+            if _toml_section_matches(m.group(1), server_name):
+                start_idx = idx
+        else:
+            end_idx = idx
+            break
+
+    had_section = start_idx is not None
+    if start_idx is not None:
+        if end_idx is None:
+            end_idx = len(lines)
+        trim_end = end_idx
+        while trim_end > start_idx + 1 and lines[trim_end - 1].strip() == "":
+            trim_end -= 1
+        new_lines = lines[:start_idx] + [block] + lines[trim_end:]
+        new_text = "".join(new_lines)
+        if new_text == existing_text:
+            return "up-to-date"
+    else:
+        if existing_text and not existing_text.endswith("\n"):
+            existing_text += "\n"
+        sep = "\n" if existing_text.strip() else ""
+        new_text = existing_text + sep + block
+
+    if tomllib is not None:
+        tomllib.loads(new_text)
+
+    _atomic_write_text(path, new_text)
+    return "updated" if (existed and had_section) else "created"
+
+
+def run_mcp_sync(
+    harnesses: list[Harness],
+    home: Path,
+    transport: str = "stdio",
+    server_name: str = "opencode",
+) -> list[SyncOutcome]:
+    vals = _mcp_values(home)
+    outcomes: list[SyncOutcome] = []
+    for harness in harnesses:
+        if harness.mcp_config is None:
+            continue
+        try:
+            entry = _mcp_entry_for_harness(harness.key, vals, transport=transport)
+            if harness.mcp_format == "toml":
+                action = sync_mcp_toml(harness.mcp_config, server_name, entry)
+            else:
+                action = sync_mcp_json(harness.mcp_config, server_name, entry)
+            outcomes.append(
+                SyncOutcome(harness.key, f"mcp:{server_name}", action, harness.mcp_config)
+            )
+        except Exception as exc:
+            outcomes.append(
+                SyncOutcome(
+                    harness.key,
+                    f"mcp:{server_name}",
+                    "failed",
+                    harness.mcp_config,
+                    str(exc),
+                )
+            )
+    return outcomes
+
+
+def _select_harnesses_cli(
+    harnesses: list[Harness], raw: str | None
+) -> list[Harness]:
+    if not raw or raw.strip().lower() == "all":
+        return list(harnesses)
+    by_key = {h.key: h for h in harnesses}
+    chosen: list[Harness] = []
+    for item in raw.split(","):
+        key = item.strip().lower()
+        if not key:
+            continue
+        if key not in by_key:
+            valid = ", ".join(by_key.keys())
+            raise ValueError(f"Unknown harness '{key}'. Valid values: {valid}")
+        if by_key[key] not in chosen:
+            chosen.append(by_key[key])
+    return chosen
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "TUI to sync cross-harness skill folders into Claude, Codex, "
-            "and Antigravity skill directories (Linux/macOS/Windows)."
+            "Sync cross-harness skill folders and OpenCode MCP server config "
+            "into Claude Code, Codex, and Antigravity (Linux/macOS/Windows)."
         )
     )
     parser.add_argument(
@@ -799,6 +1280,58 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Override home directory used to resolve harness folders.",
     )
+    parser.add_argument(
+        "--harnesses",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated harness keys to sync non-interactively "
+            "(e.g. 'antigravity,claude,codex' or 'all')."
+        ),
+    )
+    parser.add_argument(
+        "--all",
+        dest="sync_all",
+        action="store_true",
+        help="Sync all supported harnesses non-interactively (no TTY required).",
+    )
+    parser.add_argument(
+        "--sync-mcp",
+        "--mcp-only",
+        dest="mcp_only",
+        action="store_true",
+        help=(
+            "Sync only the OpenCode MCP server config (safely merges 'opencode' "
+            "without overwriting other servers) and exit. No TTY required."
+        ),
+    )
+    parser.add_argument(
+        "--no-mcp",
+        "--skills-only",
+        dest="no_mcp",
+        action="store_true",
+        help="Sync only skill folders; skip MCP config registration.",
+    )
+    parser.add_argument(
+        "--mcp-transport",
+        choices=("stdio", "http"),
+        default="stdio",
+        help=(
+            "MCP transport to register when syncing MCP config: 'stdio' "
+            "(default, durable auto-reconnecting proxy) or 'http'."
+        ),
+    )
+    parser.add_argument(
+        "--print-mcp",
+        "--mcp-config",
+        dest="print_mcp",
+        action="store_true",
+        help=(
+            "Print ready-to-paste MCP server config snippets (Streamable HTTP and "
+            "stdio proxy) for Antigravity, Claude Code, Codex, and Cursor, then exit. "
+            "Does not require a TTY and never writes files."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -806,32 +1339,63 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     source = args.source.expanduser().resolve()
     home = args.home.expanduser().resolve() if args.home else Path.home()
+    if args.print_mcp:
+        return print_mcp_config(home)
     harnesses = harness_targets(home)
     skills = discover_skills(source)
 
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
+    non_interactive = bool(args.mcp_only or args.sync_all or args.harnesses)
+    if non_interactive:
+        try:
+            chosen = _select_harnesses_cli(
+                harnesses, "all" if args.sync_all else args.harnesses
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if not chosen:
+            print("error: no harnesses selected.", file=sys.stderr)
+            return 2
+    else:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            print(
+                "error: this script needs an interactive terminal (TTY) for the TUI "
+                "(or pass --all / --harnesses / --sync-mcp).",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            chosen = run_tui(source, home, harnesses, skills)
+        except KeyboardInterrupt:
+            return 130
+        if not chosen:
+            print("Sync cancelled.")
+            return 0
+
+    do_skills = not args.mcp_only
+    do_mcp = not args.no_mcp
+
+    outcomes: list[SyncOutcome] = []
+    if do_skills:
         print(
-            "error: this script needs an interactive terminal (TTY) for the TUI.",
-            file=sys.stderr,
+            _paint("  Syncing ", S_SUB)
+            + _paint(str(len(skills)), S_PINK)
+            + _paint(" skill(s) to ", S_SUB)
+            + _paint(str(len(chosen)), S_ACCENT)
+            + _paint(" harness folder(s)...", S_SUB)
         )
-        return 2
+        outcomes.extend(run_sync(skills, chosen))
 
-    try:
-        chosen = run_tui(source, home, harnesses, skills)
-    except KeyboardInterrupt:
-        return 130
-    if not chosen:
-        print("Sync cancelled.")
-        return 0
+    if do_mcp:
+        print(
+            _paint("  Syncing ", S_SUB)
+            + _paint(f"MCP ({args.mcp_transport})", S_PINK)
+            + _paint(" to ", S_SUB)
+            + _paint(str(len(chosen)), S_ACCENT)
+            + _paint(" harness config(s)...", S_SUB)
+        )
+        outcomes.extend(run_mcp_sync(chosen, home, transport=args.mcp_transport))
 
-    print(
-        _paint("  Syncing ", S_SUB)
-        + _paint(str(len(skills)), S_PINK)
-        + _paint(" skill(s) to ", S_SUB)
-        + _paint(str(len(chosen)), S_ACCENT)
-        + _paint(" harness folder(s)...", S_SUB)
-    )
-    outcomes = run_sync(skills, chosen)
     failures = 0
     action_styles = {
         "created": (_CHECK, S_GREEN_B),

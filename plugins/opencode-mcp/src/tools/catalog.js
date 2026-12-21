@@ -1,0 +1,191 @@
+// opencode_catalog tool + opencode://catalog resource payload builder.
+
+import { toolResult } from '../wait-engine.js';
+
+const SECTIONS = new Set(['all', 'models', 'agents', 'commands', 'skills', 'mcp']);
+
+function normalizeModel(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  let providerID =
+    raw.providerID ??
+    raw.providerId ??
+    (typeof raw.provider === 'string' ? raw.provider : raw.provider?.id);
+  let id = raw.id ?? raw.modelID ?? raw.modelId;
+  if ((!providerID || !id) && typeof raw.ref === 'string') {
+    const head = raw.ref.split('#')[0];
+    const slash = head.indexOf('/');
+    if (slash > 0) {
+      if (!providerID) providerID = head.slice(0, slash);
+      if (!id) id = head.slice(slash + 1);
+    }
+  }
+  let variants = [];
+  if (Array.isArray(raw.variants)) {
+    variants = raw.variants
+      .map((v) => (typeof v === 'string' ? v : v?.id ?? v?.name))
+      .filter((v) => typeof v === 'string' && v !== '');
+  }
+  let ref = typeof raw.ref === 'string' && raw.ref ? raw.ref : null;
+  if (!ref && providerID && id) {
+    ref = `${providerID}/${id}` + (variants.length ? `#${variants.join(',')}` : '');
+  }
+  if (!ref && !providerID && !id) return null;
+  return {
+    ref: ref ?? null,
+    providerID: providerID ?? null,
+    id: id ?? null,
+    name: typeof raw.name === 'string' ? raw.name : raw.name ?? null,
+    variants,
+  };
+}
+
+function normalizeAgent(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (raw.hidden === true) return null;
+  const id = raw.id ?? raw.name;
+  if (id === undefined || id === null || id === '') return null;
+  return {
+    id: String(id),
+    name: typeof raw.name === 'string' ? raw.name : String(id),
+    mode: raw.mode ?? null,
+    description: typeof raw.description === 'string' ? raw.description : '',
+  };
+}
+
+function normalizeCommand(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'string') return { name: raw, description: '' };
+  if (typeof raw !== 'object') return null;
+  const name = raw.name ?? raw.id;
+  if (name === undefined || name === null || name === '') return null;
+  return {
+    name: String(name),
+    description: typeof raw.description === 'string' ? raw.description : '',
+  };
+}
+
+function normalizeSkill(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'string') return { id: raw, name: raw, description: '' };
+  if (typeof raw !== 'object') return null;
+  const id = raw.id ?? raw.name;
+  if (id === undefined || id === null || id === '') return null;
+  return {
+    id: String(id),
+    name: typeof raw.name === 'string' ? raw.name : String(id),
+    description: typeof raw.description === 'string' ? raw.description : '',
+  };
+}
+
+function normalizeMcp(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'string') return { name: raw, status: 'unknown' };
+  if (typeof raw !== 'object') return { name: String(raw), status: 'unknown' };
+  const name = raw.name ?? raw.id ?? String(raw);
+  let status = raw.status;
+  if (status && typeof status === 'object') status = status.status ?? status.state ?? 'unknown';
+  return {
+    name: String(name),
+    status:
+      status === undefined || status === null || status === ''
+        ? 'unknown'
+        : String(status),
+  };
+}
+
+function matchesQuery(fields, query) {
+  const q = String(query).trim().toLowerCase();
+  if (!q) return true;
+  return fields.some((f) => typeof f === 'string' && f.toLowerCase().includes(q));
+}
+
+export async function getCatalog(args = {}, context = {}) {
+  const bridge = context?.bridge;
+  if (!bridge || typeof bridge.getCatalog !== 'function') {
+    throw new Error('OpenCode bridge is unavailable');
+  }
+  const a = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+
+  let dir;
+  if (a.dir !== undefined && a.dir !== null) {
+    if (typeof a.dir !== 'string' || a.dir.trim() === '') {
+      throw new Error('dir must be a non-empty string');
+    }
+    dir = a.dir;
+  }
+  let section = 'all';
+  if (a.section !== undefined && a.section !== null) {
+    if (typeof a.section !== 'string' || !SECTIONS.has(a.section)) {
+      throw new Error(
+        `section must be one of all, models, agents, commands, skills, mcp (got ${JSON.stringify(a.section)})`,
+      );
+    }
+    section = a.section;
+  }
+  let provider;
+  if (a.provider !== undefined && a.provider !== null) {
+    if (typeof a.provider !== 'string') throw new Error('provider must be a string');
+    provider = a.provider;
+  }
+  let query;
+  if (a.query !== undefined && a.query !== null) {
+    if (typeof a.query !== 'string') throw new Error('query must be a string');
+    query = a.query;
+  }
+
+  const callArgs = { section };
+  if (dir !== undefined) callArgs.dir = dir;
+  if (provider !== undefined) callArgs.provider = provider;
+  if (query !== undefined) callArgs.query = query;
+
+  const rawCatalog = await bridge.getCatalog(callArgs);
+  const catalog = rawCatalog && typeof rawCatalog === 'object' ? rawCatalog : {};
+
+  let models = (Array.isArray(catalog.models) ? catalog.models : [])
+    .map(normalizeModel)
+    .filter(Boolean);
+  let agents = (Array.isArray(catalog.agents) ? catalog.agents : [])
+    .map(normalizeAgent)
+    .filter(Boolean);
+  let commands = (Array.isArray(catalog.commands) ? catalog.commands : [])
+    .map(normalizeCommand)
+    .filter(Boolean);
+  let skills = (Array.isArray(catalog.skills) ? catalog.skills : [])
+    .map(normalizeSkill)
+    .filter(Boolean);
+  let mcp = (Array.isArray(catalog.mcp) ? catalog.mcp : [])
+    .map(normalizeMcp)
+    .filter(Boolean);
+
+  if (provider !== undefined && provider !== '') {
+    models = models.filter((m) => m.providerID === provider);
+  }
+  if (query !== undefined && query.trim() !== '') {
+    models = models.filter((m) => matchesQuery([m.ref, m.providerID, m.id, m.name], query));
+    agents = agents.filter((x) => matchesQuery([x.id, x.name, x.description], query));
+    commands = commands.filter((x) => matchesQuery([x.name, x.description], query));
+    skills = skills.filter((x) => matchesQuery([x.id, x.name, x.description], query));
+    mcp = mcp.filter((x) => matchesQuery([x.name], query));
+  }
+  if (section !== 'all') {
+    if (section !== 'models') models = [];
+    if (section !== 'agents') agents = [];
+    if (section !== 'commands') commands = [];
+    if (section !== 'skills') skills = [];
+    if (section !== 'mcp') mcp = [];
+  }
+
+  return {
+    directory: dir ?? null,
+    models,
+    agents,
+    commands,
+    skills,
+    mcp,
+  };
+}
+
+export default async function catalogTool(args = {}, context = {}) {
+  const payload = await getCatalog(args, context);
+  return toolResult(payload, false);
+}

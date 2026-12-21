@@ -8,14 +8,43 @@
  */
 
 /**
- * Remove fenced code blocks while preserving line boundaries.
+ * Mask backslash-escaped characters so they cannot start mentions or code spans.
+ * Preserves length and line boundaries (escaped newlines are left untouched).
  *
  * @param {string} text
  * @returns {string}
  */
-function stripFencedBlocks(text) {
+function maskEscapes(text) {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\' && i + 1 < text.length) {
+      const next = text[i + 1];
+      if (next !== '\n' && next !== '\r') {
+        out += '  ';
+        i += 2;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * Split fenced code blocks out of the text while preserving line boundaries.
+ * Returns the text outside fences and the text inside fences (fence delimiter
+ * lines blanked in both).
+ *
+ * @param {string} text
+ * @returns {{ outside: string, code: string }}
+ */
+function splitFencedBlocks(text) {
   const lines = text.split('\n');
-  const out = [];
+  const outside = [];
+  const code = [];
   /** @type {{ char: string, len: number } | null} */
   let fence = null;
   for (const rawLine of lines) {
@@ -24,33 +53,43 @@ function stripFencedBlocks(text) {
       const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
       if (close && close[1][0] === fence.char && close[1].length >= fence.len) {
         fence = null;
+        outside.push('');
+        code.push('');
+        continue;
       }
-      out.push('');
+      outside.push('');
+      code.push(rawLine);
       continue;
     }
     const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (open && !(open[1][0] === '`' && open[2].includes('`'))) {
       fence = { char: open[1][0], len: open[1].length };
-      out.push('');
+      outside.push('');
+      code.push('');
       continue;
     }
-    out.push(rawLine);
+    outside.push(rawLine);
+    code.push('');
   }
-  return out.join('\n');
+  return { outside: outside.join('\n'), code: code.join('\n') };
 }
 
 /**
- * Remove inline backtick code spans while preserving line boundaries.
+ * Split inline backtick code spans out of the text while preserving line boundaries.
+ * Returns the text outside spans and the text inside spans.
  *
  * @param {string} text
- * @returns {string}
+ * @returns {{ outside: string, code: string }}
  */
-function stripInlineCode(text) {
-  let out = '';
+function splitInlineCode(text) {
+  let outside = '';
+  let code = '';
   let i = 0;
   while (i < text.length) {
     if (text[i] !== '`') {
-      out += text[i];
+      const ch = text[i];
+      outside += ch;
+      code += ch === '\n' ? '\n' : ' ';
       i += 1;
       continue;
     }
@@ -73,33 +112,27 @@ function stripInlineCode(text) {
       }
     }
     if (closeStart === -1) {
-      out += text.slice(i, runEnd);
+      const literal = text.slice(i, runEnd);
+      outside += literal;
+      code += literal.replace(/[^\n]/g, ' ');
       i = runEnd;
       continue;
     }
     const span = text.slice(i, closeStart + runLength);
-    out += span.replace(/[^\n]/g, ' ');
+    outside += span.replace(/[^\n]/g, ' ');
+    code += span;
     i = closeStart + runLength;
   }
-  return out;
+  return { outside, code };
 }
 
 /**
- * Parse mentions from post/message text.
+ * Scan already-cleaned text for mentions.
  *
- * Ignores fenced code blocks and inline backtick spans, matches `@` only at a
- * word start, is case-insensitive, and preserves full member names (so `@dev`
- * and `@dev-1` stay distinct). `@all` sets `all`; `@#channel` ignores `main`.
- *
- * @param {string} text
+ * @param {string} cleaned
  * @returns {ParsedMentions}
  */
-export function parseMentions(text) {
-  if (typeof text !== 'string' || text.length === 0) {
-    return { names: [], channels: [], all: false };
-  }
-
-  const cleaned = stripInlineCode(stripFencedBlocks(text));
+function scanMentions(cleaned) {
   const names = new Set();
   const channels = new Set();
   let all = false;
@@ -121,4 +154,53 @@ export function parseMentions(text) {
   }
 
   return { names: [...names], channels: [...channels], all };
+}
+
+function mergeParsed(a, b) {
+  return {
+    names: [...new Set([...a.names, ...b.names])],
+    channels: [...new Set([...a.channels, ...b.channels])],
+    all: a.all || b.all,
+  };
+}
+
+/**
+ * Parse mentions from post/message text.
+ *
+ * Ignores fenced code blocks and inline backtick spans, honors backslash escapes
+ * (`\@name` and escaped backticks are literal), matches `@` only at a word
+ * start, is case-insensitive, and preserves full member names (so `@dev` and
+ * `@dev-1` stay distinct). `@all` sets `all`; `@#channel` ignores `main`.
+ *
+ * @param {string} text
+ * @returns {ParsedMentions}
+ */
+export function parseMentions(text) {
+  if (typeof text !== 'string' || text.length === 0) {
+    return { names: [], channels: [], all: false };
+  }
+
+  const masked = maskEscapes(text);
+  const fenced = splitFencedBlocks(masked);
+  const inline = splitInlineCode(fenced.outside);
+  return scanMentions(inline.outside);
+}
+
+/**
+ * Parse mentions that appear inside fenced code blocks or inline backtick spans.
+ * These mentions are ignored for wake purposes; callers use this to warn authors
+ * who accidentally wrapped a real mention in code formatting.
+ *
+ * @param {string} text
+ * @returns {ParsedMentions}
+ */
+export function parseCodeMentions(text) {
+  if (typeof text !== 'string' || text.length === 0) {
+    return { names: [], channels: [], all: false };
+  }
+
+  const masked = maskEscapes(text);
+  const fenced = splitFencedBlocks(masked);
+  const inline = splitInlineCode(fenced.outside);
+  return mergeParsed(scanMentions(fenced.code), scanMentions(inline.code));
 }

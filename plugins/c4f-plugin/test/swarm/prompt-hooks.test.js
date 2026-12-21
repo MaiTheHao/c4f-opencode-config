@@ -49,6 +49,7 @@ test('systemPromptReportsToAssigner', () => {
   assert.match(owner, /Owner:/);
   assert.match(owner, /Keep \[done\] peers alive/);
   assert.match(owner, /You do not call swarm_wait/);
+  assert.doesNotMatch(owner, /End your turn or call swarm_wait/);
   assert.match(owner, /Report to the user with a synthesis citing board #seq/);
   assert.doesNotMatch(owner, /^Peer:/m);
 

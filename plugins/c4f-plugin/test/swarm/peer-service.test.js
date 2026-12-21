@@ -451,12 +451,29 @@ test('closeGuardAndOwnerOnly', async (t) => {
   assert.equal(closed.state, 'closed');
 });
 
+test('postWarnsAboutMentionsHiddenInBackticks', async (t) => {
+  const { backend, service, space } = await setup(t);
+  seedPeer(backend, space, 'peer1', 'coordinator');
+
+  const posted = await service.postMessage(space, 'coordinator', {
+    text: 'Follow-up `@peer1` and\n```\n@peer1\n```',
+  });
+  assert.deepEqual(posted.warnings, [{ mention: 'peer1', reason: 'in-code' }]);
+
+  const plain = await service.postMessage(space, 'coordinator', {
+    text: 'Plain @peer1 and `@peer1`',
+  });
+  assert.deepEqual(plain.warnings, []);
+});
+
 test('swarmWaitOwnerDeniedPeerAllowed', async (t) => {
   const { backend, service, space } = await setup(t);
   seedPeer(backend, space, 'peer1', 'coordinator');
   await assert.rejects(
     () => service.swarmWait(space, 'coordinator', { since: 0 }),
-    (err) => err.code === 'FORBIDDEN' && /Answer the user directly/.test(err.message),
+    (err) => err.code === 'FORBIDDEN'
+      && /Answer the user directly/.test(err.message)
+      && /not parked on the board/.test(err.message),
   );
   const parked = await service.swarmWait(space, 'peer1', { since: 0 });
   assert.equal(parked.parked, true);
