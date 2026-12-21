@@ -1,11 +1,11 @@
 ---
 name: c4f-update
-description: "Bootstrap and update the two C4F config repos: ~/.config/opencode (c4f-opencode-config) and ~/.agents/skills (c4f-agent-skills). Use to install or configure OpenCode, update or sync either repo, check whether it is behind, unblock an update, or explain changes after a pull."
+description: "Bootstrap and update the two C4F config repos: ~/.config/opencode (c4f-opencode-config) and ~/.agents/skills (c4f-agent-skills), plus approval-gated cross-harness sync into Claude Code, Codex, and Antigravity. Use to install or configure OpenCode, update or sync either repo, sync cross-harness skills or the opencode MCP config, check whether it is behind, unblock an update, or explain changes after a pull."
 ---
 
 # c4f-update
 
-Two commands, one script. `install` is idempotent: it is both the first-run bootstrap and the everyday update, so the same command works on an empty machine, a half-installed one and a healthy one.
+Three commands, one script. `install` is idempotent: it is both the first-run bootstrap and the everyday update, so the same command works on an empty machine, a half-installed one and a healthy one. `cross` is the approval-gated cross-harness branch.
 
 **Bootstrap check.** The script ships inside the config repo. When `~/.config/opencode/skills/c4f-update/scripts/c4f_update.py` is missing, clone first — `git clone https://github.com/MaiTheHao/c4f-opencode-config.git ~/.config/opencode` — then run the command below.
 
@@ -18,6 +18,21 @@ Two commands, one script. `install` is idempotent: it is both the first-run boot
 
 `--repo PATH` (repeatable, global) targets another clone and skips the expected-origin/branch checks.
 
+## Cross-harness branch (approval required)
+
+`~/.config/opencode/cross-harness/` ships the `opencode` MCP skill and `sync.py`. `c4f_update.py cross` mirrors those skill folders and merges the `opencode` MCP entry into external harnesses:
+
+| Harness (`--harnesses` key) | Skills directory | MCP config |
+|---|---|---|
+| Claude Code (`claude`) | `~/.claude/skills/` | `~/.claude.json` |
+| Codex (`codex`) | `~/.codex/skills/` | `~/.codex/config.toml` |
+| Antigravity (`antigravity`) | `~/.gemini/config/skills/` | `~/.gemini/config/mcp_config.json` |
+
+Env overrides `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `ANTIGRAVITY_CONFIG_DIR` are honored. Default selection is the harness folders that exist on this machine (`--harnesses all` or a comma list overrides).
+
+- **Approval gate:** run `cross` only after the user explicitly approves it in the conversation and names which harnesses to sync. `install` never writes harness files; it only prints a `cross ...` hint when at least one harness is detected. If the user declines, skip and do not ask again this session.
+- **What it writes:** copies `cross-harness/<skill>/` into each selected harness skills folder and safely merges `opencode` into that harness's MCP config (`mcpServers.opencode`, stdio proxy by default); other MCP servers/comments are preserved, and `opencode.jsonc` is never modified. `--no-mcp` syncs skills only; `--mcp-only` syncs MCP config only; `--mcp-transport stdio|http` picks the transport.
+
 ## What install does, per repo
 
 | Step | Behaviour |
@@ -27,6 +42,7 @@ Two commands, one script. `install` is idempotent: it is both the first-run boot
 | Path is not a git repo and not empty | **Refuse.** Nothing is moved, renamed or deleted; print the one manual step |
 | Deps | `npm install` when `package.json` exists and either `node_modules` is missing or `package.json`/`package-lock.json` changed since the last install (fingerprint stamped in `node_modules/.c4f-deps.json`); `--no-deps` skips |
 | Config | Create `opencode.jsonc` (`$schema`, `experimental.subagent_depth: 2`) **only when absent**; an existing file is never rewritten (`--no-config` skips) |
+| Cross-harness | Print `cross available ...` (detected harnesses) or `no external harness folder found` for `main`; never writes harness folders/configs without approval |
 | Advisory cache | Drop the entries of the repos this run cloned or pulled from `$XDG_CACHE_HOME/opencode/c4f-update-state.json`, so the next session is not told they are behind |
 
 Repos are handled independently: a blocked `main` does not stop `skills` from being installed.
@@ -42,15 +58,18 @@ Priority when two rules disagree: this Contract > an explicit user request > the
 | `git reset --hard`, `git checkout -- .`, `git clean`, blind `git stash --include-untracked`, wholesale `--ours`/`--theirs` | Discards user work the script cannot restore |
 | Overwriting `opencode.jsonc`, `cli.json`, `service.json`, `local/`, deleting `node_modules`, tracked `plugins/model-insights/*.json` | Runtime state and credentials, not repo content |
 | Editing agent, skill or plugin files during an install/update | Upstream content is reported as drift, not repaired |
+| Writing into harness folders/configs (`~/.claude`, `~/.codex`, `~/.gemini/config`, or env overrides) without explicit user approval | Cross-harness sync is opt-in per run via `cross` |
 
 - **Fast-forward only.** Dirty, diverged, untracked-clash and in-progress states are user decisions: `references/manual-update.md`.
 - The script never stages, commits or pushes; do not add it. Preserving local commits is the manual flow.
+- `cross` is the only command that writes outside the two repos, and only after approval; it delegates to `cross-harness/sync.py` (atomic writes, safe MCP merge).
 
 ## Workflow
 
 1. **Install** — `python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py install`. Add `--only main` or `--only skills` when the user asks for one repo. On a machine with no clone this must be the first command.
-2. **Read the output before reporting.** Each repo prints one block: `clone` / `update` / `state`, then `deps`, `config`, `local`. Report a run as successful only when its exit code is `0`; anything else is a verdict to report, never to smooth over.
-3. **Report and stop.** Do not re-run `status` afterwards: `install` already printed the resulting state.
+2. **Read the output before reporting.** Each repo prints one block: `clone` / `update` / `state`, then `deps`, `config`, `local`, and `main` may print `cross`. Report a run as successful only when its exit code is `0`; anything else is a verdict to report, never to smooth over.
+3. **Cross-harness (only with approval).** When `install` exits `0` and the `main` block printed `cross      available for ...`, proactively ask the user once whether to sync cross-harness to the named harnesses (mention that it copies the `opencode` skill and merges the `opencode` MCP entry into their configs). If they approve, run `python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py cross` — add `--harnesses <subset>` if they chose specific harnesses, or `--no-mcp` / `--mcp-only` if requested. If they decline, skip; never run `cross` unapproved.
+4. **Report and stop.** Do not re-run `status` afterwards: `install` already printed the resulting state.
 
 Use `status` only when the user asks a read-only question ("am I behind?"). Report like this:
 
@@ -60,8 +79,11 @@ Use `status` only when the user asks a read-only question ("am I behind?"). Repo
 | `~/.config/opencode` | cloned → `18d1ef8` | clean, deps installed, `opencode.jsonc` created |
 | `~/.agents/skills` | updated `a0cfee8` → `fe110c0` (4 commits) | clean |
 
+Cross-harness: not synced (approval not requested).
 Local-only: `cli.json` / `service.json` are credentials, created by the OpenCode CLI.
 ```
+
+When the user approved `cross`, add its result line, e.g. `Cross-harness: synced opencode skill + MCP (stdio) → Claude Code, Codex` (or the exact failure/verdict when `cross` exits non-zero).
 
 A blocked or fatal repo gets its verdict and one next move, never a success table:
 
@@ -89,6 +111,7 @@ A blocked or fatal repo gets its verdict and one next move, never a success tabl
 | Command | Flags |
 |---|---|
 | `install` | `--only both\|main\|skills` (default `both`), `--no-deps`, `--no-config` |
+| `cross` | `--harnesses all\|claude,codex,antigravity` (default: detected), `--no-mcp`, `--mcp-only`, `--mcp-transport stdio\|http` |
 | `status` | `--json` (machine-readable), `--no-fetch` (offline) |
 
 `--repo PATH` is global: place it before the command (`… --repo /path/to/clone install`).
@@ -98,4 +121,4 @@ A blocked or fatal repo gets its verdict and one next move, never a success tabl
 - The first `install` on a fresh clone runs `npm install`; give the tool call a generous timeout (5-10 minutes) instead of killing it. Later runs re-run `npm install` only when `package.json`/`package-lock.json` changed since the last successful install, and skip it otherwise. Re-running `install` skips what is already done, so after a timeout simply run it again.
 - Windows: run the same `python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py …` commands in PowerShell. There is no separate PowerShell wrapper.
 
-**Final reminder:** fast-forward only — never `reset --hard`, `checkout -- .` or `clean` in these repos; report the drift, do not repair it.
+**Final reminder:** fast-forward only — never `reset --hard`, `checkout -- .` or `clean` in these repos; report the drift, do not repair it. Run `cross` only after explicit user approval.

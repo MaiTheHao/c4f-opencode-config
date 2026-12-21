@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Version-check and fast-forward update for the C4F repos.
+"""Version-check and fast-forward update for the C4F repos, plus approval-gated
+cross-harness sync.
 
-Two commands:
+Three commands:
     status   read-only preflight + divergence + verdict (replaces 4-6 hand-written git calls)
     install  clone what is missing, fast-forward what is behind, install deps when
              node_modules is missing or package.json/lockfile changed, seed config
+    cross    mirror cross-harness/ skills and merge the opencode MCP entry into
+             Claude Code, Codex and Antigravity (only after the user approves)
 
 The script never stashes, resets, cleans, checks out, or resolves conflicts. Anything
 beyond a clean fast-forward is manual on purpose; see references/manual-update.md.
@@ -524,6 +527,123 @@ def _ensure_config(repo: Path, enabled: bool) -> tuple[str, int]:
     return "created opencode.jsonc (subagent_depth 2)", EXIT_OK
 
 
+# --------------------------------------------------------------------------- cross-harness
+
+
+@dataclass(frozen=True)
+class HarnessInfo:
+    key: str
+    label: str
+    present: bool
+
+
+def _harnesses(home: Path | None = None) -> list[HarnessInfo]:
+    """Mirror cross-harness/sync.py harness discovery (env overrides + defaults)."""
+    home = home or Path.home()
+
+    claude_env = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    claude_root = Path(claude_env).expanduser() if claude_env else home / ".claude"
+    claude_mcp = claude_root / ".claude.json" if claude_env else home / ".claude.json"
+
+    codex_env = os.environ.get("CODEX_HOME", "").strip()
+    codex_root = Path(codex_env).expanduser() if codex_env else home / ".codex"
+
+    antigravity_env = os.environ.get("ANTIGRAVITY_CONFIG_DIR", "").strip()
+    antigravity_root = Path(antigravity_env).expanduser() if antigravity_env else home / ".gemini" / "config"
+
+    return [
+        HarnessInfo("claude", "Claude Code", claude_root.is_dir() or claude_mcp.exists()),
+        HarnessInfo("codex", "Codex", codex_root.is_dir()),
+        HarnessInfo("antigravity", "Antigravity", antigravity_root.is_dir()),
+    ]
+
+
+def _cross_script_in(root: Path) -> Path | None:
+    candidate = root / "cross-harness" / "sync.py"
+    return candidate if candidate.is_file() else None
+
+
+def find_cross_script(targets: list[Target]) -> Path | None:
+    roots: list[Path] = [t.path for t in targets if t.role == "main"]
+    roots += [t.path for t in targets]
+    try:
+        roots.append(Path(__file__).resolve().parents[3])
+    except IndexError:
+        pass
+    roots.append(default_targets()[0].path)
+    seen: set[str] = set()
+    for root in roots:
+        try:
+            key = str(root.resolve())
+        except OSError:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        script = _cross_script_in(root)
+        if script is not None:
+            return script
+    return None
+
+
+def _cross_hint(repo: Path) -> list[str]:
+    if _cross_script_in(repo) is None:
+        return []
+    present = [h for h in _harnesses() if h.present]
+    if not present:
+        return ["  cross      no external harness folder found (Claude Code, Codex, Antigravity)"]
+    labels = ", ".join(h.label for h in present)
+    return [f"  cross      available for {labels} — ask user for approval, then: c4f_update.py cross"]
+
+
+def cmd_cross(targets: list[Target], harnesses: str | None, mcp_only: bool, no_mcp: bool,
+              transport: str) -> int:
+    script = find_cross_script(targets)
+    if script is None:
+        print("cross-harness  blocked")
+        print("  script     cross-harness/sync.py not found — run `c4f_update.py install` first")
+        print(f"\nSUMMARY  cross-harness=fatal  (exit {EXIT_FATAL})")
+        return EXIT_FATAL
+
+    if harnesses:
+        spec = harnesses
+    else:
+        chosen = [h.key for h in _harnesses() if h.present]
+        if not chosen:
+            print("cross-harness  skipped")
+            print("  harnesses  none detected (Claude Code, Codex, Antigravity) — "
+                  "pass --harnesses all|claude,codex,antigravity")
+            print(f"\nSUMMARY  cross-harness=ok  (exit {EXIT_OK})")
+            return EXIT_OK
+        spec = ",".join(chosen)
+
+    try:
+        rel = script.parent.relative_to(Path.home())
+        label = f"~/{rel.as_posix()}"
+    except ValueError:
+        label = str(script.parent)
+    print(f"cross-harness  {label}", flush=True)
+
+    command = [sys.executable, str(script), "--source", str(script.parent), "--harnesses", spec]
+    if mcp_only:
+        command.append("--mcp-only")
+    elif no_mcp:
+        command.append("--no-mcp")
+    command += ["--mcp-transport", transport]
+
+    try:
+        proc = subprocess.run(command)
+    except OSError as exc:
+        print(f"  sync       FAILED: {exc}")
+        print(f"\nSUMMARY  cross-harness=fatal  (exit {EXIT_FATAL})")
+        return EXIT_FATAL
+
+    code = EXIT_OK if proc.returncode == 0 else EXIT_MANUAL
+    state = "ok" if code == EXIT_OK else "action"
+    print(f"\nSUMMARY  cross-harness={state}  (exit {code})")
+    return code
+
+
 STATE_VERSION = 1
 
 
@@ -635,6 +755,7 @@ def _install_one(target: Target, deps: bool, config: bool,
         missing = [n for n in ("cli.json", "service.json") if not (target.path / n).exists()]
         if missing:
             lines.append(f"  local      {', '.join(missing)} absent — credentials, created by the OpenCode CLI, never from git")
+        lines.extend(_cross_hint(target.path))
     return code, lines
 
 
@@ -689,6 +810,17 @@ def main(argv: list[str]) -> int:
     install.add_argument("--no-deps", action="store_true", help="skip npm install")
     install.add_argument("--no-config", action="store_true", help="do not seed opencode.jsonc")
 
+    cross = sub.add_parser("cross", help="sync cross-harness skills + opencode MCP config into "
+                                         "Claude Code, Codex and Antigravity (user approval required)")
+    cross.add_argument("--harnesses", metavar="SPEC", default=None,
+                       help="comma-separated claude,codex,antigravity or all "
+                            "(default: detected harness folders)")
+    cross_mode = cross.add_mutually_exclusive_group()
+    cross_mode.add_argument("--no-mcp", action="store_true", help="sync only skill folders")
+    cross_mode.add_argument("--mcp-only", action="store_true", help="sync only the MCP config")
+    cross.add_argument("--mcp-transport", choices=("stdio", "http"), default="stdio",
+                       help="MCP transport to register (default: stdio proxy)")
+
     args = parser.parse_args(argv)
     if args.repo and getattr(args, "only", "both") != "both":
         parser.error("--only applies to the two known repos; do not combine it with --repo")
@@ -699,6 +831,8 @@ def main(argv: list[str]) -> int:
 
     if args.command == "status":
         return cmd_status(targets, args.json, not args.no_fetch)
+    if args.command == "cross":
+        return cmd_cross(targets, args.harnesses, args.mcp_only, args.no_mcp, args.mcp_transport)
     return cmd_install(targets, not args.no_deps, not args.no_config)
 
 
