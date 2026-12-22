@@ -27,8 +27,12 @@ Harness ──Streamable HTTP──▶ 127.0.0.1:<port>/mcp  (OpenCode plugin)
 | `src/mcp-protocol.js` | MCP JSON-RPC methods, tools, `opencode://catalog` resource. |
 | `src/http-server.js` | `127.0.0.1` HTTP listener, `POST`/`GET`/`DELETE /mcp`, SSE, `/health`. |
 | `src/singleton.js` | Process-global ref-counted singleton across plugin locations. |
-| `src/wait-engine.js` | Event-driven bounded wait with `notifications/progress`. |
-| `src/tools/*.js` | The 6 MCP tools + `opencode://catalog` reader. |
+| `src/wait-engine.js` | Event-driven bounded wait with `notifications/progress`, progress snapshots, and limit enforcement. |
+| `src/permission-guard.js` | Readonly profile, tool/path/command allowlists, static session rules + runtime evaluator. |
+| `src/session-telemetry.js` | Session registry, elapsed/tool/token telemetry, approved-permission audit log. |
+| `src/output-formatter.js` | `outputFormat` / `maxTextChars` formatting with bounded summaries. |
+| `src/quota-handler.js` | Quota/rate-limit classification, hints, and fallback model parsing. |
+| `src/tools/*.js` | The 6 MCP tools + `opencode://catalog` reader; `tools/shared.js` holds shared enrichment/validation helpers. |
 | `bin/mcp-stdio.js` | Zero-dependency Node stdio ↔ Streamable HTTP proxy. |
 | `test/*.test.js` | `node:test` unit/integration/security/stdio/live tests. |
 
@@ -36,7 +40,14 @@ Harness ──Streamable HTTP──▶ 127.0.0.1:<port>/mcp  (OpenCode plugin)
 
 - Resource `opencode://catalog` (`application/json`): live models, agents, commands, skills, MCP servers.
 - Tools: `opencode_catalog`, `opencode_run`, `opencode_send`, `opencode_command`, `opencode_session`, `opencode_batch`.
-- Waiting tools accept `waitSeconds` (default `45`, max `300`, `0` = fire-and-return) and emit `notifications/progress` when a `progressToken` is supplied. On timeout they return `{ status: "running", sessionID, elapsedMs, pendingPermissions, hint }` instead of throwing.
+- Waiting tools accept `waitSeconds` (default `45`, max `300`, `0` = fire-and-return) and emit `notifications/progress` when a `progressToken` is supplied. On timeout they return `{ status: "running", sessionID, elapsedMs, pendingPermissions, hint, progressSnapshot }` instead of throwing.
+- `opencode_session(action="wait")` accepts `sessionIDs[]` for batch waits and `returnOnFirstDone` to resolve on the first settled session.
+- `opencode_catalog` defaults to a compact projection (`id`/`ref` plus `speedTier`, `latencyHint`, `recommendedFor`); pass `verbose: true` or `format: "full"` for names, modes, and variants. Metadata comes from the upstream catalog when present, otherwise is derived heuristically from the model id/name.
+- **Permission guard** (all session-creating tools): `readOnly` / `permissionProfile: "readonly"`, `allowedTools[]`, `allowedWritePaths[]`, `commandAllowlist[]` (regex). Readonly/tool/path constraints are injected as static session permission rules and also evaluated on runtime permission requests; the guard is stored with the session so later `opencode_session(action="wait")` calls inherit it.
+- **Run limits**: `maxRunSeconds`, `idleTimeoutSeconds`, `maxSteps` on run/send/command/session-wait/batch (per-job overrides in batch). Limits are stored with the session, count from session start/last activity across repeated waits, and `maxRunSeconds` keeps a background timer that interrupts the session even after a short `waitSeconds` returns. Hitting a limit interrupts the session and returns partial text/tool data.
+- **Telemetry**: settled results include `totalElapsedMs` (frozen at settle, including `error`), `toolCallCount`, `tokenUsage`, `changedFiles[]`, and `approvedPermissions[]`; `interrupt` returns `partialText`, `completedTools`, and `changedFiles`. `progressSnapshot` includes `lastCommandSnippet` (masked) alongside tool summaries.
+- **Output formatting**: `outputFormat: "compact" | "full"` and `maxTextChars` on run/send/command/batch and all `opencode_session` responses (including messages and interrupt).
+- **Quota fallback**: `fallbackModels[]` retries transparently on quota/rate-limit errors and reports `fallbackUsed` / `fallbackAttempts`.
 
 ## Configuration
 

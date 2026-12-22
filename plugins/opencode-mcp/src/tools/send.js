@@ -4,57 +4,26 @@ import {
   buildAgentAttachments,
   buildFileAttachments,
   buildSkillAttachments,
-  clampWaitSeconds,
   toolResult,
   waitForSessions,
 } from '../wait-engine.js';
+import { parseOutputOptions, applyOutputFormatting } from '../output-formatter.js';
+import { getApprovedPermissions } from '../session-telemetry.js';
+import { classifyQuotaError } from '../quota-handler.js';
+import {
+  buildQuotaFailurePayload,
+  buildSessionEnrichment,
+  copyExtraFields,
+  parseBool,
+  parseLimitOptions,
+  parseList,
+  parsePolicy,
+  parseWaitSeconds,
+  requireNonEmptyString,
+  sessionDir,
+} from './shared.js';
 
-const POLICIES = new Set(['ask', 'once', 'always', 'reject']);
 const DELIVERIES = new Set(['steer', 'queue']);
-
-function requireNonEmptyString(value, name) {
-  if (typeof value !== 'string' || value.trim() === '') {
-    throw new Error(`${name} is required and must be a non-empty string`);
-  }
-  return value;
-}
-
-function parseBool(value, name, fallback = undefined) {
-  if (value === undefined) return fallback;
-  if (typeof value !== 'boolean') throw new Error(`${name} must be a boolean`);
-  return value;
-}
-
-function parseList(value, name) {
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value)) throw new Error(`${name} must be an array`);
-  return value;
-}
-
-function parseWaitSeconds(value, context) {
-  if (value === undefined) {
-    const fallback = context?.config?.defaultWaitSeconds;
-    return clampWaitSeconds(fallback, 45);
-  }
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new Error('waitSeconds must be a number');
-  }
-  return clampWaitSeconds(value, 45);
-}
-
-function parsePolicy(value) {
-  if (value === undefined || value === null) return 'ask';
-  if (typeof value !== 'string') {
-    throw new Error('permissionPolicy must be one of ask, once, always, reject');
-  }
-  const v = value.trim().toLowerCase();
-  if (!POLICIES.has(v)) {
-    throw new Error(
-      `permissionPolicy must be one of ask, once, always, reject (got ${JSON.stringify(value)})`,
-    );
-  }
-  return v;
-}
 
 export function parseDelivery(value) {
   if (value === undefined || value === null || value === '') return undefined;
@@ -100,6 +69,8 @@ export default async function sendTool(args = {}, context = {}) {
   const resume = parseBool(a.resume, 'resume', undefined);
   const waitSeconds = parseWaitSeconds(a.waitSeconds, context);
   const permissionPolicy = parsePolicy(a.permissionPolicy);
+  const limits = parseLimitOptions(a);
+  const outputOptions = parseOutputOptions(a);
 
   const baseline = await computeBaseline(bridge, sessionID);
 
@@ -110,7 +81,20 @@ export default async function sendTool(args = {}, context = {}) {
   if (delivery !== undefined) promptPayload.delivery = delivery;
   if (resume !== undefined) promptPayload.resume = resume;
 
-  const item = await bridge.promptSession(sessionID, promptPayload);
+  let item;
+  try {
+    item = await bridge.promptSession(sessionID, promptPayload);
+  } catch (err) {
+    const info = classifyQuotaError(err);
+    if (info.isQuotaError) {
+      const payload = buildQuotaFailurePayload(info, {
+        sessionID,
+        approvedPermissions: getApprovedPermissions(sessionID),
+      });
+      return toolResult(applyOutputFormatting(payload, outputOptions), true);
+    }
+    throw err;
+  }
   const itemCreated = item?.time?.created;
   const since =
     itemCreated !== undefined && itemCreated !== null ? itemCreated : baseline;
@@ -121,14 +105,27 @@ export default async function sendTool(args = {}, context = {}) {
     sinceBySession: { [sessionID]: since },
     waitSeconds,
     permissionPolicy,
+    limits,
     onProgress: context?.onProgress,
     signal: context?.signal,
+  });
+
+  const enrichment = await buildSessionEnrichment(bridge, sessionID, {
+    dir: sessionDir(sessionID),
+    fallbackElapsedMs: result.elapsedMs ?? 0,
+    status: result.status,
+    approvedPermissions: result.approvedPermissions,
   });
 
   const payload = {
     sessionID,
     status: result.status,
     elapsedMs: result.elapsedMs ?? 0,
+    totalElapsedMs: enrichment.totalElapsedMs,
+    toolCallCount: enrichment.toolCallCount,
+    tokenUsage: enrichment.tokenUsage,
+    changedFiles: enrichment.changedFiles,
+    approvedPermissions: enrichment.approvedPermissions,
     text: result.text ?? '',
     lastMessageID: result.lastMessageID ?? null,
     pendingPermissions: Array.isArray(result.pendingPermissions)
@@ -139,8 +136,12 @@ export default async function sendTool(args = {}, context = {}) {
     lastActivity: result.lastActivity ?? null,
   };
   if (result.outcome !== undefined) payload.outcome = result.outcome;
+  copyExtraFields(payload, result);
   if (delivery !== undefined) payload.delivery = delivery;
   if (resume !== undefined) payload.resume = resume;
 
-  return toolResult(payload, result.status === 'error');
+  return toolResult(
+    applyOutputFormatting(payload, outputOptions),
+    result.status === 'error',
+  );
 }

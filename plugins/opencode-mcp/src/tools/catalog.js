@@ -3,6 +3,17 @@
 import { toolResult } from '../wait-engine.js';
 
 const SECTIONS = new Set(['all', 'models', 'agents', 'commands', 'skills', 'mcp']);
+const FORMATS = new Set(['compact', 'full']);
+
+export function oneLine(text, maxChars = 120) {
+  const collapsed = String(text ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (maxChars <= 0) return '';
+  if (collapsed.length <= maxChars) return collapsed;
+  if (maxChars === 1) return '…';
+  return collapsed.slice(0, maxChars - 1).trimEnd() + '…';
+}
 
 function normalizeModel(raw) {
   if (!raw || typeof raw !== 'object') return null;
@@ -30,13 +41,45 @@ function normalizeModel(raw) {
     ref = `${providerID}/${id}` + (variants.length ? `#${variants.join(',')}` : '');
   }
   if (!ref && !providerID && !id) return null;
-  return {
+  const name = typeof raw.name === 'string' ? raw.name : raw.name ?? null;
+  const model = {
     ref: ref ?? null,
     providerID: providerID ?? null,
     id: id ?? null,
-    name: typeof raw.name === 'string' ? raw.name : raw.name ?? null,
+    name,
     variants,
   };
+  return { ...model, ...deriveModelHints(raw, model) };
+}
+
+const FAST_MODEL_RE = /(flash|lightning|mini|nano|haiku|small|turbo|instant|fast)/i;
+const SLOW_MODEL_RE = /(opus|pro\b|max|ultra|reasoning|thinking|o1|o3|r1|super)/i;
+
+function deriveModelHints(raw, model) {
+  const label = `${model.id ?? ''} ${model.name ?? ''}`;
+  const fast = FAST_MODEL_RE.test(label);
+  const slow = SLOW_MODEL_RE.test(label);
+  const derivedTier = fast && !slow ? 'fast' : slow && !fast ? 'slow' : 'balanced';
+  const speedTier =
+    typeof raw.speedTier === 'string' && raw.speedTier.trim()
+      ? raw.speedTier.trim()
+      : derivedTier;
+  const latencyHint =
+    typeof raw.latencyHint === 'string' && raw.latencyHint.trim()
+      ? raw.latencyHint.trim()
+      : speedTier === 'fast'
+        ? 'low'
+        : speedTier === 'slow'
+          ? 'high'
+          : 'medium';
+  const recommendedFor = Array.isArray(raw.recommendedFor)
+    ? raw.recommendedFor.filter((v) => typeof v === 'string' && v.trim() !== '')
+    : speedTier === 'fast'
+      ? ['ops', 'code', 'docs']
+      : speedTier === 'slow'
+        ? ['review', 'architecture', 'planning']
+        : ['code', 'review'];
+  return { speedTier, latencyHint, recommendedFor };
 }
 
 function normalizeAgent(raw) {
@@ -132,6 +175,23 @@ export async function getCatalog(args = {}, context = {}) {
     if (typeof a.query !== 'string') throw new Error('query must be a string');
     query = a.query;
   }
+  let format = 'compact';
+  if (a.format !== undefined && a.format !== null) {
+    if (typeof a.format !== 'string' || !FORMATS.has(a.format)) {
+      throw new Error(
+        `format must be one of compact, full (got ${JSON.stringify(a.format)})`,
+      );
+    }
+    format = a.format;
+  }
+  let verbose = false;
+  if (a.verbose !== undefined && a.verbose !== null) {
+    if (typeof a.verbose !== 'boolean') {
+      throw new Error(`verbose must be a boolean (got ${JSON.stringify(a.verbose)})`);
+    }
+    verbose = a.verbose;
+  }
+  const effectiveFormat = verbose ? 'full' : format;
 
   const callArgs = { section };
   if (dir !== undefined) callArgs.dir = dir;
@@ -175,8 +235,59 @@ export async function getCatalog(args = {}, context = {}) {
     if (section !== 'mcp') mcp = [];
   }
 
+  if (effectiveFormat === 'compact') {
+    models = models.map((m) => ({
+      id: m.id,
+      ref: m.ref,
+      speedTier: m.speedTier,
+      latencyHint: m.latencyHint,
+      recommendedFor: [...m.recommendedFor],
+    }));
+    agents = agents.map((x) => ({
+      id: x.id,
+      description: oneLine(x.description, 120),
+    }));
+    commands = commands.map((x) => ({
+      name: x.name,
+      description: oneLine(x.description, 120),
+    }));
+    skills = skills.map((x) => ({
+      id: x.id,
+      description: oneLine(x.description, 120),
+    }));
+    mcp = mcp.map((x) => ({ name: x.name, status: x.status }));
+  } else {
+    models = models.map((m) => ({
+      ref: m.ref,
+      providerID: m.providerID,
+      id: m.id,
+      name: m.name,
+      variants: [...m.variants],
+      speedTier: m.speedTier,
+      latencyHint: m.latencyHint,
+      recommendedFor: [...m.recommendedFor],
+    }));
+    agents = agents.map((x) => ({
+      id: x.id,
+      name: x.name,
+      mode: x.mode,
+      description: x.description,
+    }));
+    commands = commands.map((x) => ({
+      name: x.name,
+      description: x.description,
+    }));
+    skills = skills.map((x) => ({
+      id: x.id,
+      name: x.name,
+      description: x.description,
+    }));
+    mcp = mcp.map((x) => ({ name: x.name, status: x.status }));
+  }
+
   return {
     directory: dir ?? null,
+    format: effectiveFormat,
     models,
     agents,
     commands,

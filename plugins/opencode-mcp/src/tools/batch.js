@@ -5,57 +5,65 @@ import {
   buildAgentAttachments,
   buildFileAttachments,
   buildSkillAttachments,
-  clampWaitSeconds,
   formatModel,
   parseModel,
   toolResult,
   waitForSessions,
 } from '../wait-engine.js';
+import {
+  buildSessionPermissions,
+  createPermissionEvaluator,
+  parseGuardOptions,
+} from '../permission-guard.js';
+import { recordSessionGuard, recordSessionStart } from '../session-telemetry.js';
+import { parseOutputOptions, applyOutputFormatting } from '../output-formatter.js';
+import {
+  classifyQuotaError,
+  parseFallbackModels,
+} from '../quota-handler.js';
+import {
+  buildQuotaFailurePayload,
+  buildSessionEnrichment,
+  canonicalModelRef,
+  copyExtraFields,
+  createCandidateState,
+  markCandidateFailed,
+  mergeLimitOptions,
+  nextCandidate,
+  parseBool,
+  parseLimitOptions,
+  parseList,
+  parsePolicy,
+  parseWaitSeconds,
+  requireNonEmptyString,
+} from './shared.js';
 
-const POLICIES = new Set(['ask', 'once', 'always', 'reject']);
+const GUARD_KEYS = [
+  'readOnly',
+  'permissionProfile',
+  'allowedTools',
+  'allowedWritePaths',
+  'commandAllowlist',
+];
 
-function requireNonEmptyString(value, name) {
-  if (typeof value !== 'string' || value.trim() === '') {
-    throw new Error(`${name} is required and must be a non-empty string`);
+function mergeGuardArgs(topArgs, job) {
+  const merged = {};
+  for (const key of GUARD_KEYS) {
+    if (topArgs[key] !== undefined && topArgs[key] !== null) merged[key] = topArgs[key];
   }
-  return value;
+  for (const key of GUARD_KEYS) {
+    if (job[key] !== undefined && job[key] !== null) merged[key] = job[key];
+  }
+  return merged;
 }
 
-function parseList(value, name) {
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value)) throw new Error(`${name} must be an array`);
-  return value;
-}
-
-function parseBool(value, name, fallback = false) {
-  if (value === undefined || value === null) return fallback;
-  if (typeof value !== 'boolean') throw new Error(`${name} must be a boolean`);
-  return value;
-}
-
-function parseWaitSeconds(value, context) {
-  if (value === undefined) {
-    const fallback = context?.config?.defaultWaitSeconds;
-    return clampWaitSeconds(fallback, 45);
-  }
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new Error('waitSeconds must be a number');
-  }
-  return clampWaitSeconds(value, 45);
-}
-
-function parsePolicy(value) {
-  if (value === undefined || value === null) return 'ask';
-  if (typeof value !== 'string') {
-    throw new Error('permissionPolicy must be one of ask, once, always, reject');
-  }
-  const v = value.trim().toLowerCase();
-  if (!POLICIES.has(v)) {
-    throw new Error(
-      `permissionPolicy must be one of ask, once, always, reject (got ${JSON.stringify(value)})`,
-    );
-  }
-  return v;
+function mergeOutputArgs(topArgs, job) {
+  const merged = {};
+  if (topArgs.outputFormat !== undefined) merged.outputFormat = topArgs.outputFormat;
+  if (topArgs.maxTextChars !== undefined) merged.maxTextChars = topArgs.maxTextChars;
+  if (job.outputFormat !== undefined) merged.outputFormat = job.outputFormat;
+  if (job.maxTextChars !== undefined) merged.maxTextChars = job.maxTextChars;
+  return merged;
 }
 
 function parseMaxConcurrency(value, fallback = 5) {
@@ -101,6 +109,12 @@ function validateBatchArgs(args = {}, context = {}) {
   const waitSeconds = parseWaitSeconds(a.waitSeconds, context);
   const permissionPolicy = parsePolicy(a.permissionPolicy);
   const maxConcurrency = parseMaxConcurrency(a.maxConcurrency, 5);
+  // Validate top-level guard/timeout/output options eagerly.
+  parseGuardOptions(a, { allowAll: topAllowAll });
+  const topLimits = parseLimitOptions(a);
+  const topOutputOptions = parseOutputOptions(a);
+  const returnOnFirstDone = parseBool(a.returnOnFirstDone, 'returnOnFirstDone', false);
+  const topFallbackModels = parseFallbackModels(a.fallbackModels, 'fallbackModels');
 
   const jobs = a.jobs.map((job, i) => {
     if (!job || typeof job !== 'object' || Array.isArray(job)) {
@@ -161,7 +175,18 @@ function validateBatchArgs(args = {}, context = {}) {
       }
       metadata = { ...job.metadata };
     }
+    const guard = parseGuardOptions(mergeGuardArgs(a, job), { allowAll });
+    const limits = mergeLimitOptions(topLimits, job);
+    const outputOptions =
+      job.outputFormat !== undefined || job.maxTextChars !== undefined
+        ? parseOutputOptions(mergeOutputArgs(a, job))
+        : topOutputOptions;
+    const fallbackModels =
+      job.fallbackModels !== undefined
+        ? parseFallbackModels(job.fallbackModels, `jobs[${i}].fallbackModels`)
+        : topFallbackModels;
     return {
+      idx: i,
       label,
       prompt,
       dir,
@@ -173,20 +198,37 @@ function validateBatchArgs(args = {}, context = {}) {
       skills,
       agents,
       allowAll,
+      guard,
+      limits,
+      outputOptions,
+      fallbackModels,
       metadata,
     };
   });
 
-  return { jobs, waitSeconds, permissionPolicy, maxConcurrency };
+  return {
+    jobs,
+    waitSeconds,
+    permissionPolicy,
+    maxConcurrency,
+    returnOnFirstDone,
+    topLimits,
+    topOutputOptions,
+  };
 }
 
 export default async function batchTool(args = {}, context = {}) {
   const bridge = context?.bridge;
   if (!bridge || typeof bridge !== 'object') throw new Error('OpenCode bridge is unavailable');
-  const { jobs, waitSeconds, permissionPolicy, maxConcurrency } = validateBatchArgs(
-    args,
-    context,
-  );
+  const {
+    jobs,
+    waitSeconds,
+    permissionPolicy,
+    maxConcurrency,
+    returnOnFirstDone,
+    topLimits,
+    topOutputOptions,
+  } = validateBatchArgs(args, context);
 
   const startTime = Date.now();
   const elapsed = () => Math.max(0, Date.now() - startTime);
@@ -194,32 +236,192 @@ export default async function batchTool(args = {}, context = {}) {
   const launched = [];
   let nextIndex = 0;
 
-  const launchJob = async (desc) => {
+  const createState = (desc) => ({
+    ...createCandidateState(desc.modelRaw, desc.fallbackModels),
+    attempts: [],
+    usedFallback: false,
+  });
+
+  const baseLaunchResult = (desc, overrides = {}) => ({
+    id: desc.label,
+    label: desc.label,
+    sessionID: null,
+    status: 'error',
+    directory: desc.dir,
+    agent: desc.agent,
+    model: desc.modelRaw ?? null,
+    title: desc.title ?? null,
+    startedAt: null,
+    finishedAt: null,
+    elapsedMs: elapsed(),
+    totalElapsedMs: elapsed(),
+    toolCallCount: 0,
+    tokenUsage: null,
+    changedFiles: [],
+    approvedPermissions: [],
+    text: '',
+    lastMessageID: null,
+    pendingPermissions: [],
+    error: null,
+    hint: null,
+    lastActivity: null,
+    ...overrides,
+  });
+
+  const finalizeQuotaLaunchFailure = (desc, out, state) => {
+    const now = Date.now();
+    const el = elapsed();
+    const payload = baseLaunchResult(
+      desc,
+      buildQuotaFailurePayload(out.info, {
+        sessionID: out.sessionID ?? null,
+        agent: out.agentOut ?? desc.agent,
+        model: out.modelOut ?? desc.modelRaw ?? null,
+        startedAt: out.startedAt ?? now,
+        finishedAt: now,
+        elapsedMs: el,
+        totalElapsedMs: el,
+        error: out.error ?? out.info.message,
+      }),
+    );
+    if (state.attempts.length > 0) {
+      payload.fallbackAttempts = state.attempts.map((a) => ({ ...a }));
+    }
+    results[desc.idx] = applyOutputFormatting(payload, desc.outputOptions);
+    return null;
+  };
+
+  const launchJob = async (desc, candidate) => {
     const createPayload = {
       agent: desc.agent,
       location: { directory: desc.dir },
       metadata: { origin: 'opencode-mcp', ...desc.metadata },
     };
     if (desc.title !== undefined) createPayload.title = desc.title;
-    if (desc.modelRef) createPayload.model = desc.modelRef;
+    if (candidate.ref) createPayload.model = candidate.ref;
     if (desc.allowAll) {
       createPayload.permissions = [{ action: '*', resource: '*', effect: 'allow' }];
+    } else {
+      const guardPermissions = buildSessionPermissions(desc.guard, desc.dir);
+      if (guardPermissions) createPayload.permissions = guardPermissions;
     }
-    const session = await bridge.createSession(createPayload);
+    let session;
+    try {
+      session = await bridge.createSession(createPayload);
+    } catch (err) {
+      const info = classifyQuotaError(err);
+      if (info.isQuotaError) {
+        return {
+          quota: true,
+          info,
+          sessionID: null,
+          startedAt: Date.now(),
+          modelOut: candidate.raw ?? null,
+          agentOut: desc.agent,
+          error: info.message,
+        };
+      }
+      throw err;
+    }
     const rawSid = session?.id ?? session?.sessionID;
     if (rawSid === undefined || rawSid === null || rawSid === '') {
       throw new Error('createSession did not return a session id');
     }
     const sessionID = String(rawSid);
+    const sessionModel =
+      session?.model && typeof session.model === 'object'
+        ? formatModel(session.model)
+        : null;
+    const modelOut = candidate.raw ?? sessionModel;
+    const agentOut =
+      typeof session?.agent === 'string' && session.agent
+        ? session.agent
+        : desc.agent;
+    const startedAt = Date.now();
+    recordSessionStart(sessionID, {
+      startedAt,
+      dir: desc.dir,
+      agent: agentOut,
+      model: modelOut,
+      title: desc.title ?? (typeof session?.title === 'string' ? session.title : null),
+      label: desc.label,
+    });
+    recordSessionGuard(sessionID, desc.guard);
     const promptPayload = { text: desc.prompt };
     if (desc.files.length) promptPayload.files = desc.files;
     if (desc.skills.length) promptPayload.skills = desc.skills;
     if (desc.agents.length) promptPayload.agents = desc.agents;
-    const item = await bridge.promptSession(sessionID, promptPayload);
+    let item;
+    try {
+      item = await bridge.promptSession(sessionID, promptPayload);
+    } catch (err) {
+      const info = classifyQuotaError(err);
+      if (info.isQuotaError) {
+        return {
+          quota: true,
+          info,
+          sessionID,
+          startedAt,
+          modelOut,
+          agentOut,
+          error: info.message,
+        };
+      }
+      throw err;
+    }
     const itemCreated = item?.time?.created;
     const since =
       itemCreated !== undefined && itemCreated !== null ? itemCreated : Date.now();
-    return { sessionID, since, session };
+    const evaluator = createPermissionEvaluator(desc.guard, {
+      dir: desc.dir,
+      fallbackPolicy: permissionPolicy,
+    });
+    return {
+      quota: false,
+      sessionID,
+      since,
+      session,
+      evaluator,
+      startedAt,
+      agentOut,
+      modelOut,
+    };
+  };
+
+  const launchWithFallbacks = async (desc, state, { usedFallback = false } = {}) => {
+    for (;;) {
+      const next = nextCandidate(state);
+      if (!next) return null;
+      const { candidate: cand, canon, index } = next;
+      const out = await launchJob(desc, cand);
+      if (out.quota) {
+        if (desc.fallbackModels.length > 0) {
+          state.attempts.push({
+            model: cand.raw ?? out.modelOut ?? null,
+            sessionID: out.sessionID ?? null,
+            error: out.error ?? out.info.message,
+            errorCode: out.info.kind,
+            retryAfterSeconds: out.info.retryAfterSeconds,
+          });
+        }
+        markCandidateFailed(state, canon);
+        if (state.candidateIdx >= state.candidates.length) {
+          return finalizeQuotaLaunchFailure(desc, out, state);
+        }
+        continue;
+      }
+      if (canon) state.tried.add(canon);
+      state.usedFallback =
+        state.usedFallback || usedFallback || index > 0;
+      return {
+        idx: desc.idx,
+        desc,
+        ...out,
+        state,
+        modelArg: cand.raw,
+        usedFallback: state.usedFallback,
+      };
+    }
   };
 
   const worker = async () => {
@@ -228,26 +430,18 @@ export default async function batchTool(args = {}, context = {}) {
       nextIndex += 1;
       if (idx >= jobs.length) return;
       const desc = jobs[idx];
+      const state = createState(desc);
       try {
-        const out = await launchJob(desc);
-        launched.push({ idx, desc, ...out });
+        const out = await launchWithFallbacks(desc, state, { usedFallback: false });
+        if (out) launched.push(out);
       } catch (err) {
-        results[idx] = {
-          id: desc.label,
-          label: desc.label,
-          sessionID: null,
-          status: 'error',
-          directory: desc.dir,
-          agent: desc.agent,
-          model: desc.modelRaw ?? null,
-          elapsedMs: elapsed(),
-          text: '',
-          lastMessageID: null,
-          pendingPermissions: [],
-          error: err && err.message ? String(err.message) : String(err),
-          hint: 'Check OpenCode service health and retry.',
-          lastActivity: null,
-        };
+        results[idx] = applyOutputFormatting(
+          baseLaunchResult(desc, {
+            error: err && err.message ? String(err.message) : String(err),
+            hint: 'Check OpenCode service health and retry.',
+          }),
+          desc.outputOptions,
+        );
       }
     }
   };
@@ -257,24 +451,93 @@ export default async function batchTool(args = {}, context = {}) {
 
   launched.sort((a, b) => a.idx - b.idx);
 
-  if (launched.length > 0) {
-    const sessionIDs = launched.map((l) => l.sessionID);
+  const buildJobResult = async (l, wr) => {
+    const modelOut = l.modelOut;
+    const agentOut = l.agentOut;
+    const status = wr?.status ?? 'running';
+    const fallbackElapsedMs = wr?.elapsedMs ?? elapsed();
+    const enrichment = await buildSessionEnrichment(bridge, l.sessionID, {
+      dir: l.desc.dir,
+      session: l.session,
+      fallbackElapsedMs,
+      status,
+      approvedPermissions: wr?.approvedPermissions,
+    });
+    const res = {
+      id: l.desc.label,
+      label: l.desc.label,
+      sessionID: l.sessionID,
+      status,
+      directory: l.desc.dir,
+      agent: agentOut,
+      model: modelOut,
+      title: l.desc.title ?? null,
+      startedAt: l.startedAt,
+      finishedAt: enrichment.finishedAt,
+      elapsedMs: fallbackElapsedMs,
+      totalElapsedMs: enrichment.totalElapsedMs,
+      toolCallCount: enrichment.toolCallCount,
+      tokenUsage: enrichment.tokenUsage,
+      changedFiles: enrichment.changedFiles,
+      approvedPermissions: enrichment.approvedPermissions,
+      text: wr?.text ?? '',
+      lastMessageID: wr?.lastMessageID ?? null,
+      pendingPermissions: Array.isArray(wr?.pendingPermissions)
+        ? wr.pendingPermissions
+        : [],
+      error: wr?.error ?? null,
+      hint: wr?.hint ?? null,
+      lastActivity: wr?.lastActivity ?? null,
+    };
+    if (wr?.outcome !== undefined) res.outcome = wr.outcome;
+    copyExtraFields(res, wr);
+    if (l.state && l.state.attempts.length > 0) {
+      res.fallbackAttempts = l.state.attempts.map((a) => ({ ...a }));
+      if (l.usedFallback && status === 'succeeded') res.fallbackUsed = true;
+    }
+    return res;
+  };
+
+  let pending = launched;
+  while (pending.length > 0) {
+    const sessionIDs = pending.map((l) => l.sessionID);
     const sinceBySession = {};
     const labels = {};
-    for (const l of launched) {
+    const limitsBySession = {};
+    const startedAtBySession = {};
+    const evaluatorsBySid = new Map();
+    let anyGuard = false;
+    for (const l of pending) {
       sinceBySession[l.sessionID] = l.since;
       labels[l.sessionID] = l.desc.label;
+      limitsBySession[l.sessionID] = l.desc.limits;
+      startedAtBySession[l.sessionID] = l.startedAt;
+      if (l.evaluator) {
+        evaluatorsBySid.set(l.sessionID, l.evaluator);
+        anyGuard = true;
+      }
     }
-    const waitResult = await waitForSessions({
+    const waitOptions = {
       bridge,
       sessionIDs,
       sinceBySession,
       waitSeconds,
       permissionPolicy,
+      limits: topLimits,
+      limitsBySession,
+      startedAtBySession,
+      returnOnFirstDone,
       onProgress: context?.onProgress,
       signal: context?.signal,
       labels,
-    });
+    };
+    if (anyGuard) {
+      waitOptions.permissionEvaluator = (perm, sid) => {
+        const evaluator = evaluatorsBySid.get(sid);
+        return evaluator ? evaluator(perm, sid) : null;
+      };
+    }
+    const waitResult = await waitForSessions(waitOptions);
     const perSession = Array.isArray(waitResult?.results)
       ? waitResult.results
       : waitResult && waitResult.sessionID
@@ -286,59 +549,75 @@ export default async function batchTool(args = {}, context = {}) {
         bySid.set(String(r.sessionID), r);
       }
     }
-    for (const l of launched) {
+
+    const nextPendingJobs = [];
+    for (const l of pending) {
       const wr = bySid.get(l.sessionID) ?? null;
-      const sessionModel =
-        l.session?.model && typeof l.session.model === 'object'
-          ? formatModel(l.session.model)
-          : null;
-      const modelOut = l.desc.modelRaw ?? sessionModel;
-      const agentOut =
-        typeof l.session?.agent === 'string' && l.session.agent
-          ? l.session.agent
-          : l.desc.agent;
-      const res = {
-        id: l.desc.label,
-        label: l.desc.label,
-        sessionID: l.sessionID,
-        status: wr?.status ?? 'running',
-        directory: l.desc.dir,
-        agent: agentOut,
-        model: modelOut,
-        elapsedMs: wr?.elapsedMs ?? elapsed(),
-        text: wr?.text ?? '',
-        lastMessageID: wr?.lastMessageID ?? null,
-        pendingPermissions: Array.isArray(wr?.pendingPermissions)
-          ? wr.pendingPermissions
-          : [],
-        error: wr?.error ?? null,
-        hint: wr?.hint ?? null,
-        lastActivity: wr?.lastActivity ?? null,
-      };
-      if (wr?.outcome !== undefined) res.outcome = wr.outcome;
-      results[l.idx] = res;
+      if (wr?.quotaExceeded && l.desc.fallbackModels.length > 0) {
+        const state = l.state;
+        state.attempts.push({
+          model: l.modelArg ?? l.modelOut ?? null,
+          sessionID: l.sessionID,
+          error: wr.error ?? 'quota exceeded',
+          errorCode: wr.errorCode ?? null,
+          retryAfterSeconds: wr.retryAfterSeconds ?? null,
+        });
+        markCandidateFailed(state, canonicalModelRef(l.modelArg));
+        if (state.candidateIdx < state.candidates.length) {
+          nextPendingJobs.push(l);
+          continue;
+        }
+      }
+      const res = await buildJobResult(l, wr);
+      results[l.idx] = applyOutputFormatting(res, l.desc.outputOptions);
     }
+
+    if (nextPendingJobs.length === 0) break;
+
+    const nextLaunched = [];
+    let nextJobCursor = 0;
+    const fallbackWorker = async () => {
+      for (;;) {
+        const cursor = nextJobCursor;
+        nextJobCursor += 1;
+        if (cursor >= nextPendingJobs.length) return;
+        const item = nextPendingJobs[cursor];
+        try {
+          const out = await launchWithFallbacks(item.desc, item.state, {
+            usedFallback: true,
+          });
+          if (out) nextLaunched.push(out);
+        } catch (err) {
+          results[item.idx] = applyOutputFormatting(
+            baseLaunchResult(item.desc, {
+              error: err && err.message ? String(err.message) : String(err),
+              hint: 'Check OpenCode service health and retry.',
+            }),
+            item.desc.outputOptions,
+          );
+        }
+      }
+    };
+    const fallbackWorkers = Math.min(maxConcurrency, nextPendingJobs.length);
+    await Promise.all(
+      Array.from({ length: fallbackWorkers }, () => fallbackWorker()),
+    );
+    nextLaunched.sort((a, b) => a.idx - b.idx);
+    pending = nextLaunched;
   }
 
   const finalResults = results.map((r, i) => {
     if (r) return r;
     const desc = jobs[i];
-    return {
-      id: desc.label,
-      label: desc.label,
-      sessionID: null,
-      status: 'error',
-      directory: desc.dir,
-      agent: desc.agent,
-      model: desc.modelRaw ?? null,
-      elapsedMs: elapsed(),
-      text: '',
-      lastMessageID: null,
-      pendingPermissions: [],
-      error: 'Job did not complete',
-      hint: null,
-      lastActivity: null,
-    };
+    const el = elapsed();
+    return applyOutputFormatting(
+      baseLaunchResult(desc, {
+        elapsedMs: el,
+        totalElapsedMs: el,
+        error: 'Job did not complete',
+      }),
+      desc.outputOptions,
+    );
   });
 
   const summary = {
@@ -349,10 +628,12 @@ export default async function batchTool(args = {}, context = {}) {
     running: 0,
     permission_required: 0,
     error: 0,
+    quotaExceeded: 0,
   };
   for (const r of finalResults) {
     if (summary[r.status] !== undefined) summary[r.status] += 1;
     else summary.error += 1;
+    if (r && r.quotaExceeded === true) summary.quotaExceeded += 1;
   }
 
   let status;

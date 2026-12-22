@@ -4,51 +4,24 @@ import {
   buildAgentAttachments,
   buildFileAttachments,
   buildSkillAttachments,
-  clampWaitSeconds,
   toolResult,
   waitForSessions,
 } from '../wait-engine.js';
 import { computeBaseline, parseDelivery } from './send.js';
-
-const POLICIES = new Set(['ask', 'once', 'always', 'reject']);
-
-function requireNonEmptyString(value, name) {
-  if (typeof value !== 'string' || value.trim() === '') {
-    throw new Error(`${name} is required and must be a non-empty string`);
-  }
-  return value;
-}
-
-function parseList(value, name) {
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value)) throw new Error(`${name} must be an array`);
-  return value;
-}
-
-function parseWaitSeconds(value, context) {
-  if (value === undefined) {
-    const fallback = context?.config?.defaultWaitSeconds;
-    return clampWaitSeconds(fallback, 45);
-  }
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new Error('waitSeconds must be a number');
-  }
-  return clampWaitSeconds(value, 45);
-}
-
-function parsePolicy(value) {
-  if (value === undefined || value === null) return 'ask';
-  if (typeof value !== 'string') {
-    throw new Error('permissionPolicy must be one of ask, once, always, reject');
-  }
-  const v = value.trim().toLowerCase();
-  if (!POLICIES.has(v)) {
-    throw new Error(
-      `permissionPolicy must be one of ask, once, always, reject (got ${JSON.stringify(value)})`,
-    );
-  }
-  return v;
-}
+import { parseOutputOptions, applyOutputFormatting } from '../output-formatter.js';
+import { getApprovedPermissions } from '../session-telemetry.js';
+import { classifyQuotaError } from '../quota-handler.js';
+import {
+  buildQuotaFailurePayload,
+  buildSessionEnrichment,
+  copyExtraFields,
+  parseLimitOptions,
+  parseList,
+  parsePolicy,
+  parseWaitSeconds,
+  requireNonEmptyString,
+  sessionDir,
+} from './shared.js';
 
 export default async function commandTool(args = {}, context = {}) {
   const bridge = context?.bridge;
@@ -71,6 +44,8 @@ export default async function commandTool(args = {}, context = {}) {
   const delivery = parseDelivery(a.delivery);
   const waitSeconds = parseWaitSeconds(a.waitSeconds, context);
   const permissionPolicy = parsePolicy(a.permissionPolicy);
+  const limits = parseLimitOptions(a);
+  const outputOptions = parseOutputOptions(a);
 
   const baseline = await computeBaseline(bridge, sessionID);
 
@@ -80,7 +55,20 @@ export default async function commandTool(args = {}, context = {}) {
   if (agents.length) commandPayload.agents = agents;
   if (delivery !== undefined) commandPayload.delivery = delivery;
 
-  await bridge.commandSession(sessionID, commandPayload);
+  try {
+    await bridge.commandSession(sessionID, commandPayload);
+  } catch (err) {
+    const info = classifyQuotaError(err);
+    if (info.isQuotaError) {
+      const payload = buildQuotaFailurePayload(info, {
+        sessionID,
+        command: name,
+        approvedPermissions: getApprovedPermissions(sessionID),
+      });
+      return toolResult(applyOutputFormatting(payload, outputOptions), true);
+    }
+    throw err;
+  }
 
   const result = await waitForSessions({
     bridge,
@@ -88,8 +76,16 @@ export default async function commandTool(args = {}, context = {}) {
     sinceBySession: { [sessionID]: baseline },
     waitSeconds,
     permissionPolicy,
+    limits,
     onProgress: context?.onProgress,
     signal: context?.signal,
+  });
+
+  const enrichment = await buildSessionEnrichment(bridge, sessionID, {
+    dir: sessionDir(sessionID),
+    fallbackElapsedMs: result.elapsedMs ?? 0,
+    status: result.status,
+    approvedPermissions: result.approvedPermissions,
   });
 
   const payload = {
@@ -97,6 +93,11 @@ export default async function commandTool(args = {}, context = {}) {
     command: name,
     status: result.status,
     elapsedMs: result.elapsedMs ?? 0,
+    totalElapsedMs: enrichment.totalElapsedMs,
+    toolCallCount: enrichment.toolCallCount,
+    tokenUsage: enrichment.tokenUsage,
+    changedFiles: enrichment.changedFiles,
+    approvedPermissions: enrichment.approvedPermissions,
     text: result.text ?? '',
     lastMessageID: result.lastMessageID ?? null,
     pendingPermissions: Array.isArray(result.pendingPermissions)
@@ -107,7 +108,11 @@ export default async function commandTool(args = {}, context = {}) {
     lastActivity: result.lastActivity ?? null,
   };
   if (result.outcome !== undefined) payload.outcome = result.outcome;
+  copyExtraFields(payload, result);
   if (delivery !== undefined) payload.delivery = delivery;
 
-  return toolResult(payload, result.status === 'error');
+  return toolResult(
+    applyOutputFormatting(payload, outputOptions),
+    result.status === 'error',
+  );
 }

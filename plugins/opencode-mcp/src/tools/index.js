@@ -32,11 +32,74 @@ const stringArraySchema = (description) => ({
   description,
 });
 
+const limitSchemas = {
+  maxRunSeconds: {
+    type: 'number',
+    minimum: 0,
+    description:
+      'Hard wall-clock execution limit in seconds for the session(s). On expiry the session is interrupted and partial output is returned.',
+  },
+  idleTimeoutSeconds: {
+    type: 'number',
+    minimum: 0,
+    description:
+      'Maximum seconds without session activity before the session is interrupted and partial output is returned.',
+  },
+  maxSteps: {
+    type: 'integer',
+    minimum: 1,
+    description: 'Maximum number of agent steps before the session is interrupted.',
+  },
+};
+
+const guardSchemas = {
+  permissionProfile: {
+    type: 'string',
+    enum: ['default', 'readonly'],
+    default: 'default',
+    description:
+      'Structural permission profile. "readonly" blocks write actions and mutating shell commands.',
+  },
+  readOnly: {
+    type: 'boolean',
+    default: false,
+    description: 'Shorthand for permissionProfile="readonly".',
+  },
+  allowedTools: stringArraySchema(
+    'Allowlist of permission actions/tools (e.g. ["read","grep","bash"]). Others are rejected.',
+  ),
+  allowedWritePaths: stringArraySchema(
+    'Allowlist of paths/roots where write actions are permitted; writes elsewhere are rejected.',
+  ),
+  commandAllowlist: stringArraySchema(
+    'Regex allowlist of shell commands permitted by the permission guard.',
+  ),
+};
+
+const fallbackModelsSchema = stringArraySchema(
+  'Optional ordered fallback model refs ("provider/model#variant") tried transparently when the primary model hits a quota, rate-limit, or billing error.',
+);
+
+const outputSchemas = {
+  outputFormat: {
+    type: 'string',
+    enum: ['full', 'compact'],
+    default: 'full',
+    description:
+      'Output formatting. "compact" truncates text and adds a short summary/fullTextLength.',
+  },
+  maxTextChars: {
+    type: 'integer',
+    minimum: 1,
+    description: 'Maximum characters of assistant text to return inline.',
+  },
+};
+
 export const TOOLS = [
   {
     name: 'opencode_catalog',
     description:
-      'Fetch the live OpenCode catalog (models, agents, commands, skills, MCP servers) with optional filtering by directory, section, provider, or case-insensitive query. Use this to discover valid model refs, agents, commands, and skills before calling other tools.',
+      'Fetch the live OpenCode catalog (models, agents, commands, skills, MCP servers) with optional filtering by directory, section, provider, or case-insensitive query. Ultra-compact by default (model id/ref plus speedTier, latencyHint, recommendedFor and truncated one-line descriptions); pass verbose: true or format: "full" for names, modes, and variants. Use this to discover valid model refs, agents, commands, and skills before calling other tools.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -58,6 +121,18 @@ export const TOOLS = [
           type: 'string',
           description:
             'Case-insensitive substring match across ids, names, refs, and descriptions.',
+        },
+        format: {
+          type: 'string',
+          enum: ['compact', 'full'],
+          default: 'compact',
+          description:
+            'Catalog output detail. "compact" (default) returns model id/ref plus truncated one-line descriptions; "full" returns the complete normalized records.',
+        },
+        verbose: {
+          type: 'boolean',
+          default: false,
+          description: 'When true, overrides format to "full" and returns verbose catalog fields.',
         },
       },
     },
@@ -102,6 +177,10 @@ export const TOOLS = [
         },
         waitSeconds: waitSecondsSchema,
         permissionPolicy: permissionPolicySchema,
+        ...limitSchemas,
+        ...guardSchemas,
+        ...outputSchemas,
+        fallbackModels: fallbackModelsSchema,
         metadata: {
           type: 'object',
           description: 'Extra metadata merged into the session metadata.',
@@ -141,6 +220,8 @@ export const TOOLS = [
         },
         waitSeconds: waitSecondsSchema,
         permissionPolicy: permissionPolicySchema,
+        ...limitSchemas,
+        ...outputSchemas,
       },
       required: ['sessionID', 'prompt'],
     },
@@ -177,6 +258,8 @@ export const TOOLS = [
         },
         waitSeconds: waitSecondsSchema,
         permissionPolicy: permissionPolicySchema,
+        ...limitSchemas,
+        ...outputSchemas,
       },
       required: ['sessionID', 'name'],
     },
@@ -195,10 +278,21 @@ export const TOOLS = [
         },
         sessionID: {
           type: 'string',
-          description: 'Session id (required for every action except "list").',
+          description: 'Session id (required for every action except "list" and batch "wait").',
+        },
+        sessionIDs: stringArraySchema(
+          'Session ids for batch action="wait"; when non-empty returns aggregated { results, summary }.',
+        ),
+        returnOnFirstDone: {
+          type: 'boolean',
+          default: false,
+          description: 'For batch action="wait": resolve as soon as the first session settles.',
         },
         waitSeconds: waitSecondsSchema,
         permissionPolicy: permissionPolicySchema,
+        ...limitSchemas,
+        ...guardSchemas,
+        ...outputSchemas,
         limit: {
           type: 'integer',
           minimum: 1,
@@ -271,6 +365,50 @@ export const TOOLS = [
                 type: 'boolean',
                 description: 'Overrides top-level allowAll for this job.',
               },
+              permissionProfile: {
+                type: 'string',
+                enum: ['default', 'readonly'],
+                description: 'Overrides top-level permissionProfile for this job.',
+              },
+              readOnly: {
+                type: 'boolean',
+                description: 'Overrides top-level readOnly for this job.',
+              },
+              allowedTools: stringArraySchema('Overrides top-level allowedTools for this job.'),
+              allowedWritePaths: stringArraySchema(
+                'Overrides top-level allowedWritePaths for this job.',
+              ),
+              commandAllowlist: stringArraySchema(
+                'Overrides top-level commandAllowlist for this job.',
+              ),
+              maxRunSeconds: {
+                type: 'number',
+                minimum: 0,
+                description: 'Per-job override for maxRunSeconds.',
+              },
+              idleTimeoutSeconds: {
+                type: 'number',
+                minimum: 0,
+                description: 'Per-job override for idleTimeoutSeconds.',
+              },
+              maxSteps: {
+                type: 'integer',
+                minimum: 1,
+                description: 'Per-job override for maxSteps.',
+              },
+              outputFormat: {
+                type: 'string',
+                enum: ['full', 'compact'],
+                description: 'Per-job override for outputFormat.',
+              },
+              maxTextChars: {
+                type: 'integer',
+                minimum: 1,
+                description: 'Per-job override for maxTextChars.',
+              },
+              fallbackModels: stringArraySchema(
+                'Per-job override for fallbackModels.',
+              ),
               metadata: {
                 type: 'object',
                 description: 'Extra metadata merged into this session metadata.',
@@ -299,6 +437,16 @@ export const TOOLS = [
         },
         waitSeconds: waitSecondsSchema,
         permissionPolicy: permissionPolicySchema,
+        ...limitSchemas,
+        ...guardSchemas,
+        ...outputSchemas,
+        fallbackModels: fallbackModelsSchema,
+        returnOnFirstDone: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Resolve the batch wait as soon as the first job settles instead of waiting for all jobs.',
+        },
         maxConcurrency: {
           type: 'integer',
           minimum: 1,
@@ -370,7 +518,7 @@ export async function readResource(uri, context = {}) {
   if (uri !== 'opencode://catalog') {
     throw new Error(`Unsupported resource URI: ${uri}`);
   }
-  const catalog = await getCatalog({ section: 'all' }, context || {});
+  const catalog = await getCatalog({ section: 'all', format: 'full' }, context || {});
   return {
     contents: [
       {

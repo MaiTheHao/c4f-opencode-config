@@ -5,6 +5,16 @@
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { buildQuotaHint, classifyQuotaError } from './quota-handler.js';
+import {
+  collectToolBlocks,
+  getSessionMeta,
+  getToolName,
+  recordSessionActivity,
+  recordSessionEnd,
+  recordSessionLimits,
+  recordSessionStep,
+} from './session-telemetry.js';
 
 export const WAIT_EVENT_TYPES = [
   'session.idle',
@@ -38,6 +48,44 @@ const HINT_PERMISSION =
 const HINT_ERROR =
   "Check OpenCode service health and retry opencode_session with action='status'.";
 
+const backgroundMaxRunTimers = new Map();
+
+function clearBackgroundMaxRun(sessionID) {
+  const timer = backgroundMaxRunTimers.get(sessionID);
+  if (timer) {
+    clearTimeout(timer);
+    backgroundMaxRunTimers.delete(sessionID);
+  }
+}
+
+function scheduleBackgroundMaxRun(bridge, sessionID, remainingMs, maxRunSec) {
+  clearBackgroundMaxRun(sessionID);
+  if (remainingMs <= 0) {
+    try {
+      if (typeof bridge.interruptSession === 'function') {
+        bridge.interruptSession(sessionID, { resume: false }).catch?.(() => {});
+      }
+    } catch {
+      // best effort
+    }
+    return;
+  }
+  const timer = setTimeout(() => {
+    backgroundMaxRunTimers.delete(sessionID);
+    try {
+      if (typeof bridge.interruptSession === 'function') {
+        const maybe = bridge.interruptSession(sessionID, { resume: false });
+        if (maybe && typeof maybe.catch === 'function') maybe.catch(() => {});
+      }
+    } catch {
+      // best effort
+    }
+  }, Math.min(remainingMs, 2147483647));
+  if (typeof timer.unref === 'function') timer.unref();
+  backgroundMaxRunTimers.set(sessionID, timer);
+  void maxRunSec;
+}
+
 // --------------------------------------------------------------------------- //
 // Shared helpers
 // --------------------------------------------------------------------------- //
@@ -58,6 +106,18 @@ export function normalizePermissionPolicy(value) {
   const v = typeof value === 'string' ? value.trim().toLowerCase() : '';
   if (v === 'once' || v === 'always' || v === 'reject') return v;
   return 'ask';
+}
+
+/**
+ * Terminal statuses for a session result (including transport/runtime errors).
+ */
+export function isSettledStatus(status) {
+  return (
+    status === 'succeeded' ||
+    status === 'failed' ||
+    status === 'interrupted' ||
+    status === 'error'
+  );
 }
 
 export function toolResult(payload, isError = false) {
@@ -169,6 +229,111 @@ export function buildAgentAttachments(agents) {
     }
   }
   return out;
+}
+
+// --------------------------------------------------------------------------- //
+// Secret masking & partial-turn extraction
+// --------------------------------------------------------------------------- //
+
+const SENSITIVE_KEY_RE =
+  /\b(password|passwd|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|secret[_-]?key|access[_-]?key|authorization)\b(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&"']+)/gi;
+
+function preserveQuotesReplacement(m, key, sep, value) {
+  const q = value && (value[0] === '"' || value[0] === "'") ? value[0] : '';
+  return `${key}${sep}${q}***${q}`;
+}
+
+export function maskSecrets(text) {
+  if (text === null || text === undefined) return '';
+  let out = String(text);
+  if (!out) return out;
+  // Authorization header values (optionally prefixed with Bearer/Basic/Token).
+  out = out.replace(
+    /\b(authorization)\b(["']?\s*[:=]\s*)(?:(Bearer|Basic|Token)\s+)?("[^"]*"|'[^']*'|[^\s,;&"']+)/gi,
+    (m, key, sep) => `${key}${sep}***`,
+  );
+  // Standalone Bearer/Basic credentials.
+  out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, (m, scheme) => `${scheme} ***`);
+  // key=value / key: value pairs for sensitive keys.
+  out = out.replace(SENSITIVE_KEY_RE, preserveQuotesReplacement);
+  // Well-known standalone token prefixes.
+  out = out.replace(/\bsk-[A-Za-z0-9_-]+/g, '***');
+  out = out.replace(/\bghp_[A-Za-z0-9_-]+/g, '***');
+  return out;
+}
+
+function safeStringify(value) {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+export function extractPartialTurn(messagesDesc) {
+  const messages = Array.isArray(messagesDesc) ? messagesDesc : [];
+
+  let partialText = '';
+  let lastMessageID = null;
+  if (messages.length > 0 && messages[0] && messages[0].id !== undefined && messages[0].id !== null) {
+    lastMessageID = messages[0].id;
+  }
+
+  // Latest assistant message with text content blocks (descending input).
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue;
+    if (msg.type !== 'assistant') continue;
+    let joined = '';
+    if (typeof msg.content === 'string') {
+      joined = msg.content.trim();
+    } else if (Array.isArray(msg.content)) {
+      const blocks = [];
+      for (const block of msg.content) {
+        if (block && block.type === 'text' && typeof block.text === 'string' && block.text) {
+          blocks.push(block.text);
+        }
+      }
+      joined = blocks.join('\n').trim();
+    }
+    if (joined) {
+      partialText = joined;
+      break;
+    }
+  }
+
+  const tools = [];
+  const seenTools = new Set();
+  const addTool = (name) => {
+    if (!name || typeof name !== 'string') return;
+    if (seenTools.has(name)) return;
+    seenTools.add(name);
+    tools.push(name);
+  };
+  // Scan oldest -> newest so completedTools reflects chronological order.
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (!msg || typeof msg !== 'object') continue;
+    for (const block of collectToolBlocks(msg)) {
+      addTool(getToolName(block));
+    }
+  }
+
+  return { partialText, completedTools: tools, lastMessageID };
+}
+
+export function buildProgressSnapshot(st, now = Date.now()) {
+  const s = st && typeof st === 'object' ? st : {};
+  const startedAt = typeof s.currentStepStartedAt === 'number' ? s.currentStepStartedAt : null;
+  return {
+    currentTool: s.currentTool ?? null,
+    lastToolSummary: s.lastToolSummary ?? null,
+    lastCommandSnippet: s.lastCommandSnippet ?? null,
+    elapsedInCurrentStepMs: startedAt ? Math.max(0, now - startedAt) : 0,
+    stepsCompleted: typeof s.stepsCompleted === 'number' ? s.stepsCompleted : 0,
+    stepCount: typeof s.stepCount === 'number' ? s.stepCount : 0,
+    completedTools: Array.isArray(s.completedTools) ? [...s.completedTools] : [],
+    recentLogTail: Array.isArray(s.recentLogTail) ? [...s.recentLogTail] : [],
+  };
 }
 
 export function summarizeTurn(sessionID, messagesDesc) {
@@ -317,6 +482,114 @@ function extractToolName(payload) {
   return candidates.find(Boolean) ?? 'tool';
 }
 
+function flattenToolDetail(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'string') return value.trim() ? value : null;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (Array.isArray(value)) {
+    const parts = value
+      .map((item) => flattenToolDetail(item))
+      .filter((item) => item !== null && item !== '');
+    return parts.length ? parts.join(' ') : null;
+  }
+  if (typeof value === 'object') {
+    const inner =
+      value.command ??
+      value.cmd ??
+      value.path ??
+      value.file ??
+      value.filePath ??
+      value.filepath ??
+      value.pattern ??
+      value.query ??
+      value.url;
+    if (inner !== undefined && inner !== null && inner !== '') return flattenToolDetail(inner);
+    const json = safeStringify(value);
+    return json && json !== '{}' ? json : null;
+  }
+  return null;
+}
+
+function extractToolDetail(payload) {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const candidates = [
+    p.command,
+    p.cmd,
+    p.args,
+    p.arguments,
+    p.input,
+    p.params,
+    p.path,
+    p.file,
+    p.filePath,
+    p.filepath,
+    p.pattern,
+    p.query,
+    p.url,
+    p.tool?.command,
+    p.tool?.cmd,
+    p.tool?.args,
+    p.tool?.input,
+    p.call?.arguments,
+    p.call?.input,
+    p.call?.args,
+    p.data?.command,
+    p.data?.args,
+  ];
+  for (const candidate of candidates) {
+    const detail = flattenToolDetail(candidate);
+    if (detail) return detail;
+  }
+  return null;
+}
+
+function extractCommandSnippet(payload) {
+  const candidates = [
+    payload?.command,
+    payload?.cmd,
+    payload?.args?.command,
+    payload?.input?.command,
+    payload?.tool?.command,
+    payload?.call?.arguments?.command,
+    typeof payload?.args === 'string' ? payload.args : null,
+    typeof payload?.input === 'string' ? payload.input : null,
+  ];
+  const raw = candidates.find((value) => typeof value === 'string' && value.trim() !== '');
+  if (!raw) return null;
+  return maskSecrets(raw).slice(0, 160);
+}
+
+function summarizeToolActivity(toolName, payload, previous = null) {
+  const name = (typeof toolName === 'string' && toolName.trim()) || 'tool';
+  const detail = extractToolDetail(payload);
+  if (
+    !detail &&
+    previous &&
+    (previous === name ||
+      String(previous).startsWith(`${name}:`) ||
+      String(previous).startsWith(`${name} `))
+  ) {
+    return previous;
+  }
+  const raw = detail ? `${name}: ${detail}` : name;
+  return maskSecrets(raw).slice(0, 160);
+}
+
+function mergeCompletedTools(...lists) {
+  const out = [];
+  const seen = new Set();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      const name = typeof item === 'string' ? item.trim() : '';
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+}
+
 function errorMessage(err) {
   if (!err) return 'Unknown error';
   if (typeof err === 'string') return err;
@@ -343,6 +616,8 @@ function makeRunningResult({
   pendingPermissions = [],
   lastActivity = null,
   hint,
+  progressSnapshot,
+  state,
 }) {
   const result = {
     sessionID: sessionID ?? sid,
@@ -354,6 +629,8 @@ function makeRunningResult({
     error: null,
     hint: hint || HINT_RUNNING,
     lastActivity: lastActivity ?? null,
+    progressSnapshot: progressSnapshot ?? buildProgressSnapshot(state),
+    approvedPermissions: [],
   };
   return withLabel(result, label);
 }
@@ -369,11 +646,19 @@ export async function waitForSessions(options = {}) {
     sinceBySession = {},
     waitSeconds = DEFAULT_WAIT_SECONDS,
     permissionPolicy = 'ask',
+    permissionEvaluator,
     onProgress,
     signal: externalSignal,
     labels = {},
     reconcileMs = 10000,
     heartbeatMs = 5000,
+    maxRunSeconds,
+    idleTimeoutSeconds,
+    maxSteps,
+    limits = null,
+    limitsBySession = null,
+    startedAtBySession = null,
+    returnOnFirstDone = false,
   } = options || {};
 
   if (!bridge || typeof bridge !== 'object') {
@@ -396,6 +681,99 @@ export async function waitForSessions(options = {}) {
   const policy = normalizePermissionPolicy(permissionPolicy);
   const startTime = Date.now();
   const elapsed = () => Math.max(0, Date.now() - startTime);
+
+  const parsePositiveNumber = (value) => {
+    let n;
+    if (typeof value === 'number') n = value;
+    else if (typeof value === 'string' && value.trim() !== '') n = Number(value);
+    else return null;
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  const limitOptions = limits && typeof limits === 'object' ? limits : {};
+  const maxRunSec = parsePositiveNumber(limitOptions.maxRunSeconds ?? maxRunSeconds);
+  const idleTimeoutSec = parsePositiveNumber(
+    limitOptions.idleTimeoutSeconds ?? idleTimeoutSeconds,
+  );
+  const maxStepsParsed = parsePositiveNumber(limitOptions.maxSteps ?? maxSteps);
+  const lookupSessionOption = (source, sid) => {
+    if (!source) return undefined;
+    if (source instanceof Map) return source.get(sid);
+    if (typeof source === 'object') return source[sid];
+    return undefined;
+  };
+  const resolveSessionLimits = (sid) => {
+    const raw = lookupSessionOption(limitsBySession, sid);
+    const stored = getSessionMeta(sid)?.limits;
+    const limit = raw && typeof raw === 'object' ? raw : {};
+    const storedLimits = stored && typeof stored === 'object' ? stored : {};
+    const runSec =
+      parsePositiveNumber(limit.maxRunSeconds) ??
+      parsePositiveNumber(storedLimits.maxRunSeconds) ??
+      maxRunSec;
+    const idleSec =
+      parsePositiveNumber(limit.idleTimeoutSeconds) ??
+      parsePositiveNumber(storedLimits.idleTimeoutSeconds) ??
+      idleTimeoutSec;
+    const stepsParsed =
+      parsePositiveNumber(limit.maxSteps) ??
+      parsePositiveNumber(storedLimits.maxSteps) ??
+      maxStepsParsed;
+    let stepsLimit = null;
+    if (stepsParsed !== null) {
+      const floored = Math.floor(stepsParsed);
+      if (floored >= 1) stepsLimit = floored;
+    }
+    if (runSec !== null || idleSec !== null || stepsLimit !== null) {
+      recordSessionLimits(sid, {
+        maxRunSeconds: runSec,
+        idleTimeoutSeconds: idleSec,
+        maxSteps: stepsLimit,
+      });
+    }
+    return {
+      maxRunSec: runSec,
+      maxRunMs: runSec !== null ? Math.max(1, Math.round(runSec * 1000)) : null,
+      idleTimeoutSec: idleSec,
+      idleTimeoutMs: idleSec !== null ? Math.max(1, Math.round(idleSec * 1000)) : null,
+      maxStepsLimit: stepsLimit,
+    };
+  };
+
+  const evaluatePermission = (st, perm) => {
+    let decision = policy;
+    let reason = null;
+    if (typeof permissionEvaluator === 'function') {
+      try {
+        const res = permissionEvaluator(perm, st.sid);
+        if (typeof res === 'string') {
+          const normalized = res.trim().toLowerCase();
+          if (
+            normalized === 'once' ||
+            normalized === 'always' ||
+            normalized === 'reject' ||
+            normalized === 'ask'
+          ) {
+            decision = normalized;
+          }
+        } else if (res && typeof res === 'object') {
+          const rawDecision =
+            typeof res.decision === 'string' ? res.decision.trim().toLowerCase() : '';
+          if (
+            rawDecision === 'once' ||
+            rawDecision === 'always' ||
+            rawDecision === 'reject' ||
+            rawDecision === 'ask'
+          ) {
+            decision = rawDecision;
+          }
+          if (res.reason !== undefined && res.reason !== null) reason = res.reason;
+        }
+      } catch {
+        // Evaluator errors fall back to the configured permission policy.
+      }
+    }
+    return { decision, reason };
+  };
   const labelOf = (sid) => {
     if (!labels || typeof labels !== 'object') return undefined;
     const value = labels[sid];
@@ -403,6 +781,9 @@ export async function waitForSessions(options = {}) {
   };
 
   const formatFinal = (results, elapsedMs) => {
+    for (const r of results) {
+      if (r && !Array.isArray(r.approvedPermissions)) r.approvedPermissions = [];
+    }
     if (!multi) return results[0];
     const summary = {
       total: results.length,
@@ -461,6 +842,8 @@ export async function waitForSessions(options = {}) {
   let timeoutTimer = null;
   let heartbeatTimer = null;
   let reconcileTimer = null;
+  let idleTimer = null;
+  const limitTimers = new Set();
 
   const stateBySid = new Map();
   for (const sid of ids) {
@@ -474,6 +857,20 @@ export async function waitForSessions(options = {}) {
     ) {
       sinceNum = Number(rawSince);
     }
+    const resolvedLimits = resolveSessionLimits(sid);
+    const meta = getSessionMeta(sid);
+    const rawStartedAt = lookupSessionOption(startedAtBySession, sid);
+    const parsedStartedAt =
+      typeof rawStartedAt === 'number' && Number.isFinite(rawStartedAt)
+        ? rawStartedAt
+        : typeof meta?.startedAt === 'number' && Number.isFinite(meta.startedAt)
+          ? meta.startedAt
+          : startTime;
+    const rawLastActivity = meta?.lastActivityAt;
+    const lastActivityAt =
+      typeof rawLastActivity === 'number' && Number.isFinite(rawLastActivity)
+        ? rawLastActivity
+        : parsedStartedAt;
     stateBySid.set(sid, {
       sid,
       label: labelOf(sid),
@@ -482,9 +879,26 @@ export async function waitForSessions(options = {}) {
       result: null,
       pendingPermissions: [],
       lastActivity: null,
+      lastActivityAt,
+      sessionStartedAt: parsedStartedAt,
+      ...resolvedLimits,
       repliedIds: new Set(),
       checking: null,
       recheck: false,
+      currentTool: null,
+      lastToolSummary: null,
+      lastCommandSnippet: null,
+      currentStepStartedAt: null,
+      stepsCompleted: 0,
+      stepCount:
+        typeof meta?.stepCount === 'number' && Number.isFinite(meta.stepCount)
+          ? meta.stepCount
+          : 0,
+      completedTools: [],
+      recentLogTail: [],
+      guardRejections: [],
+      approvedPermissions: [],
+      limitEnforced: false,
     });
   }
   let unsettledCount = ids.length;
@@ -501,7 +915,59 @@ export async function waitForSessions(options = {}) {
     }
   };
 
+  const pushLogTail = (st, text) => {
+    if (!st) return;
+    const masked = maskSecrets(String(text ?? '')).trim();
+    if (!masked) return;
+    if (!Array.isArray(st.recentLogTail)) st.recentLogTail = [];
+    st.recentLogTail.push(masked);
+    if (st.recentLogTail.length > 10) {
+      st.recentLogTail.splice(0, st.recentLogTail.length - 10);
+    }
+  };
+
+  const recordCompletedTool = (st, toolName) => {
+    if (!st) return;
+    const name = typeof toolName === 'string' && toolName.trim() ? toolName.trim() : 'tool';
+    if (!Array.isArray(st.completedTools)) st.completedTools = [];
+    st.completedTools.push(name);
+    if (st.completedTools.length > 50) {
+      st.completedTools.splice(0, st.completedTools.length - 50);
+    }
+  };
+
+  const recordApprovedPermission = (st, perm, decision) => {
+    if (!st || !perm) return;
+    if (decision !== 'once' && decision !== 'always') return;
+    let targetStr = '';
+    if (Array.isArray(perm.resources) && perm.resources.length > 0) {
+      targetStr = perm.resources.join(', ');
+    } else if (perm.message !== undefined && perm.message !== null) {
+      targetStr = String(perm.message);
+    }
+    const entry = {
+      id: perm.id ?? null,
+      tool: perm.action ?? 'unknown',
+      target: maskSecrets(targetStr).slice(0, 160),
+      decision,
+      timestamp: Date.now(),
+    };
+    if (!Array.isArray(st.approvedPermissions)) st.approvedPermissions = [];
+    st.approvedPermissions.push(entry);
+    if (st.approvedPermissions.length > 100) {
+      st.approvedPermissions.splice(0, st.approvedPermissions.length - 100);
+    }
+  };
+
   const cleanup = () => {
+    for (const timer of limitTimers) {
+      clearTimeout(timer);
+    }
+    limitTimers.clear();
+    if (idleTimer) {
+      clearInterval(idleTimer);
+      idleTimer = null;
+    }
     if (timeoutTimer) {
       clearTimeout(timeoutTimer);
       timeoutTimer = null;
@@ -545,6 +1011,20 @@ export async function waitForSessions(options = {}) {
     if (resolveFinish) resolveFinish(kind);
   };
 
+  const withSessionExtras = (result, st) => {
+    if (!result || typeof result !== 'object') return result;
+    if (!result.progressSnapshot) result.progressSnapshot = buildProgressSnapshot(st);
+    if (st && Array.isArray(st.guardRejections) && st.guardRejections.length > 0) {
+      result.guardRejections = st.guardRejections.map((r) => ({ ...r }));
+    }
+    if (st && Array.isArray(st.approvedPermissions)) {
+      result.approvedPermissions = st.approvedPermissions.map((r) => ({ ...r }));
+    } else if (!Array.isArray(result.approvedPermissions)) {
+      result.approvedPermissions = [];
+    }
+    return result;
+  };
+
   const makePermissionResult = (st, pendingPermissions) => {
     const result = {
       sessionID: st.sid,
@@ -556,6 +1036,10 @@ export async function waitForSessions(options = {}) {
       error: null,
       hint: HINT_PERMISSION,
       lastActivity: st.lastActivity,
+      progressSnapshot: buildProgressSnapshot(st),
+      approvedPermissions: Array.isArray(st.approvedPermissions)
+        ? st.approvedPermissions.map((r) => ({ ...r }))
+        : [],
     };
     return withLabel(result, st.label);
   };
@@ -571,6 +1055,9 @@ export async function waitForSessions(options = {}) {
       error: message || 'Unknown error',
       hint: HINT_ERROR,
       lastActivity: st.lastActivity,
+      approvedPermissions: Array.isArray(st.approvedPermissions)
+        ? st.approvedPermissions.map((r) => ({ ...r }))
+        : [],
     };
     return withLabel(result, st.label);
   };
@@ -578,6 +1065,20 @@ export async function waitForSessions(options = {}) {
   const settleSession = (st, result) => {
     if (st.settled || finished) return false;
     st.settled = true;
+    clearBackgroundMaxRun(st.sid);
+    if (result && (result.status === 'failed' || result.status === 'error')) {
+      const info = classifyQuotaError(result.error ?? result.hint ?? result);
+      if (info.isQuotaError) {
+        result.quotaExceeded = true;
+        result.errorCode = info.kind;
+        result.retryAfterSeconds = info.retryAfterSeconds;
+        result.hint = buildQuotaHint(info);
+      }
+    }
+    if (result && isSettledStatus(result.status)) {
+      recordSessionEnd(st.sid, Date.now());
+    }
+    withSessionExtras(result, st);
     withLabel(result, st.label);
     st.result = result;
     unsettledCount -= 1;
@@ -593,19 +1094,78 @@ export async function waitForSessions(options = {}) {
     } else if (result.status === 'error') {
       emitProgress(`error: ${result.error ?? 'unknown'}`);
     }
-    if (unsettledCount <= 0) requestFinish('done');
+    if (multi && returnOnFirstDone) requestFinish('first_done');
+    else if (unsettledCount <= 0) requestFinish('done');
     return true;
   };
 
-  const performReply = async (st, perm) => {
+  const enforceLimit = async (st, reason, message) => {
+    if (!st || st.settled || finished || st.limitEnforced) return;
+    st.limitEnforced = true;
+    pushLogTail(st, `limit exceeded: ${reason}`);
+    try {
+      if (typeof bridge.interruptSession === 'function') {
+        await bridge.interruptSession(st.sid, { resume: false });
+      }
+    } catch {
+      // Best-effort interrupt; continue gathering the partial turn.
+    }
+    let partial = { partialText: '', completedTools: [], lastMessageID: null };
+    try {
+      if (typeof bridge.getMessages === 'function') {
+        const messages = await bridge.getMessages(st.sid, { order: 'desc', limit: 20 });
+        partial = extractPartialTurn(messages);
+      }
+    } catch {
+      // Best-effort partial turn; fall back to progress state only.
+    }
+    if (st.settled || finished) return;
+    const partialText = typeof partial.partialText === 'string' ? partial.partialText : '';
+    const mergedTools = mergeCompletedTools(st.completedTools, partial.completedTools);
+    st.completedTools = mergedTools.slice(-50);
+    const result = {
+      sessionID: st.sid,
+      status: 'interrupted',
+      outcome: 'interrupted',
+      interruptedReason: reason,
+      elapsedMs: elapsed(),
+      text: partialText,
+      partialText,
+      completedTools: mergedTools,
+      lastMessageID: partial.lastMessageID ?? null,
+      progressSnapshot: buildProgressSnapshot(st),
+      pendingPermissions: Array.isArray(st.pendingPermissions) ? st.pendingPermissions : [],
+      error: message || `limit exceeded: ${reason}`,
+      hint: null,
+      lastActivity: st.lastActivity,
+    };
+    settleSession(st, result);
+  };
+
+  const performReply = async (st, perm, decision = policy, reason = null) => {
     if (!perm || perm.id === null || perm.id === undefined) return false;
     if (st.repliedIds.has(perm.id)) return false;
     st.repliedIds.add(perm.id);
-    st.lastActivity = `permission ${policy}: ${perm.action}`;
-    emitProgress(`permission ${policy}: ${perm.action}`);
+    const effective = decision || policy;
+    st.lastActivity = `permission ${effective}: ${perm.action}`;
+    st.lastActivityAt = Date.now();
+    emitProgress(`permission ${effective}: ${perm.action}`);
+    if (effective === 'reject') {
+      if (!Array.isArray(st.guardRejections)) st.guardRejections = [];
+      st.guardRejections.push({
+        id: perm.id,
+        action: perm.action,
+        resources: Array.isArray(perm.resources) ? [...perm.resources] : [],
+        reason: reason ?? null,
+      });
+      pushLogTail(st, `permission rejected: ${perm.action}`);
+    } else {
+      recordApprovedPermission(st, perm, effective);
+      pushLogTail(st, `permission ${effective}: ${perm.action}`);
+    }
     try {
       if (typeof bridge.replyPermission === 'function') {
-        await bridge.replyPermission(st.sid, perm.id, policy);
+        await bridge.replyPermission(st.sid, perm.id, effective);
       }
     } catch {
       // Ignore auto-reply failures; the session stays pending and may time out.
@@ -643,19 +1203,27 @@ export async function waitForSessions(options = {}) {
       );
     st.pendingPermissions = perms;
     if (perms.length > 0) {
-      if (policy === 'ask') {
-        const first = perms[0];
-        st.lastActivity = `permission requested: ${first.action}`;
-        emitProgress(`permission requested: ${first.action}`);
-        settleSession(st, makePermissionResult(st, perms));
-        return;
-      }
+      const askPerms = [];
       for (const perm of perms) {
+        const { decision, reason } = evaluatePermission(st, perm);
+        if (decision === 'ask') {
+          askPerms.push(perm);
+          continue;
+        }
         if (perm.id === null || perm.id === undefined) continue;
         if (!st.repliedIds.has(perm.id)) {
-          await performReply(st, perm);
+          await performReply(st, perm, decision, reason);
           if (isStopped()) return;
         }
+      }
+      if (askPerms.length > 0) {
+        const first = askPerms[0];
+        st.lastActivity = `permission requested: ${first.action}`;
+        st.lastActivityAt = Date.now();
+        pushLogTail(st, `permission requested: ${first.action}`);
+        emitProgress(`permission requested: ${first.action}`);
+        settleSession(st, makePermissionResult(st, askPerms));
+        return;
       }
     }
 
@@ -752,19 +1320,22 @@ export async function waitForSessions(options = {}) {
     if (!st || st.settled || finished) return;
     const action = perm?.action ?? 'permission';
     st.lastActivity = `permission requested: ${action}`;
+    st.lastActivityAt = Date.now();
+    pushLogTail(st, `permission requested: ${action}`);
     emitProgress(`permission requested: ${action}`);
     if (!perm || perm.id === null || perm.id === undefined) {
       checkCompletion(sid).catch(() => {});
       return;
     }
-    if (policy === 'ask') {
+    const { decision, reason } = evaluatePermission(st, perm);
+    if (decision === 'ask') {
       const existing = Array.isArray(st.pendingPermissions) ? st.pendingPermissions : [];
       const merged = existing.some((p) => p && p.id === perm.id) ? existing : [perm, ...existing];
       st.pendingPermissions = merged;
       settleSession(st, makePermissionResult(st, merged));
       return;
     }
-    performReply(st, perm)
+    performReply(st, perm, decision, reason)
       .then(() => {
         if (!st.settled && !finished) checkCompletion(sid).catch(() => {});
       })
@@ -798,6 +1369,9 @@ export async function waitForSessions(options = {}) {
       if (!st || st.settled) return;
       const perm = normalizePermission(payload, sid);
       st.lastActivity = `permission replied${perm.action && perm.action !== 'unknown' ? `: ${perm.action}` : ''}`;
+      st.lastActivityAt = Date.now();
+      recordSessionActivity(sid, st.lastActivityAt);
+      pushLogTail(st, st.lastActivity);
       emitProgress(st.lastActivity);
       return;
     }
@@ -805,10 +1379,14 @@ export async function waitForSessions(options = {}) {
     if (!sid) return;
     const st = stateBySid.get(sid);
     if (!st || st.settled) return;
+    const now = Date.now();
+    st.lastActivityAt = now;
+    recordSessionActivity(sid, now);
 
     switch (type) {
       case 'session.idle': {
         st.lastActivity = 'session idle';
+        pushLogTail(st, 'session idle');
         emitProgress('session idle');
         checkCompletion(sid).catch(() => {});
         return;
@@ -823,16 +1401,19 @@ export async function waitForSessions(options = {}) {
         const isIdle = payload?.idle === true || statusStr.toLowerCase().includes('idle');
         if (isIdle) {
           st.lastActivity = 'session idle';
+          pushLogTail(st, 'session idle');
           emitProgress('session idle');
           checkCompletion(sid).catch(() => {});
         } else if (statusStr) {
           st.lastActivity = `status: ${statusStr}`;
+          pushLogTail(st, st.lastActivity);
           emitProgress(`status: ${statusStr}`);
         }
         return;
       }
       case 'session.execution.started': {
         st.lastActivity = 'execution started';
+        pushLogTail(st, st.lastActivity);
         emitProgress('execution started');
         return;
       }
@@ -841,41 +1422,76 @@ export async function waitForSessions(options = {}) {
       case 'session.execution.interrupted': {
         const suffix = type.slice('session.execution.'.length);
         st.lastActivity = `execution ${suffix}`;
+        pushLogTail(st, st.lastActivity);
         emitProgress(`execution ${suffix}`);
         checkCompletion(sid).catch(() => {});
         return;
       }
       case 'session.step.started': {
+        st.stepCount += 1;
+        recordSessionStep(sid, st.stepCount);
+        st.currentStepStartedAt = now;
         st.lastActivity = 'step started';
+        pushLogTail(st, 'step started');
         emitProgress('step started');
+        if (st.maxStepsLimit !== null && st.stepCount > st.maxStepsLimit) {
+          enforceLimit(st, 'max_steps', `maxSteps reached (${st.maxStepsLimit})`).catch(() => {});
+        }
         return;
       }
       case 'session.step.ended':
       case 'session.step.completed': {
+        st.stepsCompleted += 1;
+        st.currentStepStartedAt = null;
         st.lastActivity = 'step completed';
+        pushLogTail(st, 'step completed');
         emitProgress('step completed');
         return;
       }
       case 'session.tool.called':
       case 'session.tool.started': {
         const toolName = extractToolName(payload);
+        st.currentTool = toolName;
+        if (st.currentStepStartedAt === null) st.currentStepStartedAt = now;
+        const snippet = extractCommandSnippet(payload);
+        if (snippet) st.lastCommandSnippet = snippet;
+        st.lastToolSummary = summarizeToolActivity(toolName, payload, st.lastToolSummary);
         st.lastActivity = `tool: ${toolName}`;
+        pushLogTail(st, `tool started: ${st.lastToolSummary}`);
         emitProgress(`tool: ${toolName}`);
         return;
       }
       case 'session.tool.success':
       case 'session.tool.failed':
-      case 'session.tool.completed':
-      case 'session.tool.progress': {
+      case 'session.tool.completed': {
         const toolName = extractToolName(payload);
+        st.currentTool = null;
+        const snippet = extractCommandSnippet(payload);
+        if (snippet) st.lastCommandSnippet = snippet;
+        st.lastToolSummary = summarizeToolActivity(toolName, payload, st.lastToolSummary);
+        recordCompletedTool(st, toolName);
         st.lastActivity = `tool: ${toolName}`;
         const suffix = type.slice('session.tool.'.length);
+        pushLogTail(st, `tool ${suffix}: ${st.lastToolSummary}`);
         emitProgress(`tool ${suffix}: ${toolName}`);
+        return;
+      }
+      case 'session.tool.progress': {
+        const toolName = extractToolName(payload);
+        if (!st.currentTool) st.currentTool = toolName;
+        if (st.currentStepStartedAt === null) st.currentStepStartedAt = now;
+        const snippet = extractCommandSnippet(payload);
+        if (snippet) st.lastCommandSnippet = snippet;
+        st.lastToolSummary = summarizeToolActivity(toolName, payload, st.lastToolSummary);
+        st.lastActivity = `tool: ${toolName}`;
+        pushLogTail(st, `tool progress: ${st.lastToolSummary}`);
+        emitProgress(`tool progress: ${toolName}`);
         return;
       }
       case 'session.inbox.enqueued':
       case 'session.inbox.delivered': {
         st.lastActivity = type === 'session.inbox.enqueued' ? 'inbox enqueued' : 'inbox delivered';
+        pushLogTail(st, st.lastActivity);
         return;
       }
       default:
@@ -973,6 +1589,51 @@ export async function waitForSessions(options = {}) {
     if (typeof reconcileTimer.unref === 'function') reconcileTimer.unref();
   }
 
+  for (const sid of ids) {
+    const st = stateBySid.get(sid);
+    if (!st || st.maxRunMs === null) continue;
+    const elapsedSinceStart = Math.max(0, Date.now() - st.sessionStartedAt);
+    const remainingMs = Math.max(0, st.maxRunMs - elapsedSinceStart);
+    const timer = setTimeout(() => {
+      if (finished) return;
+      const current = stateBySid.get(sid);
+      if (current && !current.settled && !current.limitEnforced) {
+        enforceLimit(
+          current,
+          'max_run_seconds',
+          `maxRunSeconds exceeded (${current.maxRunSec}s)`,
+        ).catch(() => {});
+      }
+    }, remainingMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    limitTimers.add(timer);
+  }
+
+  const idleTimeoutValues = ids
+    .map((sid) => stateBySid.get(sid)?.idleTimeoutMs)
+    .filter((value) => value !== null && value !== undefined);
+  if (idleTimeoutValues.length > 0) {
+    const minIdleTimeoutMs = Math.min(...idleTimeoutValues);
+    const idleIntervalMs = Math.max(10, Math.min(1000, Math.floor(minIdleTimeoutMs / 4) || 1));
+    idleTimer = setInterval(() => {
+      if (finished) return;
+      const current = Date.now();
+      for (const sid of ids) {
+        const st = stateBySid.get(sid);
+        if (!st || st.settled || st.limitEnforced) continue;
+        if (st.idleTimeoutMs === null) continue;
+        if (current - st.lastActivityAt >= st.idleTimeoutMs) {
+          enforceLimit(
+            st,
+            'idle_timeout',
+            `idleTimeoutSeconds exceeded (${st.idleTimeoutSec}s without activity)`,
+          ).catch(() => {});
+        }
+      }
+    }, idleIntervalMs);
+    if (typeof idleTimer.unref === 'function') idleTimer.unref();
+  }
+
   if (externalSignal) {
     abortListener = () => {
       if (finished) return;
@@ -987,15 +1648,24 @@ export async function waitForSessions(options = {}) {
   const finalResults = ids.map((sid) => {
     const st = stateBySid.get(sid);
     if (st && st.settled && st.result) return st.result;
-    return makeRunningResult({
+    const running = makeRunningResult({
       sid,
       label: st?.label,
       elapsedMs: elapsed(),
       pendingPermissions: st?.pendingPermissions ?? [],
       lastActivity: st?.lastActivity ?? null,
       hint: HINT_RUNNING,
+      progressSnapshot: buildProgressSnapshot(st),
     });
+    return st ? withSessionExtras(running, st) : running;
   });
+  for (const sid of ids) {
+    const st = stateBySid.get(sid);
+    if (st && !st.settled && st.maxRunMs !== null) {
+      const remainingMs = st.maxRunMs - Math.max(0, Date.now() - st.sessionStartedAt);
+      scheduleBackgroundMaxRun(bridge, sid, remainingMs, st.maxRunSec);
+    }
+  }
   const finalElapsed = elapsed();
   return formatFinal(finalResults, finalElapsed);
 }

@@ -337,25 +337,75 @@ test('opencode_catalog forwards filters and returns compact fields via real brid
   assert.equal(all.isError, false);
   const allPayload = all.structuredContent;
   assert.equal(allPayload.directory, null);
+  assert.equal(allPayload.format, 'compact');
   assert.deepEqual(allPayload.models, [
-    { ref: 'provA/m1#low,high', providerID: 'provA', id: 'm1', name: 'Model One', variants: ['low', 'high'] },
-    { ref: 'provB/m2', providerID: 'provB', id: 'm2', name: 'Model Two', variants: [] },
+    {
+      id: 'm1',
+      ref: 'provA/m1#low,high',
+      speedTier: 'balanced',
+      latencyHint: 'medium',
+      recommendedFor: ['code', 'review'],
+    },
+    {
+      id: 'm2',
+      ref: 'provB/m2',
+      speedTier: 'balanced',
+      latencyHint: 'medium',
+      recommendedFor: ['code', 'review'],
+    },
   ]);
   assert.deepEqual(allPayload.agents, [
-    { id: 'general', name: 'General', mode: 'primary', description: 'General agent' },
+    { id: 'general', description: 'General agent' },
   ]);
   assert.deepEqual(allPayload.commands, [
     { name: 'swarm', description: 'Run swarm' },
     { name: 'review', description: 'Review changes' },
   ]);
   assert.deepEqual(allPayload.skills, [
-    { id: 'opencode', name: 'OpenCode', description: 'Delegate' },
+    { id: 'opencode', description: 'Delegate' },
   ]);
   assert.deepEqual(allPayload.mcp, [
     { name: 'foo', status: 'connected' },
     { name: 'bar', status: 'unknown' },
   ]);
   assert.deepEqual(JSON.parse(all.content[0].text), allPayload);
+
+  const verbose = await callTool('opencode_catalog', { verbose: true }, ctx);
+  assert.equal(verbose.isError, false);
+  const verbosePayload = verbose.structuredContent;
+  assert.equal(verbosePayload.format, 'full');
+  assert.deepEqual(verbosePayload.models, [
+    {
+      ref: 'provA/m1#low,high',
+      providerID: 'provA',
+      id: 'm1',
+      name: 'Model One',
+      variants: ['low', 'high'],
+      speedTier: 'balanced',
+      latencyHint: 'medium',
+      recommendedFor: ['code', 'review'],
+    },
+    {
+      ref: 'provB/m2',
+      providerID: 'provB',
+      id: 'm2',
+      name: 'Model Two',
+      variants: [],
+      speedTier: 'balanced',
+      latencyHint: 'medium',
+      recommendedFor: ['code', 'review'],
+    },
+  ]);
+  assert.deepEqual(verbosePayload.agents, [
+    { id: 'general', name: 'General', mode: 'primary', description: 'General agent' },
+  ]);
+  assert.deepEqual(verbosePayload.skills, [
+    { id: 'opencode', name: 'OpenCode', description: 'Delegate' },
+  ]);
+
+  const fullExplicit = await callTool('opencode_catalog', { format: 'full' }, ctx);
+  assert.equal(fullExplicit.structuredContent.format, 'full');
+  assert.equal(fullExplicit.structuredContent.models[0].providerID, 'provA');
 
   const expectedAuth = `Basic ${Buffer.from('opencode:bridge-pw').toString('base64')}`;
   for (const f of fetched) {
@@ -1160,8 +1210,18 @@ test('tools metadata, isWaitingTool, unknown tool and readResource opencode://ca
   assert.equal(resource.contents[0].uri, 'opencode://catalog');
   assert.equal(resource.contents[0].mimeType, 'application/json');
   const parsed = JSON.parse(resource.contents[0].text);
-  assert.deepEqual(parsed, buildCatalogFixture());
-  assert.equal(resource.contents[0].text, JSON.stringify(buildCatalogFixture(), null, 2));
+  const fixture = buildCatalogFixture();
+  assert.equal(parsed.format, 'full');
+  assert.equal(parsed.directory, fixture.directory);
+  assert.deepEqual(
+    parsed.models.map((m) => ({ ref: m.ref, providerID: m.providerID, id: m.id, name: m.name, variants: m.variants })),
+    fixture.models,
+  );
+  assert.deepEqual(parsed.agents, fixture.agents);
+  assert.deepEqual(parsed.commands, fixture.commands);
+  assert.deepEqual(parsed.skills, fixture.skills);
+  assert.deepEqual(parsed.mcp, fixture.mcp);
+  assert.equal(resource.contents[0].text, JSON.stringify(parsed, null, 2));
 
   const unknown = await callTool('nope', {}, toolCtx(mock.bridge));
   assert.equal(unknown.isError, true);

@@ -12,7 +12,9 @@ description: >-
 Use the `opencode` MCP tools (Streamable HTTP or stdio proxy); never call OpenCode HTTP APIs directly or invent IDs.
 
 - **Delegate vs. stay native**: delegate when the user asks for OpenCode, an OpenCode-only model/variant/agent/skill, `/swarm` or another slash command, parallel batch work, or continuing a `sessionID`; stay native for trivial edits, quick lookups, or general work where OpenCode adds no capability.
-- **Discover first**: read `opencode://catalog` (or call `opencode_catalog`) before choosing models, agents, commands, or skills; use `provider/model#variant` with IDs from the catalog.
+- **Discover first**: read `opencode://catalog` (or call `opencode_catalog`) before choosing models, agents, commands, or skills; the catalog is compact by default, so pass `verbose: true` only when full metadata (name/mode/variants) is needed.
+- **Use catalog IDs, not display names**: always pass catalog `id` values such as `agent: "general"` (lowercase), never display `name` values; use `provider/model#variant` with catalog refs.
+- **Quota/rate limits**: on `quotaExceeded: true`, honor `retryAfterSeconds` or pass `fallbackModels` to `opencode_run`/`opencode_batch`; never retry silently.
 - **Defaults and commands**: default to `agent: "general"` unless the user requests another catalog agent; use `opencode_command` (never `opencode_send`) for `/swarm` and other registered slash commands.
 - **Run shapes**: use `opencode_run` for new work, `opencode_send` for follow-ups, and `opencode_batch` for parallel jobs.
 - **Sessions**: always report the returned `sessionID` to the user and reuse it for follow-ups.
