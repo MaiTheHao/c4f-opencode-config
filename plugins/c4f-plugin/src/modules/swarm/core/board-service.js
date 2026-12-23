@@ -19,7 +19,7 @@ const USAGE_HINTS = Object.freeze({
     'action must be one of: status, models, title, add, kill, model, channel; example: swarm{action:"status"} or swarm{action:"add", name:"builder", brief:"..."}',
   op: 'op must be one of: create, archive, subscribe, unsubscribe, list; example: swarm{action:"channel", op:"list"}',
   workspace:
-    'workspace must be one of: inherit, share, branch; example: swarm{action:"add", name:"builder", brief:"...", workspace:"share"}',
+    'workspace must be one of: inherit, share; example: swarm{action:"add", name:"builder", brief:"...", workspace:"share"}',
   model:
     'model format is provider/id or provider/id#variant (variant requires model and must not contain #); example: model:"opencode-go/deepseek-v4.1-flash#high"',
   agent:
@@ -33,7 +33,7 @@ const USAGE_HINTS = Object.freeze({
     'channels must be an array of valid channel names (lowercase, start with a letter, up to 24 chars a-z0-9-); example: channels:["main","alerts"]',
   description: 'topic must be a non-empty string up to 512 chars',
   discard_changes:
-    'discard_changes must be boolean; pass true only to intentionally discard dirty or unmerged share/branch changes on kill',
+    'discard_changes must be boolean; pass true only to intentionally discard dirty or unmerged share changes on kill',
   all: 'all must be boolean; on model, all:true (or name:"all") targets all live peers the caller may manage',
   n: 'n must be an integer >= 1; example: swarm{action:"add", name:"builder", brief:"...", n:2}',
   tasks:

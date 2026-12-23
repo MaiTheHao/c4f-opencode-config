@@ -314,7 +314,7 @@ const EXPECTED_TOOL_SCHEMAS = {
       model: { type: 'string' },
       variant: { type: 'string' },
       agent: { type: 'string' },
-      workspace: { type: 'string', enum: ['inherit', 'share', 'branch'] },
+      workspace: { type: 'string', enum: ['inherit', 'share'] },
       channels: { type: 'array', items: { type: 'string' } },
       discard_changes: { type: 'boolean' },
       all: { type: 'boolean' },
@@ -427,7 +427,7 @@ test('toolsSchemasStayMinimalAndPreserveEnumsAndRequired', () => {
   assert.deepEqual(byName.swarm.input.properties.action.enum, [
     'status', 'models', 'title', 'add', 'kill', 'model', 'channel',
   ]);
-  assert.deepEqual(byName.swarm.input.properties.workspace.enum, ['inherit', 'share', 'branch']);
+  assert.deepEqual(byName.swarm.input.properties.workspace.enum, ['inherit', 'share']);
   assert.deepEqual(byName.swarm.input.properties.op.enum, [
     'create', 'archive', 'subscribe', 'unsubscribe', 'list',
   ]);
@@ -467,9 +467,10 @@ test('rolePromptsEmbedSwarmToolReferenceWithoutPointerPhrases', () => {
   for (const action of ['status', 'models', 'title', 'add', 'kill', 'model', 'channel']) {
     assert.match(reference, new RegExp(`\\b${action}\\b`));
   }
-  for (const workspace of ['inherit', 'share', 'branch']) {
+  for (const workspace of ['inherit', 'share']) {
     assert.match(reference, new RegExp(`\\b${workspace}\\b`));
   }
+  assert.doesNotMatch(reference, /inherit\|share\|branch/);
   for (const op of ['create', 'archive', 'subscribe', 'unsubscribe', 'list']) {
     assert.match(reference, new RegExp(`\\b${op}\\b`));
   }
@@ -539,8 +540,15 @@ test('validationErrorsIncludeActionableUsageHints', async (t) => {
   await assert.rejects(
     () => container.boardService.swarm(space.id, member, { action: 'add', name: 'peer1', brief: 'x', workspace: 'bogus' }),
     (err) => err.code === 'INVALID_ACTION'
-      && /inherit, share, branch/.test(err.message)
+      && /inherit, share/.test(err.message)
+      && !/branch/.test(err.message)
       && /workspace:"share"/.test(err.message),
+  );
+  await assert.rejects(
+    () => container.boardService.swarm(space.id, member, { action: 'add', name: 'peer1', brief: 'x', workspace: 'branch' }),
+    (err) => err.code === 'INVALID_ACTION'
+      && /inherit, share/.test(err.message)
+      && !/branch/.test(err.message),
   );
   await assert.rejects(
     () => container.boardService.swarm(space.id, member, { action: 'kill', name: 'peer1', variant: 'high' }),
@@ -572,7 +580,7 @@ test('validationErrorsIncludeActionableUsageHints', async (t) => {
   );
 });
 
-test('swarmToolAddIncludesWorkspaceLandingOnlyForShareOrBranch', async () => {
+test('swarmToolAddIncludesWorkspaceLandingOnlyForShare', async () => {
   const tools = [];
   const ctx = {
     tool: {
@@ -607,6 +615,7 @@ test('swarmToolAddIncludesWorkspaceLandingOnlyForShareOrBranch', async () => {
   for (const input of [
     { action: 'add', name: 'p1', brief: 'do', workspace: 'inherit' },
     { action: 'add', name: 'p1', brief: 'do' },
+    { action: 'add', name: 'p1', brief: 'do', workspace: 'branch' },
   ]) {
     const result = await swarmTool.execute(input, { sessionID: 'ses-1' });
     const parsed = JSON.parse(result.content);

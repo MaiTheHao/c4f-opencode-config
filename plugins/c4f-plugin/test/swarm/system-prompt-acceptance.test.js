@@ -103,8 +103,9 @@ test('acceptance: prompt budget and forbidden legacy tokens', () => {
   assert.equal(owner.length <= 5800, true, `owner length ${owner.length}`);
   assert.equal(peer.split('[done]').length - 1, 1);
   for (const prompt of [peer, owner]) {
-    assert.doesNotMatch(prompt, /cherry-pick/);
+    assert.match(prompt, /never cherry-pick/);
     assert.doesNotMatch(prompt, /refs\/swarm/);
+    assert.doesNotMatch(prompt, /branch is an isolated clone/i);
     assert.doesNotMatch(prompt, /Available agents/);
     assert.doesNotMatch(prompt, /Reference is in/i);
     assert.doesNotMatch(prompt, /action=help|action="help"/i);
@@ -142,7 +143,7 @@ test('acceptance: swarm prompt is appended after host system part', () => {
   assert.equal(swarmIndex > hostIndex, true);
 });
 
-test('acceptance: workspace landing included for share and branch only', async () => {
+test('acceptance: workspace landing included for share only', async () => {
   const { tools, ctx } = makeToolsCtx();
   const boardService = {
     resolveSession: () => ({ space: 'sw-1', member: { name: 'coordinator', addedBy: null } }),
@@ -154,19 +155,18 @@ test('acceptance: workspace landing included for share and branch only', async (
   registerTools(ctx, { boardService, runtime: {} });
   const swarmTool = tools.find((tool) => tool.name === 'swarm');
 
-  for (const workspace of ['share', 'branch']) {
-    const result = await swarmTool.execute(
-      { action: 'add', name: 'p1', brief: 'do', workspace },
-      { sessionID: 'ses-1' },
-    );
-    const parsed = JSON.parse(result.content);
-    assert.equal(parsed.workspaceLanding, prompts.WORKSPACE_LANDING_TEXT);
-    assert.equal(result.content.includes(prompts.WORKSPACE_LANDING_TEXT), true);
-  }
+  const result = await swarmTool.execute(
+    { action: 'add', name: 'p1', brief: 'do', workspace: 'share' },
+    { sessionID: 'ses-1' },
+  );
+  const parsed = JSON.parse(result.content);
+  assert.equal(parsed.workspaceLanding, prompts.WORKSPACE_LANDING_TEXT);
+  assert.equal(result.content.includes(prompts.WORKSPACE_LANDING_TEXT), true);
 
   for (const input of [
     { action: 'add', name: 'p1', brief: 'do', workspace: 'inherit' },
     { action: 'add', name: 'p1', brief: 'do' },
+    { action: 'add', name: 'p1', brief: 'do', workspace: 'branch' },
     { action: 'status' },
   ]) {
     const result = await swarmTool.execute(input, { sessionID: 'ses-1' });

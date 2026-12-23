@@ -9,9 +9,11 @@
  * `ctx?.location?.directory` (W3) and threads `ctx` into the container.
  */
 
+import path from 'node:path';
 import { disposeAll, safeDispose } from '../../../shared/index.js';
 import { createSwarmContainer } from './container.js';
 import { registerSwarmAgents } from '../agents/register.js';
+import { resolveSharedRoot } from '../adapters/workspace-git/workspace.js';
 import { registerTools } from '../adapters/opencode-plugin/tools.js';
 import { registerCommand } from '../adapters/opencode-plugin/command.js';
 import {
@@ -32,11 +34,16 @@ export function createSwarmPlugin(opts = {}) {
     id: PLUGIN_ID,
     async setup(ctx) {
       const rootDir = options.rootDir ?? ctx?.location?.directory ?? process.cwd();
+      const sharedRoot = options.sharedRoot ?? await resolveSharedRoot(rootDir);
+      const workspaceRoot = options.workspaceRoot
+        ?? path.join(sharedRoot, 'local', 'agents', 'worktrees');
 
       const container = createSwarmContainer({
         ...options,
         ctx,
         rootDir,
+        stateRoot: sharedRoot,
+        workspaceRoot,
       });
 
       const registrations = [];

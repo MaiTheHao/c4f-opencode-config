@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm, writeFile, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createWorkspaceManager } from '../../src/modules/swarm/adapters/workspace-git/workspace.js';
+import { createWorkspaceManager, resolveSharedRoot } from '../../src/modules/swarm/adapters/workspace-git/workspace.js';
 import { createSqliteBoardBackend } from '../../src/modules/swarm/adapters/storage-sqlite/backend.js';
 import { createWakeEngine } from '../../src/modules/swarm/core/wake-engine.js';
 import { createBoardService } from '../../src/modules/swarm/core/board-service.js';
@@ -118,7 +118,7 @@ test('inspectMissingShareWorkspaceDoesNotThrow', async (t) => {
   });
 });
 
-test('cleanupMissingWorkspaceRemovesStaleBranchAndRef', async (t) => {
+test('cleanupMissingWorkspaceRemovesStaleBranch', async (t) => {
   const repo = await initRepo(t);
   const workspaceRoot = await makeWorkspaceRoot(t);
   const manager = createWorkspaceManager({ rootDir: repo, workspaceRoot });
@@ -141,26 +141,6 @@ test('cleanupMissingWorkspaceRemovesStaleBranchAndRef', async (t) => {
   });
   assert.deepEqual(shareCleanup, { removed: false });
   assert.equal(await branchExists(repo, `swarm/${space}/sharepeer`), false);
-
-  const branch = await manager.prepare({
-    space,
-    mode: 'branch',
-    name: 'branchpeer',
-    rootDir: repo,
-  });
-  const rootRef = `refs/swarm/${space}/branchpeer`;
-  await git(['update-ref', rootRef, 'HEAD'], repo);
-  assert.equal(await refExists(repo, rootRef), true);
-  await rm(branch.path, { recursive: true, force: true });
-  const branchCleanup = await manager.cleanup({
-    space,
-    mode: 'branch',
-    name: 'branchpeer',
-    rootDir: repo,
-    path: branch.path,
-  });
-  assert.deepEqual(branchCleanup, { removed: false });
-  assert.equal(await refExists(repo, rootRef), false);
 });
 
 test('prepareFailureRollsBackCreatedArtifactsOnly', async (t) => {
@@ -180,24 +160,121 @@ test('prepareFailureRollsBackCreatedArtifactsOnly', async (t) => {
   );
   assert.equal(await pathExists(join(sharePath, 'marker.txt')), true);
   assert.equal(await branchExists(repo, `swarm/${space}/keep`), true);
+});
 
-  // Branch mode: clone succeeds then checkout -b fails because root's default
-  // branch already has the target name. The new clone must be removed while
-  // pre-existing branch and root ref remain.
-  const name = 'partial';
-  const branchName = `swarm/${space}/${name}`;
-  await git(['branch', branchName, 'HEAD'], repo);
-  await git(['checkout', branchName], repo);
-  const rootRef = `refs/swarm/${space}/${name}`;
-  await git(['update-ref', rootRef, 'HEAD'], repo);
-  const clonePath = join(workspaceRoot, space, name);
-  await assert.rejects(
-    () => manager.prepare({ space, mode: 'branch', name, rootDir: repo }),
-    (err) => err.code === 'DELIVERY_FAILED',
+test('resolveSharedRootFindsMainCheckoutFromRepoSubdirWorktreeAndNonGit', async (t) => {
+  const repo = await initRepo(t);
+  assert.equal(await resolveSharedRoot(repo), resolve(repo));
+
+  const subdir = join(repo, 'nested', 'deeper');
+  await mkdir(subdir, { recursive: true });
+  assert.equal(await resolveSharedRoot(subdir), resolve(repo));
+
+  const worktree = join(await makeWorkspaceRoot(t), 'linked');
+  await git(['worktree', 'add', '-b', 'linked-worktree', worktree, 'HEAD'], repo);
+  assert.equal(await resolveSharedRoot(worktree), resolve(repo));
+
+  const nonGit = await makeWorkspaceRoot(t);
+  assert.equal(await resolveSharedRoot(nonGit), resolve(nonGit));
+  assert.equal(await resolveSharedRoot(join(nonGit, 'missing')), resolve(join(nonGit, 'missing')));
+});
+
+test('defaultShareWorkspacePathLivesUnderRepoLocalAndRejectsBranchMode', async (t) => {
+  const repo = await initRepo(t);
+  const manager = createWorkspaceManager({ rootDir: repo });
+  const space = 'sw-test-default';
+  const name = 'sharepeer';
+  const prepared = await manager.prepare({
+    space,
+    mode: 'share',
+    name,
+    rootDir: repo,
+  });
+  assert.equal(prepared.mode, 'share');
+  assert.equal(
+    prepared.path,
+    resolve(repo, 'local', 'agents', 'worktrees', space, name),
   );
-  assert.equal(await pathExists(clonePath), false);
-  assert.equal(await branchExists(repo, branchName), true);
-  assert.equal(await refExists(repo, rootRef), true);
+  assert.equal(prepared.branch, `swarm/${space}/${name}`);
+  assert.equal(await branchExists(repo, prepared.branch), true);
+
+  await assert.rejects(
+    () => manager.prepare({ space, mode: 'branch', name: 'branchpeer', rootDir: repo }),
+    (err) => err.code === 'INVALID_ACTION' && err.details?.field === 'mode',
+  );
+  await assert.rejects(
+    () => manager.inspect({ space, mode: 'branch', name, path: prepared.path, rootDir: repo }),
+    (err) => err.code === 'INVALID_ACTION' && err.details?.field === 'mode',
+  );
+  await assert.rejects(
+    () => manager.cleanup({ space, mode: 'branch', name, path: prepared.path, rootDir: repo }),
+    (err) => err.code === 'INVALID_ACTION' && err.details?.field === 'mode',
+  );
+
+  const cleaned = await manager.cleanup({
+    space,
+    mode: 'share',
+    name,
+    path: prepared.path,
+    rootDir: repo,
+  });
+  assert.deepEqual(cleaned, { removed: true });
+  assert.equal(await pathExists(prepared.path), false);
+  assert.equal(await branchExists(repo, prepared.branch), false);
+});
+
+test('legacyTmpWorkspacePathIsAcceptedByInspectAndCleanup', async (t) => {
+  const repo = await initRepo(t);
+  const legacyRoot = join(tmpdir(), 'opencode-swarm');
+  const space = `legacy-${process.pid}-${Date.now().toString(36)}`;
+  const name = 'legacypeer';
+  t.after(() => rm(join(legacyRoot, space), { recursive: true, force: true }));
+
+  const oldManager = createWorkspaceManager({ rootDir: repo, workspaceRoot: legacyRoot });
+  const prepared = await oldManager.prepare({
+    space,
+    mode: 'share',
+    name,
+    rootDir: repo,
+  });
+  assert.equal(prepared.path, resolve(legacyRoot, space, name));
+  assert.equal(await branchExists(repo, `swarm/${space}/${name}`), true);
+
+  const manager = createWorkspaceManager({ rootDir: repo });
+  const inspected = await manager.inspect({
+    space,
+    mode: 'share',
+    name,
+    path: prepared.path,
+    rootDir: repo,
+  });
+  assert.deepEqual(inspected, {
+    dirty: false,
+    unmerged: false,
+    head: (await git(['-C', prepared.path, 'rev-parse', 'HEAD'])).trim(),
+  });
+
+  const cleaned = await manager.cleanup({
+    space,
+    mode: 'share',
+    name,
+    path: prepared.path,
+    rootDir: repo,
+  });
+  assert.deepEqual(cleaned, { removed: true });
+  assert.equal(await pathExists(prepared.path), false);
+  assert.equal(await branchExists(repo, `swarm/${space}/${name}`), false);
+
+  await assert.rejects(
+    () => manager.cleanup({
+      space,
+      mode: 'share',
+      name,
+      path: join(legacyRoot, space, 'other'),
+      rootDir: repo,
+    }),
+    (err) => err.code === 'INVALID_ACTION' && err.details?.field === 'path',
+  );
 });
 
 test('killMissingWorkspacePeerUnblocksClose', async (t) => {

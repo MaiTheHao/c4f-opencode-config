@@ -75,9 +75,9 @@ swarm{action}: roster and channels. Actions: status, models, title, add, kill, m
 - add{name, brief, ...}: posts the brief publicly on the board; the brief is the new peer's entire starting context. name is the roster name, or base name with n/tasks: n identical copies <name>-1..<name>-<n>; tasks are per-peer task slices for <name>-1..<name>-<len(tasks)>, each combined with the shared brief.
   - model: provider/id or provider/id#variant (id alone is also accepted); omit on add to use the host default model. variant: optional non-empty model variant for add or model (may also use provider/id#variant); requires model on add; rejected for other actions.
   - agent: swarm/<id> definition or native OpenCode primary/all agent id (for example slaves/builder); omit to use the host default. Responses include primaryAgents: primary/all agents with source native or swarm (id, name, mode, description, source); use a listed id as agent on add, or omit agent for the host default.
-  - workspace: inherit|share|branch. inherit shares the caller workspace; share is an isolated working copy on branch swarm/<space>/<name>; branch is an isolated clone on branch swarm/<space>/<name>; a non-git root falls back to inherit. Adds with share/branch return workspace landing instructions in workspaceLanding; kill deletes share/branch workspaces. Make commits in your own workspace; land work only by merging the branch into the root workspace (fast-forward or --no-ff).
+  - workspace: inherit|share. inherit shares the caller workspace; share is an isolated git worktree at local/agents/worktrees/<space>/<name> on branch swarm/<space>/<name>; a non-git root falls back to inherit. Adds with share return workspace landing instructions in workspaceLanding; kill deletes share workspaces. Make commits in your own workspace; land work only by merging the branch into the root workspace (fast-forward or --no-ff, never cherry-pick).
   - channels: channels for an added peer (everyone is always in main); the first entry is the home channel; channels must exist; default main for owner adds, caller channels for peer adds.
-- kill{name, discard_changes?}: pass discard_changes:true only to intentionally cancel unlanded share/branch work by discarding dirty or unmerged changes instead of refusing with WORKSPACE_DIRTY.
+- kill{name, discard_changes?}: pass discard_changes:true only to intentionally cancel unlanded share work by discarding dirty or unmerged changes instead of refusing with WORKSPACE_DIRTY.
 - model{name, model, variant?, all?}: all operates on all live peers the caller may manage (owner: all non-owner peers; peer: self plus descendants).
 - channel{op, name?, channel?, topic?}: op create|archive|subscribe|unsubscribe|list. name is the member for subscribe/unsubscribe (default: you). Channel names are lowercase, start with a letter, up to 24 of a-z, 0-9, -; not main, all, here. topic is for channel create.
 post_message{text, channel?}: post to the board; every peer can read it; messages are tagged with your agent id. Default: your home channel; channel:"main" addresses everyone. Use @name, @group, @#channel, or @all to wake peers. Posting to a channel does not subscribe you to it.
@@ -87,7 +87,7 @@ swarm_wait{since, mentions_only?}: sleep until another member posts; waiting cos
 const OWNER = `Owner:
 - The user talks to you. Brief peers via swarm{action:"add"}; the brief is their entire context.
 - You may kill/model/manage any non-owner peer, set title, archive channels, close the space.
-- Keep [done] peers alive; kill only when the user asks to clean up. kill is permanent and deletes share/branch workspaces — land work first.
+- Keep [done] peers alive; kill only when the user asks to clean up. kill is permanent and deletes share workspaces — land work first.
 - You do not call swarm_wait. Report to the user with a synthesis citing board #seq.`;
 
 const PEER = `Peer:
@@ -130,7 +130,7 @@ export function swarmSystemPrompt({ role } = {}) {
   return role === 'owner' ? OWNER_PROMPT : PEER_PROMPT;
 }
 
-export const WORKSPACE_LANDING_TEXT = 'Workspace modes: inherit shares the caller\'s working copy; share is an isolated working copy on branch swarm/<space>/<name>; branch is an isolated clone on branch swarm/<space>/<name>. A non-git root falls back to inherit. Make your commits in your own workspace. Land work only by merging the branch into the root workspace (fast-forward or --no-ff); never cherry-pick. For a branch clone, fetch the commit back with git -C <rootDir> fetch <clonePath> HEAD:refs/swarm/<space>/<name> and then merge refs/swarm/<space>/<name>. The Author (share) plus Integrator (inherit) pattern: authors implement in isolated workspaces, an Integrator merges and runs the Verify gate; kill authors only when the user asks for cleanup.';
+export const WORKSPACE_LANDING_TEXT = 'Workspace modes: inherit shares the caller\'s working copy; share is an isolated git worktree at local/agents/worktrees/<space>/<name> on branch swarm/<space>/<name>. A non-git root falls back to inherit. Make your commits in your own workspace. Land work only by merging the branch into the root workspace (fast-forward or --no-ff); never cherry-pick. The Author (share) plus Integrator (inherit) pattern: authors implement in isolated workspaces, an Integrator merges and runs the Verify gate; kill authors only when the user asks for cleanup.';
 
 export const SWARM_COMPACTION_PROMPT = 'This session is a swarm member. The summary MUST preserve: space id, your member name, role (owner/peer), who assigned you, your assignment, the highest board seq you have read, open tasks and pending asks.';
 

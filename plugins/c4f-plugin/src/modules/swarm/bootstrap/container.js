@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { LIMITS } from '../contract/board-schemas.js';
 import { BusError } from '../contract/domain-errors.js';
 import { createRateLimiter } from '../core/rate-limiter.js';
@@ -28,12 +29,14 @@ import { SWARM_AGENT_DEFINITIONS } from '../agents/definitions/index.js';
  * @param {Object} [opts.prompts]
  * @param {Object} [opts.ctx]
  * @param {string} [opts.workspaceRoot]
+ * @param {string} [opts.stateRoot]
  * @returns {Object}
  */
 export function createSwarmContainer(opts = {}) {
   const options = opts && typeof opts === 'object' ? opts : {};
   const {
     rootDir = process.cwd(),
+    stateRoot,
     limits,
     clock,
     backend: backendOverride,
@@ -47,19 +50,22 @@ export function createSwarmContainer(opts = {}) {
   } = options;
 
   const effectiveLimits = { ...LIMITS, ...(limits ?? {}) };
+  const effectiveStateRoot = stateRoot ?? rootDir;
+  const effectiveWorkspaceRoot = workspaceRoot
+    ?? path.join(effectiveStateRoot, 'local', 'agents', 'worktrees');
   const registry = createSwarmAgentRegistry(
     definitionsOverride !== undefined ? definitionsOverride : SWARM_AGENT_DEFINITIONS,
   );
 
   const backend = backendOverride ?? createSqliteBoardBackend({
-    root: rootDir,
+    root: effectiveStateRoot,
     limits: effectiveLimits,
     clock,
   });
 
   const workspaceManager = workspaceManagerOverride ?? createWorkspaceManager({
     rootDir,
-    workspaceRoot,
+    workspaceRoot: effectiveWorkspaceRoot,
   });
 
   const resolvedPrompts = { ...defaultPrompts, ...(promptsOverride ?? {}) };
@@ -113,6 +119,8 @@ export function createSwarmContainer(opts = {}) {
     instructions,
     registry,
     rootDir,
+    stateRoot: effectiveStateRoot,
+    workspaceRoot: effectiveWorkspaceRoot,
     limits: effectiveLimits,
   };
 }

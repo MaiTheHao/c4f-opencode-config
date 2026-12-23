@@ -33,7 +33,7 @@ const EXPECTED_SCHEMAS = {
       model: { type: 'string' },
       variant: { type: 'string' },
       agent: { type: 'string' },
-      workspace: { type: 'string', enum: ['inherit', 'share', 'branch'] },
+      workspace: { type: 'string', enum: ['inherit', 'share'] },
       channels: { type: 'array', items: { type: 'string' } },
       discard_changes: { type: 'boolean' },
       all: { type: 'boolean' },
@@ -231,7 +231,7 @@ test('toolSchemasPreserveEveryPropertyEnumTypeAndRequiredField', () => {
   ]);
   assert.deepEqual(
     byName.swarm.input.properties.workspace.enum,
-    ['inherit', 'share', 'branch'],
+    ['inherit', 'share'],
   );
   assert.deepEqual(byName.swarm.input.properties.op.enum, [
     'create', 'archive', 'subscribe', 'unsubscribe', 'list',
@@ -341,15 +341,14 @@ test('swarmToolReferencePreservesAllLegacyDescriptionAndPropertyInformation', ()
     ['primaryAgents source native or swarm', /source native or swarm/i],
     ['primaryAgents fields', /\(id, name, mode, description, source\)/i],
     ['use listed agent id on add', /use a listed id as agent on add/i],
-    ['workspace enum', /workspace: inherit\|share\|branch/i],
+    ['workspace enum', /workspace: inherit\|share\./i],
     ['inherit shares caller workspace', /inherit shares the caller workspace/i],
-    ['share isolated working copy branch', /share is an isolated working copy on branch swarm\/<space>\/<name>/i],
-    ['branch isolated clone branch', /branch is an isolated clone on branch swarm\/<space>\/<name>/i],
+    ['share isolated worktree path', /share is an isolated git worktree at local\/agents\/worktrees\/<space>\/<name> on branch swarm\/<space>\/<name>/i],
     ['non-git root falls back to inherit', /non-git root falls back to inherit/i],
-    ['adds return workspace landing instructions', /Adds with share\/branch return workspace landing instructions in workspaceLanding/i],
-    ['kill deletes share/branch workspaces', /kill deletes share\/branch workspaces/i],
+    ['adds return workspace landing instructions', /Adds with share return workspace landing instructions in workspaceLanding/i],
+    ['kill deletes share workspaces', /kill deletes share workspaces/i],
     ['make commits in own workspace', /Make commits in your own workspace/i],
-    ['landing merge rule', /merging the branch into the root workspace \(fast-forward or --no-ff\)/i],
+    ['landing merge rule', /merging the branch into the root workspace \(fast-forward or --no-ff, never cherry-pick\)/i],
     ['channels for added peer', /channels for an added peer/i],
     ['everyone always in main', /everyone is always in main/i],
     ['first entry is home channel', /first entry is the home channel/i],
@@ -357,7 +356,7 @@ test('swarmToolReferencePreservesAllLegacyDescriptionAndPropertyInformation', ()
     ['channel defaults per role', /default main for owner adds, caller channels for peer adds/i],
     ['kill discard_changes signature', /kill\{name, discard_changes\?\}/i],
     ['discard_changes true flag', /pass discard_changes:true/i],
-    ['discard only unlanded share/branch work', /only to intentionally cancel unlanded share\/branch work/i],
+    ['discard only unlanded share work', /only to intentionally cancel unlanded share work/i],
     ['discard dirty or unmerged changes', /discarding dirty or unmerged changes/i],
     ['WORKSPACE_DIRTY refusal', /WORKSPACE_DIRTY/i],
     ['all model semantics', /all operates on all live peers the caller may manage/i],
@@ -414,6 +413,9 @@ test('swarmToolReferencePreservesAllLegacyDescriptionAndPropertyInformation', ()
   for (const [label, pattern] of legacyFacts) {
     assert.match(corpus, pattern, `lost legacy tool information: ${label}`);
   }
+  assert.doesNotMatch(corpus, /workspace: inherit\|share\|branch/i);
+  assert.doesNotMatch(corpus, /branch is an isolated clone/i);
+  assert.doesNotMatch(corpus, /refs\/swarm/i);
 });
 
 test('hiddenSwarmHelpReturnsReferenceWithoutBoardOrPermissionWork', async () => {

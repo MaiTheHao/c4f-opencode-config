@@ -38,7 +38,7 @@ test('systemPromptReportsToAssigner', () => {
   assert.match(peer, /escalate to @coordinator/);
   assert.equal(peer.split('[done]').length - 1, 1);
   assert.doesNotMatch(peer, /^Owner:/m);
-  assert.doesNotMatch(peer, /cherry-pick/);
+  assert.match(peer, /never cherry-pick/);
   assert.doesNotMatch(peer, /refs\/swarm/);
   assert.doesNotMatch(peer, /Available agents/);
   assert.doesNotMatch(peer, /\r/);
@@ -81,9 +81,10 @@ test('toolReferenceCoversEveryActionWorkspaceModeAndChannelOp', () => {
   for (const action of ['status', 'models', 'title', 'add', 'kill', 'model', 'channel']) {
     assert.match(reference, new RegExp(`\\b${action}\\b`), `missing action ${action}`);
   }
-  for (const workspace of ['inherit', 'share', 'branch']) {
+  for (const workspace of ['inherit', 'share']) {
     assert.match(reference, new RegExp(`\\b${workspace}\\b`), `missing workspace ${workspace}`);
   }
+  assert.doesNotMatch(reference, /inherit\|share\|branch/);
   for (const op of ['create', 'archive', 'subscribe', 'unsubscribe', 'list']) {
     assert.match(reference, new RegExp(`\\b${op}\\b`), `missing channel op ${op}`);
   }
@@ -117,6 +118,8 @@ test('rolePromptsAndReferenceContainNoPointerPhrases', () => {
     prompts.swarmTaskPrompt({ task: 'ship it', space: 'sw-1' }),
   ];
   for (const text of texts) {
+    assert.doesNotMatch(text, /refs\/swarm/);
+    assert.doesNotMatch(text, /branch is an isolated clone/i);
     assert.doesNotMatch(text, /Reference is in/i);
     assert.doesNotMatch(text, /action=help|action="help"/i);
     assert.doesNotMatch(text, /see instructions|see docs|see the docs|see the instructions/i);

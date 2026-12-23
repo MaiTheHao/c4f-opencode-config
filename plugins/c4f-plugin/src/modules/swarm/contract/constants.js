@@ -21,7 +21,6 @@ export const MESSAGE_KINDS = Object.freeze(new Set(Object.values(MESSAGE_KIND)))
 export const WORKSPACE_MODE = Object.freeze({
   INHERIT: 'inherit',
   SHARE: 'share',
-  BRANCH: 'branch',
 });
 
 export const WORKSPACE_MODES = Object.freeze(new Set(Object.values(WORKSPACE_MODE)));

@@ -60,7 +60,7 @@ const SWARM_INPUT = {
     },
     workspace: {
       type: 'string',
-      enum: ['inherit', 'share', 'branch'],
+      enum: ['inherit', 'share'],
     },
     channels: {
       type: 'array',
@@ -145,10 +145,10 @@ function serializeResult(value) {
 }
 
 function needsWorkspaceLanding(input, result) {
-  if (input?.workspace === 'share' || input?.workspace === 'branch') return true;
+  if (input?.workspace === 'share') return true;
   if (input?.workspace === 'inherit') return false;
   return Array.isArray(result?.peers)
-    && result.peers.some((peer) => peer?.workspace === 'share' || peer?.workspace === 'branch');
+    && result.peers.some((peer) => peer?.workspace === 'share');
 }
 
 export function registerTools(ctx, { boardService, runtime } = {}) {

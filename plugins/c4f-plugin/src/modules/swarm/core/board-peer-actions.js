@@ -448,7 +448,7 @@ export function createPeerActions({
     let discarded = false;
     for (const target of targets) {
       if (target.killed || target.state === MEMBER_STATE.KILLED) continue;
-      if (target.workspace !== 'share' && target.workspace !== 'branch') continue;
+      if (target.workspace !== 'share') continue;
       let info;
       try {
         info = await workspaceManager.inspect(toWorkspaceTarget({

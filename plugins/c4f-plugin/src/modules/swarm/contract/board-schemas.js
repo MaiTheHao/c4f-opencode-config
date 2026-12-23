@@ -19,7 +19,7 @@ const READ_BOARD_MAX_LIMIT = 500;
 const SPACE_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 const MEMBER_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 const CHANNEL_RE = /^[a-z][a-z0-9-]{0,23}$/;
-const WORKSPACES = new Set(['inherit', 'share', 'branch']);
+const WORKSPACES = new Set(['inherit', 'share']);
 const SWARM_ACTIONS = new Set(['status', 'models', 'title', 'add', 'kill', 'model', 'channel']);
 const CHANNEL_OPS = new Set(['create', 'archive', 'subscribe', 'unsubscribe', 'list']);
 

@@ -48,7 +48,7 @@
  * @property {number} lastNudgedSeq
  * @property {boolean} killed
  * @property {string|null} addedBy
- * @property {'inherit'|'share'|'branch'} workspace
+ * @property {'inherit'|'share'} workspace
  * @property {string|null} workspacePath
  * @property {number} updatedAt
  */
@@ -149,7 +149,7 @@
 
 /**
  * @typedef {Object} WorkspacePort
- * @property {(opts: Object) => Promise<{ mode: 'inherit'|'share'|'branch', path: string, branch: string|null, rootDir: string }>} prepare
+ * @property {(opts: Object) => Promise<{ mode: 'inherit'|'share', path: string, branch: string|null, rootDir: string }>} prepare
  * @property {(opts: Object) => Promise<{ dirty: boolean, unmerged: boolean, head: string|null }>} inspect
  * @property {(opts: Object) => Promise<{ removed: boolean }>} cleanup
  */
