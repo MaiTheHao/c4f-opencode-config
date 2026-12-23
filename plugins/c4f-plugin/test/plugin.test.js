@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { run } from '../src/modules/check-for-update/index.js';
+import { promisify } from 'node:util';
+import { MAX_TRACKED_SESSIONS, run } from '../src/modules/check-for-update/index.js';
+import { ADVISORY_KEY } from '../src/modules/check-for-update/warn.js';
 
 function stateFileFor(repos, checkedAt = Date.now()) {
   return { version: 1, checkedAt, repos };
@@ -13,6 +16,49 @@ const behind = stateFileFor([
   { name: 'c4f-opencode-config', label: '~/.config/opencode', branch: 'master', state: 'behind', ahead: 0, behind: 3 },
   { name: 'c4f-agent-skills', label: '~/.agents/skills', branch: 'master', state: 'up-to-date', ahead: 0, behind: 0 },
 ]);
+
+const current = stateFileFor([
+  { name: 'a', label: '~/a', branch: 'master', state: 'up-to-date', ahead: 0, behind: 0 },
+]);
+
+const gitEnv = {
+  ...process.env,
+  GIT_AUTHOR_NAME: 'test',
+  GIT_AUTHOR_EMAIL: 'test@example.com',
+  GIT_COMMITTER_NAME: 'test',
+  GIT_COMMITTER_EMAIL: 'test@example.com',
+};
+const execGit = promisify(execFile);
+
+async function git(cwd, ...args) {
+  const { stdout } = await execGit('git', ['-C', cwd, ...args], { env: gitEnv });
+  return stdout.trim();
+}
+
+async function makeRepoPair(t) {
+  const root = await mkdtemp(join(tmpdir(), 'c4f-check-git-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const origin = join(root, 'origin.git');
+  const work = join(root, 'work');
+  const clone = join(root, 'clone');
+  await execGit('git', ['init', '--bare', '--quiet', origin], { env: gitEnv });
+  await execGit('git', ['init', '--quiet', work], { env: gitEnv });
+  await git(work, 'checkout', '-qb', 'master');
+  await writeFile(join(work, 'a.txt'), 'a\n');
+  await git(work, 'add', '-A');
+  await git(work, 'commit', '-qm', 'base');
+  await git(work, 'remote', 'add', 'origin', origin);
+  await git(work, 'push', '-qu', 'origin', 'master');
+  await execGit('git', ['clone', '--quiet', origin, clone], { env: gitEnv });
+  return { root, origin, work, clone };
+}
+
+async function commitAndPush(work, filename) {
+  await writeFile(join(work, filename), `${filename}\n`);
+  await git(work, 'add', '-A');
+  await git(work, 'commit', '-qm', filename);
+  await git(work, 'push', '-qu', 'origin', 'master');
+}
 
 function mockCtx(env = {}) {
   const hooks = {};
@@ -37,6 +83,110 @@ function mockCtx(env = {}) {
   };
 }
 
+function mockNativeCtx(options = {}) {
+  const {
+    env = {},
+    rejectStep = false,
+    hookError = false,
+    entries = {},
+    fail = {},
+    failSync = {},
+    listResult,
+    putResult,
+    removeResult,
+  } = options;
+  const hasListResult = Object.prototype.hasOwnProperty.call(options, 'listResult');
+  const hasPutResult = Object.prototype.hasOwnProperty.call(options, 'putResult');
+  const hasRemoveResult = Object.prototype.hasOwnProperty.call(options, 'removeResult');
+  const hooks = {};
+  const disposed = [];
+  const entryStore = new Map();
+  for (const [sessionID, list] of Object.entries(entries)) {
+    entryStore.set(sessionID, new Map(list.map((entry) => [entry.key, entry.value])));
+  }
+  const entryCalls = [];
+
+  const entriesFor = (sessionID) => {
+    let store = entryStore.get(sessionID);
+    if (!store) {
+      store = new Map();
+      entryStore.set(sessionID, store);
+    }
+    return store;
+  };
+  const asError = (name, failure, sync) => (
+    failure instanceof Error ? failure : new Error(`${name} failed${sync ? ' synchronously' : ''}`)
+  );
+  const failureFor = (name) => {
+    const syncFailure = failSync[name];
+    if (syncFailure) throw asError(name, syncFailure, true);
+    const failure = fail[name];
+    if (failure) return Promise.reject(asError(name, failure, false));
+    return undefined;
+  };
+
+  return {
+    ctx: {
+      env,
+      session: {
+        hook: async (name, callback) => {
+          if (hookError || (rejectStep && name === 'experimental.step')) {
+            throw new Error(`unsupported hook: ${name}`);
+          }
+          hooks[name] = callback;
+          return {
+            dispose: async () => {
+              delete hooks[name];
+              disposed.push(name);
+            },
+          };
+        },
+        instructions: {
+          entry: {
+            // Methods are intentionally non-async: `fail` produces rejected
+            // Promises while `failSync` throws synchronously.
+            list: ({ sessionID }) => {
+              entryCalls.push(['list', sessionID]);
+              const failure = failureFor('list');
+              if (failure) return failure;
+              if (hasListResult) return Promise.resolve(listResult);
+              return Promise.resolve([...entriesFor(sessionID)].map(([key, value]) => ({ key, value })));
+            },
+            put: ({ sessionID, key, value }) => {
+              entryCalls.push(['put', sessionID, key, value]);
+              const failure = failureFor('put');
+              if (failure) return failure;
+              entriesFor(sessionID).set(key, value);
+              if (hasPutResult) return Promise.resolve(putResult);
+              return Promise.resolve(undefined);
+            },
+            remove: ({ sessionID, key }) => {
+              entryCalls.push(['remove', sessionID, key]);
+              const failure = failureFor('remove');
+              if (failure) return failure;
+              entriesFor(sessionID).delete(key);
+              if (hasRemoveResult) return Promise.resolve(removeResult);
+              return Promise.resolve(undefined);
+            },
+          },
+        },
+      },
+    },
+    hooks,
+    disposed,
+    entries: entryStore,
+    entryCalls,
+  };
+}
+
+async function stateFileWith(t, repos = behind.repos) {
+  const dir = await mkdtemp(join(tmpdir(), 'c4f-check-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateFile = join(dir, 'state.json');
+  await writeFile(stateFile, JSON.stringify(stateFileFor(repos)));
+  return stateFile;
+}
+
 async function setup(t, { repos = behind.repos, options = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'c4f-check-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -48,6 +198,17 @@ async function setup(t, { repos = behind.repos, options = {} } = {}) {
   return { ctx, hooks, disposed, check, stateFile };
 }
 
+async function setupNative(t, { repos = behind.repos, options = {}, ctxOptions = {} } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'c4f-check-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateFile = join(dir, 'state.json');
+  await writeFile(stateFile, JSON.stringify(stateFileFor(repos)));
+  const mock = mockNativeCtx(ctxOptions);
+  const check = await run(mock.ctx, { stateFile, ttlMs: 60_000, ...options });
+  t.after(() => check.dispose());
+  return { ...mock, check, stateFile };
+}
+
 async function waitFor(predicate, timeoutMs = 1_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -56,6 +217,12 @@ async function waitFor(predicate, timeoutMs = 1_000) {
   }
   throw new Error('timed out waiting for condition');
 }
+
+function countOps(entryCalls, op, sessionID) {
+  return entryCalls.filter((call) => call[0] === op && (sessionID === undefined || call[1] === sessionID)).length;
+}
+
+// --- legacy prompt-hook fallback (minimal/older runtime) -------------------
 
 test('exposes the cached state and registers the prompt hook', async (t) => {
   const { check, hooks } = await setup(t);
@@ -105,9 +272,576 @@ test('dispose releases the prompt hook', async (t) => {
   const { check, hooks, disposed } = await setup(t);
   assert.equal(typeof hooks.prompt, 'function');
   await check.dispose();
-  assert.deepEqual(disposed, ['prompt']);
+  assert.deepEqual(disposed, ['prompt', 'experimental.step']);
   assert.equal(hooks.prompt, undefined);
+  assert.equal(hooks['experimental.step'], undefined);
+  await check.dispose();
+  assert.deepEqual(disposed, ['prompt', 'experimental.step'], 'dispose is idempotent');
 });
+
+// --- native OpenCode 2.6.6 hidden step reminder ---------------------------
+
+test('native 2.6.6 path registers the hidden step hook and injects one metadata-tagged reminder', async (t) => {
+  const { hooks, entryCalls } = await setupNative(t);
+  assert.equal(typeof hooks['experimental.step'], 'function');
+  assert.equal(typeof hooks.prompt, 'function', 'fallback stays registered until step proves alive per session');
+  assert.equal(countOps(entryCalls, 'put'), 0, 'instructions are not mutated when step reminders work');
+
+  const first = { sessionID: 's1', first: true, messages: [] };
+  await hooks['experimental.step'](first);
+  assert.equal(first.messages.length, 1);
+  assert.match(first.messages[0].text, /^<c4f-update-check>/);
+  assert.match(first.messages[0].text, /~\/\.config\/opencode: 3 commit\(s\) behind origin\/master/);
+  assert.doesNotMatch(first.messages[0].text, /~\/\.agents\/skills/);
+  assert.deepEqual(first.messages[0].metadata, {
+    [ADVISORY_KEY]: 'c4f-opencode-config:behind:3',
+  });
+  assert.equal(first.messages[0].description, undefined, 'reminder stays hidden from transcripts');
+
+  const second = { sessionID: 's1', first: true, messages: [] };
+  await hooks['experimental.step'](second);
+  assert.equal(second.messages.length, 0, 'one reminder per session per signature');
+
+  const other = { sessionID: 's2', first: true, messages: [] };
+  await hooks['experimental.step'](other);
+  assert.equal(other.messages.length, 1, 'each session gets its own reminder');
+
+  const nonFirst = { sessionID: 's3', first: false, messages: [] };
+  await hooks['experimental.step'](nonFirst);
+  assert.equal(nonFirst.messages.length, 0, 'only the first step of a turn reminds');
+});
+
+test('native step reminders clear when up-to-date and re-arm on regression', async (t) => {
+  const { work, clone } = await makeRepoPair(t);
+  await commitAndPush(work, 'b.txt');
+  const target = { name: 'repo', role: 'main', path: clone, branch: 'master' };
+  const stale = stateFileFor([
+    { name: 'repo', label: '~/repo', branch: 'master', state: 'behind', ahead: 0, behind: 1 },
+  ]);
+  const { hooks, check } = await setupNative(t, { repos: stale.repos, options: { repos: [target] } });
+
+  const first = { sessionID: 's1', first: true, messages: [] };
+  await hooks['experimental.step'](first);
+  assert.equal(first.messages.length, 1);
+  assert.deepEqual(first.messages[0].metadata, { [ADVISORY_KEY]: 'repo:behind:1' });
+
+  await check.refresh();
+  assert.equal(check.state().repos[0].state, 'behind');
+
+  const duplicate = { sessionID: 's1', first: true, messages: [] };
+  await hooks['experimental.step'](duplicate);
+  assert.equal(duplicate.messages.length, 0);
+
+  await git(clone, 'pull', '--quiet', '--ff-only');
+  await check.refresh();
+  assert.equal(check.state().repos[0].state, 'up-to-date');
+
+  const clean = { sessionID: 's1', first: true, messages: [] };
+  await hooks['experimental.step'](clean);
+  assert.equal(clean.messages.length, 0);
+
+  await commitAndPush(work, 'c.txt');
+  await check.refresh();
+  assert.equal(check.state().repos[0].state, 'behind');
+  assert.equal(check.state().repos[0].behind, 1);
+
+  const again = { sessionID: 's1', first: true, messages: [] };
+  await hooks['experimental.step'](again);
+  assert.equal(again.messages.length, 1, 'same signature notifies again after returning to current');
+  assert.deepEqual(again.messages[0].metadata, { [ADVISORY_KEY]: 'repo:behind:1' });
+});
+
+test('native step tracking stays bounded to MAX_TRACKED_SESSIONS', async (t) => {
+  const { hooks } = await setupNative(t);
+  for (let index = 0; index < MAX_TRACKED_SESSIONS; index += 1) {
+    const event = { sessionID: `s${index}`, first: true, messages: [] };
+    await hooks['experimental.step'](event);
+    assert.equal(event.messages.length, 1);
+  }
+
+  const stillTracked = { sessionID: 's0', first: true, messages: [] };
+  await hooks['experimental.step'](stillTracked);
+  assert.equal(stillTracked.messages.length, 0);
+
+  const overflow = { sessionID: 'overflow', first: true, messages: [] };
+  await hooks['experimental.step'](overflow);
+  assert.equal(overflow.messages.length, 1);
+
+  const evicted = { sessionID: 's0', first: true, messages: [] };
+  await hooks['experimental.step'](evicted);
+  assert.equal(evicted.messages.length, 1, 'oldest session is evicted instead of growing unbounded');
+});
+
+test('native step hook swallows malformed events and never blocks a step', async (t) => {
+  const { hooks } = await setupNative(t);
+  await assert.doesNotReject(async () => {
+    await hooks['experimental.step'](null);
+    await hooks['experimental.step']({ sessionID: 's1', first: true });
+    await hooks['experimental.step']({
+      sessionID: 's1',
+      first: true,
+      messages: Object.freeze([]),
+    });
+  });
+
+  const valid = { sessionID: 's1', first: true, messages: [] };
+  await hooks['experimental.step'](valid);
+  assert.equal(valid.messages.length, 1, 'a failed push is not recorded as advised');
+});
+
+test('native step dispose releases the step hook', async (t) => {
+  const { check, hooks, disposed } = await setupNative(t);
+  assert.equal(typeof hooks['experimental.step'], 'function');
+  await check.dispose();
+  assert.deepEqual(disposed, ['prompt', 'experimental.step']);
+  assert.equal(hooks['experimental.step'], undefined);
+  assert.equal(hooks.prompt, undefined);
+  await check.dispose();
+  assert.deepEqual(disposed, ['prompt', 'experimental.step'], 'dispose is idempotent');
+});
+
+// --- native instruction-entry channel (no experimental.step available) ----
+
+test('instruction fallback syncs the advisory entry before prompts and removes it when current', async (t) => {
+  const { work, clone } = await makeRepoPair(t);
+  await commitAndPush(work, 'b.txt');
+  const target = { name: 'repo', role: 'main', path: clone, branch: 'master' };
+  const stale = stateFileFor([
+    { name: 'repo', label: '~/repo', branch: 'master', state: 'behind', ahead: 0, behind: 1 },
+  ]);
+  const { hooks, entries, entryCalls, disposed, check } = await setupNative(t, {
+    repos: stale.repos,
+    options: { repos: [target] },
+    ctxOptions: { rejectStep: true },
+  });
+
+  assert.equal(hooks['experimental.step'], undefined);
+  assert.equal(typeof hooks.prompt, 'function');
+  assert.match(ADVISORY_KEY, /^[a-z0-9][a-z0-9._-]*$/);
+  assert.ok(!ADVISORY_KEY.includes('/'));
+
+  const first = { sessionID: 's1', prompt: { text: 'hello' } };
+  await hooks.prompt(first);
+  assert.equal(first.prompt.text, 'hello', 'visible prompt text is untouched');
+  assert.equal(countOps(entryCalls, 'put', 's1'), 1);
+  const firstValue = entries.get('s1').get(ADVISORY_KEY);
+  assert.match(firstValue, /^<c4f-update-check>/);
+  assert.match(firstValue, /1 commit\(s\) behind origin\/master/);
+
+  await hooks.prompt({ sessionID: 's1', prompt: { text: 'again' } });
+  assert.equal(countOps(entryCalls, 'put', 's1'), 1, 'same signature does not rewrite the entry');
+
+  await hooks.prompt({ sessionID: 's2', prompt: { text: 'hi' } });
+  assert.equal(countOps(entryCalls, 'put', 's2'), 1, 'each session gets its own entry');
+
+  await commitAndPush(work, 'c.txt');
+  await check.refresh();
+  assert.equal(check.state().repos[0].behind, 2);
+  await hooks.prompt({ sessionID: 's1', prompt: { text: 'update?' } });
+  assert.equal(countOps(entryCalls, 'put', 's1'), 2, 'signature change updates the entry');
+  assert.match(entries.get('s1').get(ADVISORY_KEY), /2 commit\(s\) behind origin\/master/);
+
+  await git(clone, 'pull', '--quiet', '--ff-only');
+  await check.refresh();
+  assert.equal(check.state().repos[0].state, 'up-to-date');
+  await hooks.prompt({ sessionID: 's1', prompt: { text: 'done' } });
+  assert.equal(entries.get('s1').has(ADVISORY_KEY), false, 'stale advisory is removed when current');
+  assert.equal(countOps(entryCalls, 'remove', 's1'), 1);
+
+  await hooks.prompt({ sessionID: 's2', prompt: { text: 'done too' } });
+  assert.equal(entries.get('s2').has(ADVISORY_KEY), false);
+  assert.equal(countOps(entryCalls, 'remove', 's2'), 1);
+
+  await commitAndPush(work, 'd.txt');
+  await check.refresh();
+  assert.equal(check.state().repos[0].behind, 1);
+  await hooks.prompt({ sessionID: 's1', prompt: { text: 'again' } });
+  assert.equal(entries.get('s1').has(ADVISORY_KEY), true, 'same signature re-enters after removal');
+  assert.equal(countOps(entryCalls, 'put', 's1'), 3);
+
+  await check.dispose();
+  assert.deepEqual(disposed, ['prompt']);
+});
+
+test('instruction fallback removes a stale entry when the cached state is already current', async (t) => {
+  const { hooks, entries, entryCalls, check } = await setupNative(t, {
+    repos: current.repos,
+    ctxOptions: {
+      rejectStep: true,
+      entries: {
+        s1: [{ key: ADVISORY_KEY, value: '<c4f-update-check>old</c4f-update-check>' }],
+      },
+    },
+  });
+
+  const event = { sessionID: 's1', prompt: { text: 'hello' } };
+  await hooks.prompt(event);
+  assert.equal(event.prompt.text, 'hello');
+  assert.equal(entries.get('s1').has(ADVISORY_KEY), false);
+  assert.equal(countOps(entryCalls, 'remove', 's1'), 1);
+
+  await hooks.prompt({ sessionID: 's1', prompt: { text: 'again' } });
+  assert.equal(countOps(entryCalls, 'remove', 's1'), 1, 'no redundant removal once clear');
+  await check.dispose();
+});
+
+test('instruction fallback latches entry API failures and falls back to prompt', async (t) => {
+  const pending = await setupNative(t, {
+    ctxOptions: {
+      rejectStep: true,
+      fail: { list: new Error('list failed'), put: new Error('put failed'), remove: new Error('remove failed') },
+    },
+  });
+  const pendingEvent = { sessionID: 's1', prompt: { text: 'hello' } };
+  await assert.doesNotReject(async () => {
+    await pending.hooks.prompt(pendingEvent);
+  });
+  assert.match(pendingEvent.prompt.text, /^hello\n\n<c4f-update-check>/);
+  assert.equal(pending.check.capabilities.instructions.state(), 'unsupported');
+  assert.equal(countOps(pending.entryCalls, 'list', 's1'), 1);
+  assert.equal(countOps(pending.entryCalls, 'put'), 0);
+  assert.equal(countOps(pending.entryCalls, 'remove'), 0);
+
+  const again = { sessionID: 's1', prompt: { text: 'again' } };
+  await pending.hooks.prompt(again);
+  assert.equal(again.prompt.text, 'again', 'one advisory per session');
+  const other = { sessionID: 's2', prompt: { text: 'other' } };
+  await pending.hooks.prompt(other);
+  assert.match(other.prompt.text, /<c4f-update-check>/, 'other sessions still get prompt fallback');
+  assert.equal(countOps(pending.entryCalls, 'list'), 1, 'failed entry API is not hammered');
+  assert.equal(typeof pending.check.dispose, 'function');
+
+  const stale = await setupNative(t, {
+    repos: current.repos,
+    ctxOptions: {
+      rejectStep: true,
+      entries: { s1: [{ key: ADVISORY_KEY, value: 'old' }] },
+      fail: { list: new Error('list failed'), remove: new Error('remove failed') },
+    },
+  });
+  const cleanEvent = { sessionID: 's1', prompt: { text: 'still fine' } };
+  await assert.doesNotReject(async () => {
+    await stale.hooks.prompt(cleanEvent);
+  });
+  assert.equal(cleanEvent.prompt.text, 'still fine');
+  assert.equal(stale.check.capabilities.instructions.state(), 'unsupported');
+  assert.equal(countOps(stale.entryCalls, 'remove'), 0, 'latched list failure skips removal attempts');
+});
+
+test('degrades to probe-only when hook registration is rejected', async (t) => {
+  const { check, hooks } = await setupNative(t, { ctxOptions: { hookError: true } });
+  assert.deepEqual(hooks, {});
+  assert.equal(check.state().repos[0].state, 'behind');
+  await assert.doesNotReject(() => check.dispose());
+});
+
+// --- experimental API degradation (AP-8, Worker C) ------------------------
+
+test('accepted step hook that never runs leaves prompt fallback active', async (t) => {
+  const { hooks } = await setup(t);
+  assert.equal(typeof hooks['experimental.step'], 'function');
+  assert.equal(typeof hooks.prompt, 'function');
+
+  // The host accepted the hook at registration but never invokes it.
+  const first = { sessionID: 's1', prompt: { text: 'hello' } };
+  await hooks.prompt(first);
+  assert.match(first.prompt.text, /^hello\n\n<c4f-update-check>/);
+
+  const second = { sessionID: 's1', prompt: { text: 'again' } };
+  await hooks.prompt(second);
+  assert.equal(second.prompt.text, 'again', 'prompt fallback stays idempotent');
+});
+
+test('accepted step hook that never runs falls back to instruction entries', async (t) => {
+  const { hooks, entries, entryCalls } = await setupNative(t);
+
+  // Do not invoke experimental.step: registration alone is not support.
+  const event = { sessionID: 's1', prompt: { text: 'hello' } };
+  await hooks.prompt(event);
+  assert.equal(event.prompt.text, 'hello');
+  assert.equal(countOps(entryCalls, 'put', 's1'), 1);
+  assert.match(entries.get('s1').get(ADVISORY_KEY), /^<c4f-update-check>/);
+});
+
+test('rejected experimental.step registration falls back without throwing and latches unsupported', async (t) => {
+  const stateFile = await stateFileWith(t);
+  const hooks = {};
+  const disposed = [];
+  const ctx = {
+    env: {},
+    session: {
+      hook(name, callback) {
+        if (name === 'experimental.step') {
+          return Promise.reject(new Error('unsupported hook'));
+        }
+        hooks[name] = callback;
+        return Promise.resolve({
+          dispose: async () => {
+            delete hooks[name];
+            disposed.push(name);
+          },
+        });
+      },
+    },
+  };
+  const check = await run(ctx, { stateFile, ttlMs: 60_000 });
+  t.after(() => check.dispose());
+
+  assert.equal(hooks['experimental.step'], undefined);
+  assert.equal(typeof hooks.prompt, 'function');
+  assert.equal(check.capabilities.step.state(), 'unsupported');
+  assert.equal(check.capabilities.step.reason(), 'registration-rejected');
+  assert.equal(check.capabilities.instructions.state(), 'unsupported');
+
+  const event = { sessionID: 's1', prompt: { text: 'hello' } };
+  await assert.doesNotReject(async () => {
+    await hooks.prompt(event);
+  });
+  assert.match(event.prompt.text, /^hello\n\n<c4f-update-check>/);
+
+  await assert.doesNotReject(() => check.dispose());
+  assert.deepEqual(disposed, ['prompt']);
+  await assert.doesNotReject(() => check.dispose());
+});
+
+test('hook registration returning undefined disposes safely and idempotently', async (t) => {
+  const stateFile = await stateFileWith(t);
+  const hooks = {};
+  const ctx = {
+    env: {},
+    session: {
+      hook(name, callback) {
+        hooks[name] = callback;
+        return undefined;
+      },
+    },
+  };
+  const check = await run(ctx, { stateFile, ttlMs: 60_000 });
+  assert.equal(typeof hooks['experimental.step'], 'function');
+  assert.equal(typeof hooks.prompt, 'function');
+  await assert.doesNotReject(() => check.dispose());
+  await assert.doesNotReject(() => check.dispose());
+});
+
+test('entry.put failures latch the entry API and fall back to prompt', async (t) => {
+  const cases = [
+    ['rejected', { fail: { put: new Error('put rejected') } }],
+    ['synchronous throw', { failSync: { put: new Error('put threw') } }],
+  ];
+  for (const [label, ctxOptions] of cases) {
+    const native = await setupNative(t, { ctxOptions });
+    const first = { sessionID: 's1', prompt: { text: 'hello' } };
+    await assert.doesNotReject(async () => {
+      await native.hooks.prompt(first);
+    }, label);
+    assert.match(first.prompt.text, /^hello\n\n<c4f-update-check>/, label);
+    assert.equal(native.check.capabilities.instructions.state(), 'unsupported', label);
+    assert.equal(countOps(native.entryCalls, 'put', 's1'), 1, label);
+
+    const second = { sessionID: 's1', prompt: { text: 'again' } };
+    await native.hooks.prompt(second);
+    assert.equal(second.prompt.text, 'again', `${label}: one advisory per session`);
+
+    const other = { sessionID: 's2', prompt: { text: 'other' } };
+    await native.hooks.prompt(other);
+    assert.match(other.prompt.text, /<c4f-update-check>/, `${label}: other session still advised`);
+    assert.equal(countOps(native.entryCalls, 'put'), 1, `${label}: put is latched`);
+    assert.equal(countOps(native.entryCalls, 'list'), 1, `${label}: list is latched too`);
+  }
+});
+
+test('unexpected entry result shapes are rejected safely and latched', async (t) => {
+  const nonArray = await setupNative(t, { ctxOptions: { listResult: { rows: [] } } });
+  const a = { sessionID: 's1', prompt: { text: 'hello' } };
+  await assert.doesNotReject(async () => {
+    await nonArray.hooks.prompt(a);
+  });
+  assert.match(a.prompt.text, /<c4f-update-check>/);
+  assert.equal(nonArray.check.capabilities.instructions.state(), 'unsupported');
+  assert.equal(nonArray.check.capabilities.instructions.reason(), 'list-shape');
+  assert.equal(countOps(nonArray.entryCalls, 'put'), 0);
+  const a2 = { sessionID: 's2', prompt: { text: 'other' } };
+  await nonArray.hooks.prompt(a2);
+  assert.match(a2.prompt.text, /<c4f-update-check>/);
+  assert.equal(countOps(nonArray.entryCalls, 'list'), 1, 'malformed list is latched');
+
+  const badRows = await setupNative(t, { ctxOptions: { listResult: [{ key: 42, value: 'x' }, null] } });
+  const b = { sessionID: 's1', prompt: { text: 'hi' } };
+  await assert.doesNotReject(async () => {
+    await badRows.hooks.prompt(b);
+  });
+  assert.match(b.prompt.text, /<c4f-update-check>/);
+  assert.equal(badRows.check.capabilities.instructions.reason(), 'list-shape');
+  assert.equal(countOps(badRows.entryCalls, 'put'), 0);
+
+  const badPut = await setupNative(t, { ctxOptions: { putResult: 42 } });
+  const c = { sessionID: 's1', prompt: { text: 'hey' } };
+  await assert.doesNotReject(async () => {
+    await badPut.hooks.prompt(c);
+  });
+  assert.match(c.prompt.text, /<c4f-update-check>/);
+  assert.equal(badPut.check.capabilities.instructions.reason(), 'put-shape');
+  assert.equal(countOps(badPut.entryCalls, 'put'), 1);
+  const c2 = { sessionID: 's1', prompt: { text: 'again' } };
+  await badPut.hooks.prompt(c2);
+  assert.equal(c2.prompt.text, 'again');
+  assert.equal(countOps(badPut.entryCalls, 'put'), 1, 'wrong-shape put is latched');
+
+  const badRemove = await setupNative(t, {
+    repos: current.repos,
+    ctxOptions: {
+      entries: { s1: [{ key: ADVISORY_KEY, value: 'old' }] },
+      removeResult: 'unexpected',
+    },
+  });
+  const d = { sessionID: 's1', prompt: { text: 'current' } };
+  await assert.doesNotReject(async () => {
+    await badRemove.hooks.prompt(d);
+  });
+  assert.equal(d.prompt.text, 'current');
+  assert.equal(badRemove.check.capabilities.instructions.reason(), 'remove-shape');
+  assert.equal(countOps(badRemove.entryCalls, 'remove'), 1);
+  const d2 = { sessionID: 's1', prompt: { text: 'still current' } };
+  await badRemove.hooks.prompt(d2);
+  assert.equal(countOps(badRemove.entryCalls, 'remove'), 1, 'wrong-shape remove is latched');
+});
+
+test('malformed events and sessionless states do not throw', async (t) => {
+  const native = await setupNative(t);
+  await assert.doesNotReject(async () => {
+    await native.hooks['experimental.step'](undefined);
+    await native.hooks['experimental.step'](null);
+    await native.hooks['experimental.step']({});
+    await native.hooks['experimental.step']({ sessionID: 's1', first: 'yes', messages: [] });
+    await native.hooks['experimental.step']({ sessionID: 's1', first: true, messages: 'nope' });
+    await native.hooks['experimental.step']({ sessionID: 42, first: true, messages: [] });
+    await native.hooks['experimental.step']({ session: { id: null }, first: true, messages: [] });
+    await native.hooks['experimental.step']({
+      sessionID: 's1',
+      first: true,
+      messages: Object.freeze([]),
+    });
+  });
+  assert.equal(countOps(native.entryCalls, 'put'), 0, 'malformed step events never touch instructions');
+
+  const legacy = await setup(t);
+  await assert.doesNotReject(async () => {
+    await legacy.hooks.prompt(undefined);
+    await legacy.hooks.prompt(null);
+    await legacy.hooks.prompt({});
+    await legacy.hooks.prompt({ prompt: { text: 'sessionless' } });
+    await legacy.hooks.prompt({ sessionID: 's-empty', prompt: null });
+    await legacy.hooks.prompt({ sessionID: 's-empty', prompt: { text: 42 } });
+    await legacy.hooks.prompt({ sessionID: 's-empty', prompt: [] });
+    await legacy.hooks.prompt({ sessionID: 42, prompt: { text: 'numeric session' } });
+    await legacy.hooks.prompt({ session: { id: null }, prompt: { text: 'null session' } });
+    await legacy.hooks.prompt({ sessionID: 's-frozen', prompt: Object.freeze({ text: 'frozen' }) });
+  });
+});
+
+test('step liveness disables fallback only for the session where step actually ran', async (t) => {
+  const { work, clone } = await makeRepoPair(t);
+  await commitAndPush(work, 'b.txt');
+  const target = { name: 'repo', role: 'main', path: clone, branch: 'master' };
+  const stale = stateFileFor([
+    { name: 'repo', label: '~/repo', branch: 'master', state: 'behind', ahead: 0, behind: 1 },
+  ]);
+  const native = await setupNative(t, { repos: stale.repos, options: { repos: [target] } });
+
+  const stepEvent = { sessionID: 's1', first: true, messages: [] };
+  await native.hooks['experimental.step'](stepEvent);
+  assert.equal(stepEvent.messages.length, 1);
+
+  await commitAndPush(work, 'c.txt');
+  await native.check.refresh();
+  assert.equal(native.check.state().repos[0].behind, 2);
+
+  const alivePrompt = { sessionID: 's1', prompt: { text: 'hello' } };
+  await native.hooks.prompt(alivePrompt);
+  assert.equal(alivePrompt.prompt.text, 'hello', 'step-live session is owned by the hidden channel');
+  assert.equal(countOps(native.entryCalls, 'put', 's1'), 0);
+  assert.equal(countOps(native.entryCalls, 'list', 's1'), 0);
+
+  const fallbackPrompt = { sessionID: 's2', prompt: { text: 'hi' } };
+  await native.hooks.prompt(fallbackPrompt);
+  assert.equal(fallbackPrompt.prompt.text, 'hi');
+  assert.equal(countOps(native.entryCalls, 'put', 's2'), 1, 'session without step liveness still gets fallback');
+  assert.match(native.entries.get('s2').get(ADVISORY_KEY), /2 commit\(s\) behind origin\/master/);
+
+  const nextStep = { sessionID: 's1', first: true, messages: [] };
+  await native.hooks['experimental.step'](nextStep);
+  assert.equal(nextStep.messages.length, 1, 'step channel remains responsible for s1');
+});
+
+test('native step that genuinely runs owns the session without prompt rewrite or instruction mutation', async (t) => {
+  const native = await setupNative(t);
+  const stepEvent = { sessionID: 's1', first: true, messages: [] };
+  await native.hooks['experimental.step'](stepEvent);
+  assert.equal(stepEvent.messages.length, 1);
+  assert.deepEqual(stepEvent.messages[0].metadata, {
+    [ADVISORY_KEY]: 'c4f-opencode-config:behind:3',
+  });
+
+  const promptEvent = { sessionID: 's1', prompt: { text: 'visible prompt' } };
+  await native.hooks.prompt(promptEvent);
+  assert.equal(promptEvent.prompt.text, 'visible prompt');
+  assert.equal(countOps(native.entryCalls, 'put'), 0);
+  assert.equal(countOps(native.entryCalls, 'list'), 0);
+  assert.equal(countOps(native.entryCalls, 'remove'), 0);
+});
+
+test('fallback stays independent of experimental APIs, handles sync registration throw, and is idempotent', async (t) => {
+  const stateFile = await stateFileWith(t);
+  const hooks = {};
+  const ctx = {
+    env: {},
+    session: {
+      hook(name, callback) {
+        if (name === 'experimental.step') throw new Error('sync unsupported');
+        hooks[name] = callback;
+        return { dispose() {} };
+      },
+    },
+  };
+  const check = await run(ctx, { stateFile, ttlMs: 60_000 });
+  t.after(() => check.dispose());
+
+  assert.equal(typeof hooks.prompt, 'function');
+  assert.equal(hooks['experimental.step'], undefined);
+  assert.equal(check.capabilities.step.state(), 'unsupported');
+  assert.equal(check.capabilities.step.reason(), 'registration-threw');
+  assert.equal(check.capabilities.instructions.state(), 'unsupported');
+
+  const first = { sessionID: 's1', prompt: { text: 'hello' } };
+  await hooks.prompt(first);
+  assert.match(first.prompt.text, /^hello\n\n<c4f-update-check>/);
+  const second = { sessionID: 's1', prompt: { text: 'again' } };
+  await hooks.prompt(second);
+  assert.equal(second.prompt.text, 'again', 'one advisory per session');
+  const marked = { sessionID: 's2', prompt: { text: 'hello\n\n<c4f-update-check>old</c4f-update-check>' } };
+  await hooks.prompt(marked);
+  assert.equal(marked.prompt.text, 'hello\n\n<c4f-update-check>old</c4f-update-check>', 'marker keeps retries idempotent');
+  const fresh = { sessionID: 's3', prompt: { text: 'yo' } };
+  await hooks.prompt(fresh);
+  assert.match(fresh.prompt.text, /<c4f-update-check>/, 'another session is advised');
+});
+
+test('missing hook API degrades to probe-only without throwing', async (t) => {
+  const stateFile = await stateFileWith(t);
+  const check = await run({ env: {} }, { stateFile, ttlMs: 60_000 });
+  t.after(() => check.dispose());
+  assert.equal(check.state().repos[0].state, 'behind');
+  assert.equal(check.capabilities.step.state(), 'unsupported');
+  assert.equal(check.capabilities.prompt.state(), 'unsupported');
+  assert.equal(check.capabilities.instructions.state(), 'unsupported');
+  await assert.doesNotReject(() => check.dispose());
+
+  const noSession = await run({ env: {}, session: {} }, { stateFile, ttlMs: 60_000 });
+  t.after(() => noSession.dispose());
+  assert.equal(noSession.state().repos[0].state, 'behind');
+});
+
+// --- scheduler and disabled behavior ---------------------------------------
 
 test('returns stale cache immediately and refreshes the configured repos', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'c4f-check-'));
@@ -186,4 +920,10 @@ test('disabled by env or option writes nothing and registers no hook', async (t)
   assert.equal(fromEnv.state(), undefined);
   assert.deepEqual(env.hooks, {});
   await assert.rejects(readFile(stateFile, 'utf8'));
+
+  const nativeOff = mockNativeCtx();
+  const nativeCheck = await run(nativeOff.ctx, { enabled: false, stateFile });
+  t.after(() => nativeCheck.dispose());
+  assert.deepEqual(nativeOff.hooks, {});
+  assert.deepEqual(nativeOff.entryCalls, []);
 });
