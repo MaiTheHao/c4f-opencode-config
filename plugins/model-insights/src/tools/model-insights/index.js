@@ -1,37 +1,40 @@
 import { errorMessage } from '../../shared/errors.js';
-import { handleInspect } from './handlers/inspect.js';
-import { handleList } from './handlers/list.js';
-import { handlePricing } from './handlers/pricing.js';
-import { handleVariants } from './handlers/variants.js';
+import { handleDetail } from './handlers/detail.js';
+import { handleInventory } from './handlers/inventory.js';
 import { DESCRIPTION, INPUT_SCHEMA, TOOL_NAME } from './schema.js';
 import { renderStatus } from './table.js';
 
-const ACTIONS = Object.freeze({
-  list: handleList,
-  inspect: handleInspect,
-  pricing: handlePricing,
-  variants: handleVariants,
-});
+const ALLOWED_INPUT_KEYS = new Set(['model', 'scope', 'limit']);
+const VALID_SCOPES = ['all', 'free'];
 
-function normalizeArgs(input = {}) {
-  const action = String(input.action ?? 'list').trim().toLowerCase();
-  const paidType = String(input.paid_type ?? 'CONFIGURED').trim().toUpperCase();
+function normalizeArgs(input) {
+  const prototype = input && typeof input === 'object' ? Object.getPrototypeOf(input) : undefined;
+  if (!input
+    || typeof input !== 'object'
+    || Array.isArray(input)
+    || (prototype !== Object.prototype && prototype !== null)) {
+    throw new Error('input must be a plain object');
+  }
+  for (const key of Object.keys(input)) {
+    if (!ALLOWED_INPUT_KEYS.has(key)) {
+      throw new Error(`unknown input ${JSON.stringify(key)}; allowed properties: model | scope | limit`);
+    }
+  }
+
+  const scope = input.scope === undefined ? 'all' : input.scope;
+  if (!VALID_SCOPES.includes(scope)) {
+    throw new Error(`scope must be one of: ${VALID_SCOPES.join(' | ')}`);
+  }
   const limit = input.limit === undefined ? 100 : input.limit;
-  if (!Object.hasOwn(ACTIONS, action)) {
-    throw new Error(`unknown action ${JSON.stringify(action)}; valid actions: ${Object.keys(ACTIONS).join(' | ')}`);
-  }
-  if (!['CONFIGURED', 'ALL', 'PAID', 'FREE', 'UNPRICED'].includes(paidType)) {
-    throw new Error(`unknown paid_type ${JSON.stringify(paidType)}; valid values: CONFIGURED | ALL | PAID | FREE | UNPRICED`);
-  }
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
     throw new Error('limit must be an integer between 1 and 500');
   }
+  if (input.model !== undefined && typeof input.model !== 'string') {
+    throw new Error('model must be a string');
+  }
   return {
-    action,
-    model: String(input.model ?? ''),
-    provider: String(input.provider ?? ''),
-    paidType,
-    trigger: String(input.trigger ?? ''),
+    model: input.model,
+    scope,
     limit,
   };
 }
@@ -47,7 +50,33 @@ function statusForRuntime(current) {
   return renderStatus('UNAVAILABLE', `OpenCode model registry is unavailable${detail}`);
 }
 
-export async function registerModelInsightsTool({ ctx, snapshot, refresh }) {
+function isErrorStatus(content) {
+  if (typeof content !== 'string' || !content.startsWith('| status | message |')) return false;
+  const row = content.split('\n')[2];
+  return typeof row === 'string' && row.startsWith('| ERROR |');
+}
+
+async function buildNote(current, getDiagnostics) {
+  const warnings = [];
+  if (current?.unavailableModelCount > 0) {
+    warnings.push(`excluded ${current.unavailableModelCount} model(s) not explicitly enabled by Runtime`);
+  }
+  if (typeof getDiagnostics === 'function') {
+    try {
+      const diagnostics = await getDiagnostics();
+      if (Array.isArray(diagnostics)) {
+        for (const message of diagnostics) {
+          if (typeof message === 'string' && message.trim()) warnings.push(message);
+        }
+      }
+    } catch {
+      // Diagnostics must never prevent live model rows from being returned.
+    }
+  }
+  return warnings.length ? `\n\n_NOTE: ${warnings.join('; ')}._` : '';
+}
+
+export async function registerModelInsightsTool({ ctx, snapshot, refresh, getDiagnostics } = {}) {
   if (typeof ctx?.tool?.transform !== 'function') return undefined;
 
   const transformResult = await ctx.tool.transform((editor) => {
@@ -60,28 +89,19 @@ export async function registerModelInsightsTool({ ctx, snapshot, refresh }) {
       input: INPUT_SCHEMA,
       execute: async (input) => {
         try {
-          // A fresh registry read on every tool call ensures availability and
-          // variants are evaluated against the current OpenCode location.
           const args = normalizeArgs(input);
           if (typeof refresh === 'function') await refresh();
           const current = snapshot();
+          let content;
           if (!current || current.runtimeStatus !== 'loaded') {
-            return { content: statusForRuntime(current) };
+            content = statusForRuntime(current);
+          } else if (args.model === undefined) {
+            content = handleInventory(current, args);
+          } else {
+            content = handleDetail(current, args);
           }
-
-          const content = ACTIONS[args.action](current, args);
-          const warnings = [];
-          if (current.unavailableModelCount > 0) {
-            warnings.push(`excluded ${current.unavailableModelCount} model(s) not explicitly enabled by Runtime`);
-          }
-          if (current.metadataStatus !== 'loaded') warnings.push(`metadata unavailable${current.metadataError ? `: ${current.metadataError}` : ''}`);
-          if (current.overrideError) warnings.push(`metadata override ignored: ${current.overrideError}`);
-          if ((args.action === 'list' || args.action === 'pricing')
-            && ['CONFIGURED', 'PAID', 'UNPRICED'].includes(args.paidType)) {
-            const hidden = current.models.filter((model) => !model.configured && model.enabled).length;
-            if (hidden > 0) warnings.push(`${hidden} model(s) exist outside configured metadata`);
-          }
-          const note = warnings.length ? `\n\n_NOTE: ${warnings.join('; ')}._` : '';
+          if (isErrorStatus(content)) return { content };
+          const note = await buildNote(current, getDiagnostics);
           return { content: `${content}${note}` };
         } catch (error) {
           return { content: renderStatus('ERROR', errorMessage(error)) };

@@ -1,70 +1,69 @@
-import _ from 'lodash';
-import { normalizeModelID, normalizeProviderID, normalizeTrigger } from '../config/schema.js';
+import { normalizeModelID, normalizeProviderID } from '../config/schema.js';
 
-function metadataFor(configModels, model) {
-  const providerID = normalizeProviderID(model.providerID);
-  const id = normalizeModelID(model.id);
-  let generic = null;
-  for (const metadata of configModels) {
-    if (metadata.id !== id) continue;
-    if (metadata.providerID === providerID) return metadata;
-    if (metadata.providerID === null) generic = metadata;
-  }
-  return generic;
+const VALID_SCOPES = ['all', 'free'];
+
+function sortModels(models) {
+  return models
+    .map((model, index) => ({ model, index }))
+    .sort((left, right) => {
+      const leftProvider = normalizeProviderID(left.model?.providerID);
+      const rightProvider = normalizeProviderID(right.model?.providerID);
+      if (leftProvider !== rightProvider) return leftProvider < rightProvider ? -1 : 1;
+      const leftID = normalizeModelID(left.model?.id);
+      const rightID = normalizeModelID(right.model?.id);
+      if (leftID !== rightID) return leftID < rightID ? -1 : 1;
+      return left.index - right.index;
+    })
+    .map(({ model }) => model);
 }
 
-/** Join live runtime records with non-authoritative agent-selection metadata. */
-export function buildCatalog(runtimeModels, config) {
-  const metadata = Array.isArray(config?.models) ? config.models : [];
-  const entries = runtimeModels.map((model) => {
-    const match = metadataFor(metadata, model);
-    return Object.freeze({
-      ...model,
-      configured: match != null,
-      costTier: Number.isInteger(match?.costTier) ? match.costTier : null,
-      triggers: Object.freeze(Array.isArray(match?.triggers) ? [...match.triggers] : []),
-    });
-  });
-  return _.sortBy(entries, [
-    (entry) => (Number.isInteger(entry.costTier) ? entry.costTier : Number.POSITIVE_INFINITY),
-    'providerID',
-    'id',
-  ]);
-}
-
-export function filterCatalog(models, { provider = '', paidType = 'CONFIGURED', trigger = '' } = {}) {
-  const providerID = normalizeProviderID(provider);
-  const allowedTypes = new Set(['CONFIGURED', 'ALL', 'PAID', 'FREE', 'UNPRICED']);
-  const normalizedType = String(paidType).trim().toUpperCase();
-  const normalizedTrigger = normalizeTrigger(trigger);
-  if (!allowedTypes.has(normalizedType)) {
-    throw new Error(`unknown paid_type ${JSON.stringify(normalizedType)}; valid values: ${[...allowedTypes].join(' | ')}`);
+export function filterCatalog(models, options = {}) {
+  const { scope = 'all' } = options ?? {};
+  if (!VALID_SCOPES.includes(scope)) {
+    throw new Error(`unknown scope ${JSON.stringify(scope)}; valid values: ${VALID_SCOPES.join(' | ')}`);
   }
 
-  return models.filter((model) => {
-    if (providerID && normalizeProviderID(model.providerID) !== providerID) return false;
-    if (normalizedTrigger && !model.triggers.includes(normalizedTrigger)) return false;
-    if (normalizedType === 'CONFIGURED' || normalizedType === 'PAID' || normalizedType === 'UNPRICED') {
-      if (model.configured !== true) return false;
-    }
-    return normalizedType === 'ALL' || normalizedType === 'CONFIGURED' || model.classification === normalizedType;
-  });
+  const list = Array.isArray(models) ? models : [];
+  const filtered = scope === 'free'
+    ? list.filter((model) => model?.classification === 'FREE')
+    : [...list];
+  return sortModels(filtered);
 }
 
-export function resolveModel(models, modelInput, providerInput = '') {
+export function resolveModel(models, modelInput) {
   const raw = typeof modelInput === 'string' ? modelInput.trim() : '';
-  if (!raw) return { matches: [], error: 'model is required' };
+  if (!raw) return { matches: [], error: 'model is required', ambiguous: false };
 
-  let provider = normalizeProviderID(providerInput);
-  let modelID = raw;
-  const slash = raw.indexOf('/');
-  if (!provider && slash > 0) {
-    provider = normalizeProviderID(raw.slice(0, slash));
-    modelID = raw.slice(slash + 1);
+  const hashIndex = raw.indexOf('#');
+  const selector = (hashIndex === -1 ? raw : raw.slice(0, hashIndex)).trim();
+  if (!selector) return { matches: [], error: 'model ID is invalid', ambiguous: false };
+
+  let providerID = '';
+  let modelID = selector;
+  const slashIndex = selector.indexOf('/');
+  if (slashIndex !== -1) {
+    const rawProvider = selector.slice(0, slashIndex).trim();
+    const rawModel = selector.slice(slashIndex + 1).trim();
+    if (!rawProvider || !rawModel || rawModel.includes('/')) {
+      return { matches: [], error: 'model ID is invalid', ambiguous: false };
+    }
+    providerID = normalizeProviderID(rawProvider);
+    modelID = normalizeModelID(rawModel);
+  } else {
+    modelID = normalizeModelID(selector);
   }
-  const id = normalizeModelID(modelID);
-  if (!id) return { matches: [], error: 'model ID is invalid' };
+  if (!modelID) return { matches: [], error: 'model ID is invalid', ambiguous: false };
 
-  const matches = models.filter((model) => model.id === id && (!provider || model.providerID === provider));
-  return { matches, error: null, ambiguous: !provider && matches.length > 1 };
+  const list = Array.isArray(models) ? models : [];
+  const matches = list.filter((model) => {
+    if (!model || normalizeModelID(model.id) !== modelID) return false;
+    if (!providerID) return true;
+    return normalizeProviderID(model.providerID) === providerID;
+  });
+
+  return {
+    matches,
+    error: null,
+    ambiguous: !providerID && matches.length > 1,
+  };
 }

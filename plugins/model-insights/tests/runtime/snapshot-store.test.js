@@ -1,66 +1,107 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { createSnapshotStore } from '../../src/runtime/snapshot-store.js';
 
-const cost = [{ input: 0.2, output: 0.4, cache: { read: 0.1, write: 0.1 } }];
-const metadata = { schemaVersion: 1, models: [{ id: 'model-a', costTier: 2, triggers: ['analysis', 'tests'] }] };
+const freeCost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }];
+const paidCost = [{ input: 1, output: 2, cache: { read: 0.1, write: 0.2 } }];
 
-test('refreshes runtime variants dynamically and retains last good snapshot internally as stale', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'model-insights-'));
-  const configFile = join(dir, 'model_insights.json');
-  await writeFile(configFile, JSON.stringify(metadata));
+test('snapshotRefreshAndStale', async () => {
+  let calls = 0;
+  const ctx = {
+    model: {
+      list: async () => {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            data: [
+              { id: 'model-b', providerID: 'provider-b', enabled: true, cost: paidCost, variants: ['high'] },
+              { id: 'model-a', providerID: 'provider-a', enabled: true, cost: freeCost, variants: [{ id: 'low' }] },
+              { id: 'disabled-model', providerID: 'provider-a', enabled: false, cost: freeCost, variants: [] },
+            ],
+          };
+        }
+        throw new Error('runtime offline');
+      },
+    },
+  };
 
-  let call = 0;
-  const ctx = { model: { list: async () => {
-    call += 1;
-    if (call === 1) return { data: [{ id: 'model-a', providerID: 'provider', enabled: true, cost, variants: ['high'] }] };
-    if (call === 2) return { data: [{ id: 'model-a', providerID: 'provider', enabled: true, cost, variants: [{ id: 'low' }] }] };
-    throw new Error('runtime offline');
-  } } };
-  const store = createSnapshotStore(ctx, { configFile });
-  try {
-    await store.refresh();
-    assert.equal(store.get().runtimeStatus, 'loaded');
-    assert.equal(store.get().models[0].costTier, 2);
-    assert.deepEqual(store.get().models[0].triggers, ['analysis', 'tests']);
-    assert.deepEqual(store.get().models[0].variants, ['high']);
+  const store = createSnapshotStore(ctx);
+  assert.deepEqual(Object.keys(store).sort(), ['get', 'refresh']);
+  assert.equal(store.start, undefined);
+  assert.equal(store.stop, undefined);
 
-    await store.refresh();
-    assert.deepEqual(store.get().models[0].variants, ['low']);
+  const initial = store.get();
+  assert.deepEqual(Object.keys(initial).sort(), [
+    'models',
+    'refreshedAt',
+    'runtimeError',
+    'runtimeLoadedAt',
+    'runtimeStatus',
+    'unavailableModelCount',
+  ]);
+  assert.equal(initial.runtimeStatus, 'unavailable');
+  assert.equal(initial.runtimeError, 'runtime registry has not been loaded');
+  assert.deepEqual(initial.models, []);
+  assert.equal(initial.runtimeLoadedAt, null);
+  assert.equal(initial.unavailableModelCount, 0);
+  assert.equal(initial.refreshedAt, null);
 
-    await store.refresh();
-    assert.equal(store.get().runtimeStatus, 'stale');
-    assert.equal(store.get().runtimeError, 'runtime offline');
-    assert.deepEqual(store.get().models[0].variants, ['low']);
-  } finally {
-    store.stop();
-    await rm(dir, { recursive: true, force: true });
-  }
-});
+  const loaded = await store.refresh();
+  assert.equal(loaded.runtimeStatus, 'loaded');
+  assert.equal(loaded.runtimeError, null);
+  assert.equal(typeof loaded.runtimeLoadedAt, 'number');
+  assert.equal(typeof loaded.refreshedAt, 'number');
+  assert.equal(loaded.unavailableModelCount, 1);
+  assert.deepEqual(loaded.models.map((model) => `${model.providerID}/${model.id}`), [
+    'provider-a/model-a',
+    'provider-b/model-b',
+  ]);
+  assert.equal(loaded.models[0].classification, 'FREE');
+  assert.deepEqual(loaded.models[0].variants, ['low']);
+  assert.equal(loaded.models[1].classification, 'PAID');
+  assert.deepEqual(loaded.models[1].variants, ['high']);
+  const loadedAt = loaded.runtimeLoadedAt;
 
-test('metadata failure does not disable runtime discovery', async () => {
-  const store = createSnapshotStore({ model: { list: async () => ({ data: [
-    { id: 'model-a', providerID: 'provider', enabled: true, cost, variants: ['high'] },
-  ] }) } }, { configFile: '/does/not/exist/model_insights.json' });
-  await store.refresh();
-  assert.equal(store.get().runtimeStatus, 'loaded');
-  assert.equal(store.get().metadataStatus, 'unavailable');
-  assert.equal(store.get().models.length, 1);
-  assert.equal(store.get().models[0].costTier, null);
-  assert.deepEqual(store.get().models[0].triggers, []);
-});
+  const stale = await store.refresh();
+  assert.equal(stale.runtimeStatus, 'stale');
+  assert.equal(stale.runtimeError, 'runtime offline');
+  assert.equal(stale.runtimeLoadedAt, loadedAt);
+  assert.equal(typeof stale.refreshedAt, 'number');
+  assert.equal(stale.unavailableModelCount, 1);
+  assert.deepEqual(stale.models.map((model) => model.id), ['model-a', 'model-b']);
+  assert.equal(store.get(), stale);
 
-test('stores unavailable count and excludes explicitly disabled model records', async () => {
-  const store = createSnapshotStore({ model: { list: async () => ({ data: [
-    { id: 'model-a', providerID: 'provider', enabled: true, cost, variants: [] },
-    { id: 'model-b', providerID: 'provider', enabled: false, cost, variants: [] },
-  ] }) } });
-  await store.refresh();
-  assert.equal(store.get().runtimeStatus, 'loaded');
-  assert.equal(store.get().models.length, 1);
-  assert.equal(store.get().models[0].id, 'model-a');
-  assert.equal(store.get().unavailableModelCount, 1);
+  const failingStore = createSnapshotStore({ model: { list: async () => { throw new Error('not ready'); } } });
+  const unavailable = await failingStore.refresh();
+  assert.equal(unavailable.runtimeStatus, 'unavailable');
+  assert.equal(unavailable.runtimeError, 'not ready');
+  assert.equal(unavailable.runtimeLoadedAt, null);
+  assert.deepEqual(unavailable.models, []);
+  assert.equal(unavailable.unavailableModelCount, 0);
+  assert.equal(typeof unavailable.refreshedAt, 'number');
+
+  const missingStore = createSnapshotStore({});
+  const missing = await missingStore.refresh();
+  assert.equal(missing.runtimeStatus, 'unavailable');
+  assert.match(missing.runtimeError, /ctx\.model\.list\(\) is not available/);
+
+  let concurrentCalls = 0;
+  let resolveList;
+  const concurrentStore = createSnapshotStore({
+    model: {
+      list: () => {
+        concurrentCalls += 1;
+        return new Promise((resolve) => { resolveList = resolve; });
+      },
+    },
+  });
+  const first = concurrentStore.refresh();
+  const second = concurrentStore.refresh();
+  assert.equal(first, second);
+  assert.equal(concurrentCalls, 1);
+  resolveList({ data: [{ id: 'model-a', providerID: 'provider-a', enabled: true, cost: freeCost, variants: [] }] });
+  const [firstSnapshot, secondSnapshot] = await Promise.all([first, second]);
+  assert.equal(concurrentCalls, 1);
+  assert.equal(firstSnapshot.runtimeStatus, 'loaded');
+  assert.equal(secondSnapshot, firstSnapshot);
 });
