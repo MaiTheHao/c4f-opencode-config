@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as prompts from '../../src/modules/swarm/adapters/opencode-plugin/prompts.js';
-import { registerTools } from '../../src/modules/swarm/adapters/opencode-plugin/tools.js';
 import { registerEventRecovery } from '../../src/modules/swarm/adapters/opencode-plugin/hooks.js';
 
 function sleep(ms) {
@@ -41,7 +40,6 @@ test('systemPromptReportsToAssigner', () => {
   assert.doesNotMatch(peer, /^Owner:/m);
   assert.doesNotMatch(peer, /cherry-pick/);
   assert.doesNotMatch(peer, /refs\/swarm/);
-  assert.doesNotMatch(peer, /mentions_only/);
   assert.doesNotMatch(peer, /Available agents/);
   assert.doesNotMatch(peer, /\r/);
 
@@ -64,31 +62,65 @@ test('systemPromptReportsToAssigner', () => {
   assert.match(briefing, /Finish with @lead \[done\] <summary>/);
 });
 
-test('toolModelDescriptionDocumentsHostDefaultAndVariant', () => {
-  const tools = [];
-  const ctx = {
-    tool: {
-      transform: (callback) => {
-        callback({
-          add(tool) {
-            tools.push(tool);
-          },
-        });
-      },
-    },
-  };
-  registerTools(ctx, { boardService: {}, runtime: {} });
-  const swarmTool = tools.find((tool) => tool.name === 'swarm');
-  const description = swarmTool.input.properties.model.description;
-  assert.match(description, /host default/i);
-  assert.match(description, /provider\/id#variant/);
-  assert.doesNotMatch(description, /not supported/i);
-  assert.doesNotMatch(description, /caller/i);
+test('rolePromptsContainToolReference', () => {
+  const reference = prompts.SWARM_TOOL_REFERENCE;
+  assert.equal(typeof reference, 'string');
+  const owner = prompts.swarmSystemPrompt({ role: 'owner' });
+  const peer = prompts.swarmSystemPrompt({ role: 'peer' });
+  assert.equal(owner.includes(reference), true);
+  assert.equal(peer.includes(reference), true);
+  assert.equal(owner.split(reference).length - 1, 1);
+  assert.equal(peer.split(reference).length - 1, 1);
 
-  const variant = swarmTool.input.properties.variant;
-  assert.equal(variant.type, 'string');
-  assert.match(variant.description, /optional model variant/i);
-  assert.match(variant.description, /requires model on add/i);
+  const taskPrompt = prompts.swarmTaskPrompt({ task: 'ship it', space: 'sw-1' });
+  assert.equal(taskPrompt.includes(reference), true);
+});
+
+test('toolReferenceCoversEveryActionWorkspaceModeAndChannelOp', () => {
+  const reference = prompts.SWARM_TOOL_REFERENCE;
+  for (const action of ['status', 'models', 'title', 'add', 'kill', 'model', 'channel']) {
+    assert.match(reference, new RegExp(`\\b${action}\\b`), `missing action ${action}`);
+  }
+  for (const workspace of ['inherit', 'share', 'branch']) {
+    assert.match(reference, new RegExp(`\\b${workspace}\\b`), `missing workspace ${workspace}`);
+  }
+  for (const op of ['create', 'archive', 'subscribe', 'unsubscribe', 'list']) {
+    assert.match(reference, new RegExp(`\\b${op}\\b`), `missing channel op ${op}`);
+  }
+  assert.match(reference, /provider\/id#variant/);
+  assert.match(reference, /discard_changes/);
+  assert.match(reference, /agent/);
+  assert.match(reference, /workspaceLanding/);
+  assert.match(reference, /primaryAgents/);
+  assert.match(reference, /post_message/);
+  assert.match(reference, /read_board/);
+  assert.match(reference, /swarm_wait/);
+  assert.match(reference, /mentions_only/);
+  assert.match(reference, /owner/i);
+  assert.match(reference, /peer/i);
+});
+
+test('toolReferenceDocumentsHostDefaultAndVariant', () => {
+  const reference = prompts.SWARM_TOOL_REFERENCE;
+  assert.match(reference, /host default/i);
+  assert.match(reference, /provider\/id#variant/);
+  assert.doesNotMatch(reference, /not supported/i);
+  assert.match(reference, /optional .*model variant/i);
+  assert.match(reference, /requires model on add/i);
+});
+
+test('rolePromptsAndReferenceContainNoPointerPhrases', () => {
+  const texts = [
+    prompts.SWARM_TOOL_REFERENCE,
+    prompts.swarmSystemPrompt({ role: 'owner' }),
+    prompts.swarmSystemPrompt({ role: 'peer' }),
+    prompts.swarmTaskPrompt({ task: 'ship it', space: 'sw-1' }),
+  ];
+  for (const text of texts) {
+    assert.doesNotMatch(text, /Reference is in/i);
+    assert.doesNotMatch(text, /action=help|action="help"/i);
+    assert.doesNotMatch(text, /see instructions|see docs|see the docs|see the instructions/i);
+  }
 });
 
 test('eventRecoveryReconnectsAfterIteratorError', async (t) => {
