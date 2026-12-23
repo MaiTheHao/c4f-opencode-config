@@ -4,17 +4,22 @@ import {
   buildAgentAttachments,
   buildFileAttachments,
   buildSkillAttachments,
+  parseModel,
   toolResult,
   waitForSessions,
 } from '../wait-engine.js';
 import { computeBaseline, parseDelivery } from './send.js';
 import { parseOutputOptions, applyOutputFormatting } from '../output-formatter.js';
 import { getApprovedPermissions } from '../session-telemetry.js';
-import { classifyQuotaError } from '../quota-handler.js';
+import { classifyQuotaError, parseFallbackModels } from '../quota-handler.js';
 import {
+  applyModelSwitch,
   buildQuotaFailurePayload,
   buildSessionEnrichment,
   copyExtraFields,
+  createCandidateState,
+  markCandidateFailed,
+  nextCandidate,
   parseLimitOptions,
   parseList,
   parsePolicy,
@@ -47,7 +52,9 @@ export default async function commandTool(args = {}, context = {}) {
   const limits = parseLimitOptions(a);
   const outputOptions = parseOutputOptions(a);
 
-  const baseline = await computeBaseline(bridge, sessionID);
+  const modelArg = a.model === undefined || a.model === null ? null : a.model;
+  if (modelArg !== null) parseModel(modelArg);
+  const fallbackModels = parseFallbackModels(a.fallbackModels, 'fallbackModels');
 
   const commandPayload = { name, text };
   if (files.length) commandPayload.files = files;
@@ -55,64 +62,140 @@ export default async function commandTool(args = {}, context = {}) {
   if (agents.length) commandPayload.agents = agents;
   if (delivery !== undefined) commandPayload.delivery = delivery;
 
-  try {
-    await bridge.commandSession(sessionID, commandPayload);
-  } catch (err) {
-    const info = classifyQuotaError(err);
-    if (info.isQuotaError) {
-      const payload = buildQuotaFailurePayload(info, {
-        sessionID,
-        command: name,
-        approvedPermissions: getApprovedPermissions(sessionID),
-      });
-      return toolResult(applyOutputFormatting(payload, outputOptions), true);
+  const candidateState = createCandidateState(modelArg, fallbackModels);
+  const fallbackAttempts = [];
+
+  const quotaFailure = (info, extra = {}) => {
+    const payload = buildQuotaFailurePayload(info, {
+      sessionID,
+      command: name,
+      approvedPermissions: getApprovedPermissions(sessionID),
+      ...extra,
+    });
+    if (fallbackAttempts.length > 0) {
+      payload.fallbackUsed = true;
+      payload.fallbackAttempts = fallbackAttempts.map((entry) => ({ ...entry }));
     }
-    throw err;
+    return toolResult(applyOutputFormatting(payload, outputOptions), true);
+  };
+
+  for (;;) {
+    const next = nextCandidate(candidateState);
+    if (!next) break;
+    const { candidate, canon } = next;
+
+    let baseline;
+    try {
+      if (candidate.ref) await applyModelSwitch(bridge, sessionID, candidate.ref);
+      baseline = await computeBaseline(bridge, sessionID);
+    } catch (err) {
+      const info = classifyQuotaError(err);
+      if (info.isQuotaError) {
+        fallbackAttempts.push({
+          model: candidate.raw ?? null,
+          sessionID,
+          error: info.message,
+          errorCode: info.kind,
+          retryAfterSeconds: info.retryAfterSeconds,
+        });
+        markCandidateFailed(candidateState, canon);
+        if (candidateState.candidateIdx < candidateState.candidates.length) continue;
+        return quotaFailure(info, { model: candidate.raw ?? null, error: info.message });
+      }
+      throw err;
+    }
+
+    try {
+      await bridge.commandSession(sessionID, commandPayload);
+    } catch (err) {
+      const info = classifyQuotaError(err);
+      if (info.isQuotaError) {
+        fallbackAttempts.push({
+          model: candidate.raw ?? null,
+          sessionID,
+          error: info.message,
+          errorCode: info.kind,
+          retryAfterSeconds: info.retryAfterSeconds,
+        });
+        markCandidateFailed(candidateState, canon);
+        if (candidateState.candidateIdx < candidateState.candidates.length) continue;
+        return quotaFailure(info, { model: candidate.raw ?? null, error: info.message });
+      }
+      throw err;
+    }
+
+    const result = await waitForSessions({
+      bridge,
+      sessionIDs: [sessionID],
+      sinceBySession: { [sessionID]: baseline },
+      waitSeconds,
+      permissionPolicy,
+      limits,
+      onProgress: context?.onProgress,
+      signal: context?.signal,
+    });
+
+    const enrichment = await buildSessionEnrichment(bridge, sessionID, {
+      dir: sessionDir(sessionID),
+      fallbackElapsedMs: result.elapsedMs ?? 0,
+      status: result.status,
+      approvedPermissions: result.approvedPermissions,
+    });
+
+    const payload = {
+      sessionID,
+      command: name,
+      status: result.status,
+      elapsedMs: result.elapsedMs ?? 0,
+      totalElapsedMs: enrichment.totalElapsedMs,
+      toolCallCount: enrichment.toolCallCount,
+      tokenUsage: enrichment.tokenUsage,
+      changedFiles: enrichment.changedFiles,
+      approvedPermissions: enrichment.approvedPermissions,
+      text: result.text ?? '',
+      lastMessageID: result.lastMessageID ?? null,
+      pendingPermissions: Array.isArray(result.pendingPermissions)
+        ? result.pendingPermissions
+        : [],
+      error: result.error ?? null,
+      hint: result.hint ?? null,
+      lastActivity: result.lastActivity ?? null,
+    };
+    if (candidate.raw !== null) payload.model = candidate.raw;
+    if (result.outcome !== undefined) payload.outcome = result.outcome;
+    copyExtraFields(payload, result);
+    if (delivery !== undefined) payload.delivery = delivery;
+
+    if (result.quotaExceeded) {
+      const classified = classifyQuotaError(result.error ?? result);
+      const info = {
+        isQuotaError: true,
+        kind: result.errorCode ?? classified.kind ?? 'quota_exceeded',
+        retryAfterSeconds:
+          result.retryAfterSeconds ?? classified.retryAfterSeconds ?? null,
+        message: result.error ?? classified.message,
+      };
+      fallbackAttempts.push({
+        model: candidate.raw ?? payload.model ?? null,
+        sessionID,
+        error: result.error ?? info.message,
+        errorCode: info.kind,
+        retryAfterSeconds: info.retryAfterSeconds,
+      });
+      markCandidateFailed(candidateState, canon);
+      if (candidateState.candidateIdx < candidateState.candidates.length) continue;
+      return quotaFailure(info, { model: candidate.raw ?? null, error: result.error ?? info.message });
+    }
+
+    if (fallbackAttempts.length > 0) {
+      payload.fallbackUsed = true;
+      payload.fallbackAttempts = fallbackAttempts.map((entry) => ({ ...entry }));
+    }
+    return toolResult(
+      applyOutputFormatting(payload, outputOptions),
+      result.status === 'error',
+    );
   }
 
-  const result = await waitForSessions({
-    bridge,
-    sessionIDs: [sessionID],
-    sinceBySession: { [sessionID]: baseline },
-    waitSeconds,
-    permissionPolicy,
-    limits,
-    onProgress: context?.onProgress,
-    signal: context?.signal,
-  });
-
-  const enrichment = await buildSessionEnrichment(bridge, sessionID, {
-    dir: sessionDir(sessionID),
-    fallbackElapsedMs: result.elapsedMs ?? 0,
-    status: result.status,
-    approvedPermissions: result.approvedPermissions,
-  });
-
-  const payload = {
-    sessionID,
-    command: name,
-    status: result.status,
-    elapsedMs: result.elapsedMs ?? 0,
-    totalElapsedMs: enrichment.totalElapsedMs,
-    toolCallCount: enrichment.toolCallCount,
-    tokenUsage: enrichment.tokenUsage,
-    changedFiles: enrichment.changedFiles,
-    approvedPermissions: enrichment.approvedPermissions,
-    text: result.text ?? '',
-    lastMessageID: result.lastMessageID ?? null,
-    pendingPermissions: Array.isArray(result.pendingPermissions)
-      ? result.pendingPermissions
-      : [],
-    error: result.error ?? null,
-    hint: result.hint ?? null,
-    lastActivity: result.lastActivity ?? null,
-  };
-  if (result.outcome !== undefined) payload.outcome = result.outcome;
-  copyExtraFields(payload, result);
-  if (delivery !== undefined) payload.delivery = delivery;
-
-  return toolResult(
-    applyOutputFormatting(payload, outputOptions),
-    result.status === 'error',
-  );
+  throw new Error('commandTool exhausted model candidates without a result');
 }

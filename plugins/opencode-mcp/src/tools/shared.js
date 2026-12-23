@@ -226,6 +226,25 @@ export function canonicalModelRef(ref) {
 }
 
 /**
+ * Switch an existing session to a parsed model ref (including `#persistent`).
+ */
+export async function applyModelSwitch(bridge, sessionID, ref) {
+  if (!ref) return;
+  if (typeof bridge?.switchModel === 'function') {
+    return bridge.switchModel(sessionID, ref);
+  }
+  if (typeof bridge?.apiRequest === 'function') {
+    return bridge.apiRequest(
+      'POST',
+      `/api/session/${encodeURIComponent(String(sessionID))}/model`,
+      { body: { model: ref } },
+    );
+  }
+  // Minimal test/mock bridges may not expose model switching; treat it as best-effort.
+  return undefined;
+}
+
+/**
  * Build the ordered list of primary + fallback model candidates for a job.
  */
 export function buildModelCandidates(primaryRaw, fallbackModels) {

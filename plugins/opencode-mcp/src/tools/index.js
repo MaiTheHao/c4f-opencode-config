@@ -99,7 +99,7 @@ export const TOOLS = [
   {
     name: 'opencode_catalog',
     description:
-      'Fetch the live OpenCode catalog (models, agents, commands, skills, MCP servers) with optional filtering by directory, section, provider, or case-insensitive query. Ultra-compact by default (model id/ref plus speedTier, latencyHint, recommendedFor and truncated one-line descriptions); pass verbose: true or format: "full" for names, modes, and variants. Use this to discover valid model refs, agents, commands, and skills before calling other tools.',
+      'Fetch the live OpenCode catalog (models, agents, commands, skills, MCP servers) with optional filtering by directory, section, provider, or case-insensitive query. Ultra-compact by default (model id/ref plus speedTier, latencyHint, recommendedFor and truncated one-line descriptions); pass verbose: true or format: "full" for names, modes, variants, normalized reasoning, and supportsPersistent metadata (including whether ref carries #persistent). Use this to discover valid model refs, agents, commands, and skills before calling other tools.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -161,7 +161,7 @@ export const TOOLS = [
         },
         model: {
           type: 'string',
-          description: 'Model ref in "provider/model#variant" form.',
+          description: 'Model ref in "provider/model#variant" form (e.g. "provider/model#persistent").',
         },
         title: { type: 'string', description: 'Optional session title.' },
         skills: stringArraySchema('Skill ids to attach to the prompt.'),
@@ -206,6 +206,10 @@ export const TOOLS = [
           minLength: 1,
           description: 'Follow-up prompt text.',
         },
+        model: {
+          type: 'string',
+          description: 'Optional model ref "provider/model#variant" (including #persistent).',
+        },
         delivery: {
           type: 'string',
           enum: ['steer', 'queue'],
@@ -222,6 +226,7 @@ export const TOOLS = [
         permissionPolicy: permissionPolicySchema,
         ...limitSchemas,
         ...outputSchemas,
+        fallbackModels: fallbackModelsSchema,
       },
       required: ['sessionID', 'prompt'],
     },
@@ -248,6 +253,10 @@ export const TOOLS = [
           default: '',
           description: 'Optional command arguments / prompt text.',
         },
+        model: {
+          type: 'string',
+          description: 'Optional model ref "provider/model#variant" (including #persistent).',
+        },
         files: stringArraySchema('Local file paths (or file:// URIs) to attach.'),
         skills: stringArraySchema('Skill ids to attach.'),
         agents: stringArraySchema('Agent names to attach as prompt context.'),
@@ -260,6 +269,7 @@ export const TOOLS = [
         permissionPolicy: permissionPolicySchema,
         ...limitSchemas,
         ...outputSchemas,
+        fallbackModels: fallbackModelsSchema,
       },
       required: ['sessionID', 'name'],
     },

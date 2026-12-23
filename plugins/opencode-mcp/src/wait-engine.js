@@ -36,6 +36,7 @@ export const WAIT_EVENT_TYPES = [
   'permission.replied',
   'session.inbox.enqueued',
   'session.inbox.delivered',
+  'session.instructions.updated',
 ];
 
 const DEFAULT_WAIT_SECONDS = 45;
@@ -1492,6 +1493,12 @@ export async function waitForSessions(options = {}) {
       case 'session.inbox.delivered': {
         st.lastActivity = type === 'session.inbox.enqueued' ? 'inbox enqueued' : 'inbox delivered';
         pushLogTail(st, st.lastActivity);
+        return;
+      }
+      case 'session.instructions.updated': {
+        st.lastActivity = 'instructions updated';
+        pushLogTail(st, st.lastActivity);
+        emitProgress('instructions updated');
         return;
       }
       default:
