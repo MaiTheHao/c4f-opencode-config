@@ -1,6 +1,6 @@
 ---
 name: metric
-description: "OpenCode session metrics: token delta, throughput, latency. Use when the user asks for số liệu/metrics, token usage/token delta, throughput (tok/s), latency/TTFT, or a performance report for an OpenCode session or swarm space."
+description: "OpenCode session metrics: token delta, throughput, latency. Use when the user asks for metrics/numbers, token usage/token delta, throughput (tok/s), latency/TTFT, or a performance report for an OpenCode session or swarm space."
 ---
 
 # metric
@@ -11,7 +11,7 @@ Read-only CLI over the **official OpenCode HTTP API** (`opencode api get`). Run 
 node ~/.config/opencode/skills/metric/scripts/metric.mjs <command> [options]
 ```
 
-Use `report` when the user asks for metrics/số liệu; use a single command for one number.
+Use `report` when the user asks for metrics/numbers; use a single command for one number.
 
 | Command | Output |
 |---|---|

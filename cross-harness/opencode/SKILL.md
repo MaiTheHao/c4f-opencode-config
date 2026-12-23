@@ -2,7 +2,7 @@
 name: opencode
 description: >-
   Delegate work to a local OpenCode agent over the opencode MCP server. Use
-  whenever the user mentions OpenCode ("giao cho opencode", "dùng opencode"),
+  whenever the user mentions OpenCode ("delegate to opencode", "use opencode"),
   asks for an OpenCode-only model, variant, agent, skill, or slash command
   (e.g. /swarm), wants parallel batch runs, or continues a sessionID.
 ---
