@@ -1,6 +1,6 @@
 ---
 name: agent-team
-description: "Lightweight runtime discipline for subagent dispatch with optional model selection and true session reuse. Use model_insights at most once when deliberately choosing a model (independent audit, cost); otherwise rely on the session default. Real sessionID-based resumption saves tokens, with clean error/stop handling and no permission bypass."
+description: "Lightweight runtime discipline for subagent dispatch with optional model selection and true session reuse. Curated model recommendations arrive automatically via injected system context; routine model choice must NOT call model_insights—use it only for live availability/pricing/variants or for a model not listed in the injected recommendations, with the slim model/scope/limit inputs; otherwise rely on the session default. Real sessionID-based resumption saves tokens, with clean error/stop handling and no permission bypass."
 ---
 
 # agent-team
@@ -15,10 +15,12 @@ Loading this skill overrides two default `subagent` tool behaviors:
 
 ## Model Selection
 
+- **Recommendations arrive automatically.** The `model-insights` plugin injects an advisory `<model_recommendations advisory, priority order>` block into system context on every request. Use its priority-ordered `provider/id[#variant]` entries and triggers as guidance for matching a model to the task; do not call `model_insights` just to read recommendations.
 - **Default is no `model`.** Do not call `model_insights` for routine dispatches; just let the session default apply.
-- **Discover, never invent.** When you actually need to choose a model, call `model_insights` (`action="list"`) **at most once per session**. Never guess or fabricate a `provider/model` string.
-- **Fallback on failure.** If `model_insights` fails or returns no usable model, proceed with the session default model — do not stop (`BLOCKED`) or report the failure as blocking.
-- **Respect `paid_type` bounds.** Keep the default (`CONFIGURED`) unless a run explicitly requires `FREE` (never fall back to paid) or `ALL` (only when a needed model sits outside the configured set).
+- **Call `model_insights` only when live runtime facts are needed.** Use the tool when you need current availability, pricing/classification (`FREE` / `PAID` / `UNPRICED`), or variants for a model, or when considering a model that is not listed in the injected recommendations. Its only inputs are the slim `model` (optional exact `provider/model`, optional `#variant`), `scope` (`all` default | `free`), and `limit` (1–500, default 100); omit `model` for the live enabled inventory or pass it for one model's detail.
+- **Discover, never invent.** Never guess or fabricate a `provider/model` string. Choose selectors found in the injected recommendations or returned by the live tool.
+- **Recommendations are advisory; runtime is authority.** The injected block is config-derived and makes no availability claim. For availability, rely on `model_insights` live output; it is read-only and never enables, disables, or switches models.
+- **Fallback on failure.** If `model_insights` fails or returns no usable model (including `STALE` or `UNAVAILABLE`), proceed with the session default model — do not stop (`BLOCKED`) or report the failure as blocking.
 
 ## Session Reuse Rules
 
@@ -41,7 +43,7 @@ The runtime reads arguments, not prose. **Writing "resume" in the prompt without
 
 ## Trade-off Rules
 
-When goals conflict, resolve in order: **1. authority & runtime safety** (no permission bypass, no invented models, respect `paid_type` and slot caps) → **2. runtime correctness** (real `sessionID` on resume, never join a running session, valid `provider/model` when given) → **3. context cleanliness** (spawn fresh when context is contaminated or independence is needed) → **4. token & cost efficiency** (reuse idle sessions with delta prompts).
+When goals conflict, resolve in order: **1. authority & runtime safety** (no permission bypass, no invented models, treat injected recommendations as advisory and live runtime as availability authority, respect slot caps) → **2. runtime correctness** (real `sessionID` on resume, never join a running session, valid `provider/model` when given) → **3. context cleanliness** (spawn fresh when context is contaminated or independence is needed) → **4. token & cost efficiency** (reuse idle sessions with delta prompts).
 
 ## Error & Stop Conditions
 
