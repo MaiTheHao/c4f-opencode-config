@@ -14,6 +14,98 @@ import { createPeerActions } from './board-peer-actions.js';
 import { createChannelActions } from './board-channel-actions.js';
 import { createMessageActions } from './board-messages.js';
 
+const USAGE_HINTS = Object.freeze({
+  actions:
+    'action must be one of: status, models, title, add, kill, model, channel; example: swarm{action:"status"} or swarm{action:"add", name:"builder", brief:"..."}',
+  op: 'op must be one of: create, archive, subscribe, unsubscribe, list; example: swarm{action:"channel", op:"list"}',
+  workspace:
+    'workspace must be one of: inherit, share, branch; example: swarm{action:"add", name:"builder", brief:"...", workspace:"share"}',
+  model:
+    'model format is provider/id or provider/id#variant (variant requires model and must not contain #); example: model:"opencode-go/deepseek-v4.1-flash#high"',
+  agent:
+    'agent is a swarm/<id> definition or a native agent id such as slaves/builder; omit to use the host default',
+  title: 'title must be a non-empty string up to 200 chars; example: swarm{action:"title", title:"My swarm"}',
+  name:
+    'name must match [a-z0-9][a-z0-9_-]{0,23}; "all", "coordinator" and "coordinator-*" are reserved; example: name:"builder"',
+  channel:
+    'channel must be lowercase, start with a letter, up to 24 chars of a-z0-9- (not "all"/"here"); "main" cannot be created or archived; list channels with swarm{action:"channel", op:"list"}; example: channel:"alerts"',
+  channels:
+    'channels must be an array of valid channel names (lowercase, start with a letter, up to 24 chars a-z0-9-); example: channels:["main","alerts"]',
+  description: 'topic must be a non-empty string up to 512 chars',
+  discard_changes:
+    'discard_changes must be boolean; pass true only to intentionally discard dirty or unmerged share/branch changes on kill',
+  all: 'all must be boolean; on model, all:true (or name:"all") targets all live peers the caller may manage',
+  n: 'n must be an integer >= 1; example: swarm{action:"add", name:"builder", brief:"...", n:2}',
+  tasks:
+    'tasks must be a non-empty array of non-empty strings; example: swarm{action:"add", name:"builder", brief:"...", tasks:["slice 1","slice 2"]}',
+  brief:
+    'brief must be a non-empty string (it is the new peer\'s entire context); example: swarm{action:"add", name:"builder", brief:"Implement X"}',
+  readBoard:
+    'read_board accepts {limit?, seqs?, since?, status?, channel?}: limit integer 1-500, seqs array of non-negative integers, since integer >= 0, status boolean',
+  post:
+    'post_message requires text (non-empty string up to 65536 chars) and optional channel: post_message{text, channel?}',
+  wait:
+    'swarm_wait requires since (integer >= 0, the highest seq you have read) and optional boolean mentions_only: swarm_wait{since, mentions_only?}',
+  space: 'space id must match [a-z0-9][a-z0-9-]{0,62}',
+});
+
+function hintForError(err, tool) {
+  if (!(err instanceof BusError)) return null;
+  const details = err.details && typeof err.details === 'object' ? err.details : {};
+  if (err.code === 'INVALID_CHANNEL') return USAGE_HINTS.channel;
+  if (err.code === 'INVALID_ID') return USAGE_HINTS.name;
+  if (err.code === 'INVALID_POST') return USAGE_HINTS.post;
+  if (err.code === 'INVALID_WAIT') return USAGE_HINTS.wait;
+  if (err.code === 'INVALID_DESCRIPTION') return USAGE_HINTS.description;
+  if (err.code === 'INVALID_SPACE') return USAGE_HINTS.space;
+  if (err.code !== 'INVALID_ACTION') return null;
+  const field = details.field;
+  const reason = typeof details.reason === 'string' ? details.reason : '';
+  if (reason.includes('only supported for add and model')) {
+    return 'variant is only valid on action "add" or "model"; example: swarm{action:"model", name:"builder", model:"provider/id#variant"}';
+  }
+  if (field === 'model' || field === 'variant' || /model|variant/.test(reason)) {
+    return USAGE_HINTS.model;
+  }
+  if (field === 'op') return USAGE_HINTS.op;
+  if (field === 'workspace' || field === 'mode') return USAGE_HINTS.workspace;
+  if (field === 'agent') return USAGE_HINTS.agent;
+  if (field === 'title') return USAGE_HINTS.title;
+  if (field === 'name') return USAGE_HINTS.name;
+  if (field === 'channel') return USAGE_HINTS.channel;
+  if (field === 'channels') return USAGE_HINTS.channels;
+  if (field === 'brief') return USAGE_HINTS.brief;
+  if (field === 'n') return USAGE_HINTS.n;
+  if (field === 'tasks') return USAGE_HINTS.tasks;
+  if (field === 'discard_changes') return USAGE_HINTS.discard_changes;
+  if (field === 'all') return USAGE_HINTS.all;
+  if (field === 'limit' || field === 'seqs' || field === 'since' || field === 'status'
+    || field === 'readBoard') {
+    return USAGE_HINTS.readBoard;
+  }
+  if (Number.isFinite(Number(details.maxAddBatch)) && details.maxAddBatch > 0) {
+    return `at most ${details.maxAddBatch} peers per add; split into multiple add calls or use n/tasks <= ${details.maxAddBatch}`;
+  }
+  if (field === 'action' || details.action !== undefined) return USAGE_HINTS.actions;
+  if (tool === 'post_message') return USAGE_HINTS.post;
+  if (tool === 'read_board') return USAGE_HINTS.readBoard;
+  if (tool === 'swarm_wait') return USAGE_HINTS.wait;
+  return USAGE_HINTS.actions;
+}
+
+function addActionableHint(err, tool) {
+  const hint = hintForError(err, tool);
+  if (!hint) return err;
+  if (typeof err.message === 'string' && err.message.includes(hint)) return err;
+  const existing = err.details && typeof err.details.message === 'string'
+    ? err.details.message
+    : '';
+  const text = existing && !hint.startsWith(existing) ? `${existing}; ${hint}` : hint;
+  err.message = `${err.code}: ${text}`;
+  err.details = { ...(err.details && typeof err.details === 'object' ? err.details : {}), message: text };
+  return err;
+}
+
 /**
  * Board-backed swarm service.
  *
@@ -136,20 +228,48 @@ export function createBoardService({
   }
 
   async function swarm(space, caller, input) {
-    const action = validateSwarmAction(input, effectiveLimits);
-    if (action.action === 'models') {
-      resolveCaller(backend, space, caller);
-      const rawModels = await peerRuntime.listModels();
-      const models = Array.isArray(rawModels) ? rawModels.map(enrichModelRow) : [];
+    try {
+      const action = validateSwarmAction(input, effectiveLimits);
+      if (action.action === 'models') {
+        resolveCaller(backend, space, caller);
+        const rawModels = await peerRuntime.listModels();
+        const models = Array.isArray(rawModels) ? rawModels.map(enrichModelRow) : [];
+        const primaryAgents = await fetchPrimaryAgents();
+        return { models, primaryAgents };
+      }
+      const result = await enqueue(space, async () => handleSwarmAction(space, caller, action));
       const primaryAgents = await fetchPrimaryAgents();
-      return { models, primaryAgents };
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        return { ...result, primaryAgents };
+      }
+      return { result, primaryAgents };
+    } catch (err) {
+      throw addActionableHint(err, 'swarm');
     }
-    const result = await enqueue(space, async () => handleSwarmAction(space, caller, action));
-    const primaryAgents = await fetchPrimaryAgents();
-    if (result && typeof result === 'object' && !Array.isArray(result)) {
-      return { ...result, primaryAgents };
+  }
+
+  async function postMessage(space, caller, input) {
+    try {
+      return await messages.postMessage(space, caller, input);
+    } catch (err) {
+      throw addActionableHint(err, 'post_message');
     }
-    return { result, primaryAgents };
+  }
+
+  async function readBoard(space, caller, input) {
+    try {
+      return await messages.readBoard(space, caller, input);
+    } catch (err) {
+      throw addActionableHint(err, 'read_board');
+    }
+  }
+
+  async function swarmWait(space, caller, input) {
+    try {
+      return await messages.swarmWait(space, caller, input);
+    } catch (err) {
+      throw addActionableHint(err, 'swarm_wait');
+    }
   }
 
   return {
@@ -161,8 +281,8 @@ export function createBoardService({
     closeSpace: lifecycle.closeSpace,
     isSpaceOpen: (space) => isSpaceOpen(backend, space),
     swarm,
-    postMessage: messages.postMessage,
-    readBoard: messages.readBoard,
-    swarmWait: messages.swarmWait,
+    postMessage,
+    readBoard,
+    swarmWait,
   };
 }

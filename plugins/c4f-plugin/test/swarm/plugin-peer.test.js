@@ -279,8 +279,9 @@ test('commandsExposeTaskStatusAndCloseDirectly', async () => {
   assert.equal(calls.read, 0);
 });
 
-test('toolsDescriptionsMentionAgentNamespace', () => {
+function collectRegisteredTools(boardService = {}, runtime = {}) {
   const tools = [];
+  const permissionCalls = [];
   const ctx = {
     tool: {
       transform: (callback) => {
@@ -291,73 +292,284 @@ test('toolsDescriptionsMentionAgentNamespace', () => {
         });
       },
     },
+    permission: {
+      assert: async (arg) => {
+        permissionCalls.push(arg);
+      },
+    },
   };
-  registerTools(ctx, { boardService: {}, runtime: {} });
+  registerTools(ctx, { boardService, runtime });
+  return { tools, permissionCalls };
+}
+
+const EXPECTED_TOOL_SCHEMAS = {
+  swarm: {
+    required: ['action'],
+    properties: {
+      action: { type: 'string', enum: ['status', 'models', 'title', 'add', 'kill', 'model', 'channel'] },
+      name: { type: 'string' },
+      n: { type: 'integer', minimum: 1 },
+      tasks: { type: 'array', items: { type: 'string' } },
+      brief: { type: 'string' },
+      model: { type: 'string' },
+      variant: { type: 'string' },
+      agent: { type: 'string' },
+      workspace: { type: 'string', enum: ['inherit', 'share', 'branch'] },
+      channels: { type: 'array', items: { type: 'string' } },
+      discard_changes: { type: 'boolean' },
+      all: { type: 'boolean' },
+      op: { type: 'string', enum: ['create', 'archive', 'subscribe', 'unsubscribe', 'list'] },
+      channel: { type: 'string' },
+      topic: { type: 'string' },
+      title: { type: 'string' },
+    },
+  },
+  post_message: {
+    required: ['text'],
+    properties: {
+      text: { type: 'string' },
+      channel: { type: 'string' },
+    },
+  },
+  read_board: {
+    properties: {
+      limit: { type: 'integer', minimum: 1 },
+      seqs: { type: 'array', items: { type: 'integer', minimum: 0 } },
+      since: { type: 'integer', minimum: 0 },
+      status: { type: 'boolean' },
+      channel: { type: 'string' },
+    },
+  },
+  swarm_wait: {
+    required: ['since'],
+    properties: {
+      since: { type: 'integer', minimum: 0 },
+      mentions_only: { type: 'boolean' },
+    },
+  },
+};
+
+const POINTER_PHRASE_PATTERNS = [
+  /Reference is in/i,
+  /action\s*=\s*["']?help/i,
+  /call[^.\n]{0,24}\bhelp\b/i,
+  /see instructions|see the instructions|see docs|see the docs/i,
+  /look up/i,
+];
+
+test('toolsDescriptionsAreShortSelfContainedAndUseful', () => {
+  const { tools, permissionCalls } = collectRegisteredTools();
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [
     'post_message',
     'read_board',
     'swarm',
     'swarm_wait',
   ]);
-  const swarmTool = tools.find((tool) => tool.name === 'swarm');
-  const postTool = tools.find((tool) => tool.name === 'post_message');
-  assert.match(swarmTool.description, /swarm\/<id>/);
-  assert.match(swarmTool.description, /primary\/all/);
-  assert.match(swarmTool.description, /any live peer may .*send @all/i);
-  assert.match(swarmTool.description, /entire starting context/);
-  assert.match(swarmTool.input.properties.agent.description, /swarm\/<id>/);
-  assert.match(swarmTool.input.properties.agent.description, /primary\/all/);
-  assert.match(swarmTool.input.properties.model.description, /provider\/id#variant/);
-  assert.doesNotMatch(swarmTool.input.properties.model.description, /not supported/i);
-  assert.equal(swarmTool.input.properties.variant.type, 'string');
-  assert.match(swarmTool.input.properties.variant.description, /optional model variant/i);
-  assert.match(postTool.description, /@all to wake peers/);
-  assert.match(
-    postTool.description,
-    /Default: your home channel; channel:"main" addresses everyone\./,
-  );
-
+  const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
   for (const tool of tools) {
-    assert.doesNotMatch(tool.description, /worker/i);
+    assert.equal(typeof tool.description, 'string');
+    assert.ok(tool.description.length > 0, `${tool.name} must have a description`);
+    assert.ok(
+      Buffer.byteLength(tool.description) <= 300,
+      `${tool.name} description is ${Buffer.byteLength(tool.description)} bytes (max 300)`,
+    );
+    assert.doesNotMatch(tool.description, /\bworker\b/i);
     assert.deepEqual(tool.options, { codemode: false, permission: tool.name });
+    for (const pattern of POINTER_PHRASE_PATTERNS) {
+      assert.doesNotMatch(tool.description, pattern, `${tool.name} has pointer phrase`);
+      assert.doesNotMatch(tool.description, /\bhelp\b/i, `${tool.name} mentions help`);
+    }
+  }
+  const swarmBytes = Buffer.byteLength(byName.swarm.description);
+  assert.ok(swarmBytes >= 180 && swarmBytes <= 300, `swarm description ${swarmBytes} bytes`);
+
+  const swarmDescription = byName.swarm.description;
+  for (const token of ['status', 'models', 'title', 'add', 'kill', 'model', 'channel',
+    'create', 'archive', 'subscribe', 'unsubscribe', 'list']) {
+    assert.match(swarmDescription, new RegExp(`\\b${token}\\b`), `swarm description missing ${token}`);
+  }
+  assert.match(swarmDescription, /name/);
+  assert.match(swarmDescription, /brief/);
+  assert.match(swarmDescription, /entire context/);
+  assert.match(swarmDescription, /model\?/);
+
+  assert.match(byName.post_message.description, /post_message\{text, channel\?\}/);
+  assert.match(byName.post_message.description, /@name, @group, @#channel or @all/);
+  assert.match(byName.post_message.description, /wakes peers/);
+
+  assert.match(byName.read_board.description, /read_board\{since\?, seqs\?, limit\?, status\?, channel\?\}/);
+  assert.match(byName.read_board.description, /oldest first/i);
+  assert.match(byName.read_board.description, /limit defaults to 20/);
+
+  assert.match(byName.swarm_wait.description, /swarm_wait\{since, mentions_only\?\}/);
+  assert.match(byName.swarm_wait.description, /highest seq you actually read/);
+  assert.match(byName.swarm_wait.description, /mentions_only defaults true/);
+  assert.deepEqual(permissionCalls, []);
+});
+
+test('toolsSchemasStayMinimalAndPreserveEnumsAndRequired', () => {
+  const { tools } = collectRegisteredTools();
+  for (const tool of tools) {
+    const expected = EXPECTED_TOOL_SCHEMAS[tool.name];
+    assert.deepEqual(
+      Object.keys(tool.input.properties).sort(),
+      Object.keys(expected.properties).sort(),
+      `${tool.name} property names changed`,
+    );
+    assert.deepEqual(tool.input.required, expected.required, `${tool.name} required changed`);
+    assert.deepEqual(tool.input.properties, expected.properties, `${tool.name} schema changed`);
+    for (const property of Object.values(tool.input.properties)) {
+      assert.equal(property.description, undefined);
+      assert.equal(typeof property.type, 'string');
+    }
+  }
+  const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+  assert.deepEqual(byName.swarm.input.properties.action.enum, [
+    'status', 'models', 'title', 'add', 'kill', 'model', 'channel',
+  ]);
+  assert.deepEqual(byName.swarm.input.properties.workspace.enum, ['inherit', 'share', 'branch']);
+  assert.deepEqual(byName.swarm.input.properties.op.enum, [
+    'create', 'archive', 'subscribe', 'unsubscribe', 'list',
+  ]);
+});
+
+test('toolSpecSizeIsAtLeast55PercentSmallerThanBaselineAndUnder3KB', (t) => {
+  const BASELINE_BYTES = 6559;
+  const { tools } = collectRegisteredTools();
+  let total = 0;
+  const perTool = {};
+  for (const tool of tools) {
+    const descriptionBytes = Buffer.byteLength(tool.description);
+    const schemaBytes = Buffer.byteLength(JSON.stringify(tool.input));
+    const combined = descriptionBytes + schemaBytes;
+    perTool[tool.name] = { descriptionBytes, schemaBytes, combined };
+    total += combined;
+  }
+  const reduction = 1 - (total / BASELINE_BYTES);
+  t.diagnostic(`tool spec before=${BASELINE_BYTES} after=${total} reduction=${(reduction * 100).toFixed(2)}%`);
+  assert.ok(total <= 3 * 1024, `total ${total} bytes exceeds 3 KB target`);
+  assert.ok(reduction >= 0.55, `reduction ${(reduction * 100).toFixed(2)}% is below 55%`);
+  assert.ok(total < BASELINE_BYTES);
+  for (const entry of Object.values(perTool)) {
+    assert.ok(entry.combined > 0);
   }
 });
 
-test('toolsDescriptionsMatchUpdatedSpec', () => {
-  const tools = [];
-  const ctx = {
-    tool: {
-      transform: (callback) => {
-        callback({
-          add(tool) {
-            tools.push(tool);
-          },
-        });
-      },
+test('rolePromptsEmbedSwarmToolReferenceWithoutPointerPhrases', () => {
+  const reference = prompts.SWARM_TOOL_REFERENCE;
+  assert.equal(typeof reference, 'string');
+  const owner = prompts.swarmSystemPrompt({ role: 'owner' });
+  const peer = prompts.swarmSystemPrompt({ role: 'peer' });
+  const task = prompts.swarmTaskPrompt({ task: 'ship it', space: 'sw-1' });
+  assert.equal(owner.includes(reference), true);
+  assert.equal(peer.includes(reference), true);
+  assert.equal(task.includes(reference), true);
+  for (const action of ['status', 'models', 'title', 'add', 'kill', 'model', 'channel']) {
+    assert.match(reference, new RegExp(`\\b${action}\\b`));
+  }
+  for (const workspace of ['inherit', 'share', 'branch']) {
+    assert.match(reference, new RegExp(`\\b${workspace}\\b`));
+  }
+  for (const op of ['create', 'archive', 'subscribe', 'unsubscribe', 'list']) {
+    assert.match(reference, new RegExp(`\\b${op}\\b`));
+  }
+  for (const text of [reference, owner, peer, task]) {
+    for (const pattern of POINTER_PHRASE_PATTERNS) {
+      assert.doesNotMatch(text, pattern);
+    }
+    assert.doesNotMatch(text, /\bhelp\b/i);
+  }
+});
+
+test('hiddenSwarmHelpReturnsReferenceWithoutWritingToBoard', async () => {
+  let boardCalls = 0;
+  let resolveCalls = 0;
+  const boardService = {
+    resolveSession: () => {
+      resolveCalls += 1;
+      return { space: 'sw-1', member: { name: 'coordinator', addedBy: null } };
+    },
+    swarm: async () => {
+      boardCalls += 1;
+      return { ok: true };
     },
   };
-  registerTools(ctx, { boardService: {}, runtime: {} });
-  const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+  const { tools, permissionCalls } = collectRegisteredTools(boardService);
+  const swarmTool = tools.find((tool) => tool.name === 'swarm');
+  const result = await swarmTool.execute({ action: 'help' }, { sessionID: 'ses-help' });
+  assert.equal(result.content, prompts.SWARM_TOOL_REFERENCE);
+  assert.equal(result.content.includes('Swarm tools:'), true);
+  assert.equal(boardCalls, 0);
+  assert.equal(resolveCalls, 0);
+  assert.deepEqual(permissionCalls, []);
+});
 
-  assert.match(
-    byName.swarm_wait.description,
-    /Ends your turn immediately; put any post_message in the same response\./,
+test('validationErrorsIncludeActionableUsageHints', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'c4f-swarm-hints-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const ctx = {
+    agent: {
+      list: async () => ({ location: { directory: root }, data: [] }),
+    },
+  };
+  const container = createSwarmContainer({ rootDir: root, ctx, definitions: [] });
+  t.after(() => container.backend.close());
+  const started = await container.boardService.ensureCoordinator({ sessionID: 'ses-hints' });
+  const { space, member } = started;
+
+  await assert.rejects(
+    () => container.boardService.swarm(space.id, member, { action: 'bogus_SECRET' }),
+    (err) => err.code === 'INVALID_ACTION'
+      && /status, models, title, add, kill, model, channel/.test(err.message)
+      && /swarm\{action:"status"\}/.test(err.message)
+      && !err.message.includes('bogus_SECRET'),
   );
-  assert.match(
-    byName.swarm_wait.description,
-    /mentions_only \(default true\) wakes only for @you\/@group\/@all\/@#channel; set false when free\./,
+  await assert.rejects(
+    () => container.boardService.swarm(space.id, member, { action: 'channel', op: 'bogus', channel: 'alerts' }),
+    (err) => err.code === 'INVALID_ACTION'
+      && /create, archive, subscribe, unsubscribe, list/.test(err.message)
+      && /swarm\{action:"channel", op:"list"\}/.test(err.message),
   );
-  assert.match(
-    byName.read_board.description,
-    /Oldest first\. Each message has #seq, author, time, channel, kind\. Use since to page, seqs for exact messages\./,
+  await assert.rejects(
+    () => container.boardService.swarm(space.id, member, { action: 'add', name: 'Bad Name', brief: 'x' }),
+    (err) => err.code === 'INVALID_ID'
+      && /\[a-z0-9\]\[a-z0-9_-\]\{0,23\}/.test(err.message)
+      && /name:"builder"/.test(err.message),
   );
-  assert.match(
-    byName.post_message.description,
-    /Default: your home channel; channel:"main" addresses everyone\./,
+  await assert.rejects(
+    () => container.boardService.swarm(space.id, member, { action: 'add', name: 'peer1', brief: 'x', workspace: 'bogus' }),
+    (err) => err.code === 'INVALID_ACTION'
+      && /inherit, share, branch/.test(err.message)
+      && /workspace:"share"/.test(err.message),
   );
-  assert.match(byName.post_message.description, /@all to wake peers/);
-  assert.match(byName.swarm.input.properties.workspace.description, /workspaceLanding/);
-  assert.match(byName.swarm.input.properties.workspace.description, /landing/i);
+  await assert.rejects(
+    () => container.boardService.swarm(space.id, member, { action: 'kill', name: 'peer1', variant: 'high' }),
+    (err) => err.code === 'INVALID_ACTION'
+      && /only valid on action "add" or "model"/.test(err.message),
+  );
+  await assert.rejects(
+    () => container.boardService.postMessage(space.id, member, { text: 'hello', channel: 'Bad Channel' }),
+    (err) => err.code === 'INVALID_CHANNEL'
+      && /channel must be lowercase/.test(err.message)
+      && /channel:"alerts"/.test(err.message),
+  );
+  await assert.rejects(
+    () => container.boardService.postMessage(space.id, member, { text: '' }),
+    (err) => err.code === 'INVALID_POST'
+      && /post_message requires text/.test(err.message)
+      && /post_message\{text, channel\?\}/.test(err.message),
+  );
+  await assert.rejects(
+    () => container.boardService.swarmWait(space.id, member, {}),
+    (err) => err.code === 'INVALID_WAIT'
+      && /swarm_wait requires since/.test(err.message)
+      && /swarm_wait\{since, mentions_only\?\}/.test(err.message),
+  );
+  await assert.rejects(
+    () => container.boardService.readBoard(space.id, member, { limit: 0 }),
+    (err) => err.code === 'INVALID_ACTION'
+      && /read_board accepts/.test(err.message),
+  );
 });
 
 test('swarmToolAddIncludesWorkspaceLandingOnlyForShareOrBranch', async () => {
