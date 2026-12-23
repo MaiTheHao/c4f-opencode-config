@@ -1,5 +1,6 @@
 import { BusError } from '../contract/domain-errors.js';
 import { LIMITS, validateSwarmAction, validateTitle } from '../contract/board-schemas.js';
+import { enrichModelRow } from './model-capabilities.js';
 import { resolveClock } from './helpers.js';
 import {
   assertSpaceOpen,
@@ -35,6 +36,7 @@ export function createBoardService({
   limits,
   clock,
   rootDir,
+  instructions,
 } = {}) {
   if (!backend) throw new BusError('INVALID_ACTION', { field: 'backend' });
   if (!wakeEngine) throw new BusError('INVALID_ACTION', { field: 'wakeEngine' });
@@ -60,7 +62,14 @@ export function createBoardService({
     return run;
   }
 
-  const lifecycle = createBoardLifecycle({ backend, wakeEngine, now, root, enqueue });
+  const lifecycle = createBoardLifecycle({
+    backend,
+    wakeEngine,
+    now,
+    root,
+    enqueue,
+    instructions,
+  });
   const peerActions = createPeerActions({
     backend,
     wakeEngine,
@@ -69,6 +78,7 @@ export function createBoardService({
     limits: effectiveLimits,
     now,
     root,
+    instructions,
   });
   const channelActions = createChannelActions({ backend, wakeEngine, now });
   const messages = createMessageActions({
@@ -130,7 +140,7 @@ export function createBoardService({
     if (action.action === 'models') {
       resolveCaller(backend, space, caller);
       const rawModels = await peerRuntime.listModels();
-      const models = Array.isArray(rawModels) ? rawModels : [];
+      const models = Array.isArray(rawModels) ? rawModels.map(enrichModelRow) : [];
       const primaryAgents = await fetchPrimaryAgents();
       return { models, primaryAgents };
     }

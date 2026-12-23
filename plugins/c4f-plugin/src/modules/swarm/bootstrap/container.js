@@ -7,6 +7,7 @@ import { createSqliteBoardBackend } from '../adapters/storage-sqlite/backend.js'
 import { createWorkspaceManager } from '../adapters/workspace-git/workspace.js';
 import { createOpenCodeRuntime } from '../adapters/opencode-runtime/runtime.js';
 import * as defaultPrompts from '../adapters/opencode-plugin/prompts.js';
+import { createRoleInstructions } from '../adapters/opencode-plugin/instructions.js';
 import { createSwarmAgentRegistry } from '../agents/registry.js';
 import { SWARM_AGENT_DEFINITIONS } from '../agents/definitions/index.js';
 
@@ -87,6 +88,7 @@ export function createSwarmContainer(opts = {}) {
   }
 
   const wakeEngine = createWakeEngine({ backend, clock });
+  const instructions = createRoleInstructions(ctx, { prompts: resolvedPrompts });
 
   const boardService = createBoardService({
     backend,
@@ -97,6 +99,7 @@ export function createSwarmContainer(opts = {}) {
     limits: effectiveLimits,
     clock,
     rootDir,
+    instructions,
   });
 
   return {
@@ -107,6 +110,7 @@ export function createSwarmContainer(opts = {}) {
     runtime,
     rateLimiter,
     prompts: resolvedPrompts,
+    instructions,
     registry,
     rootDir,
     limits: effectiveLimits,

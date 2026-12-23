@@ -565,6 +565,7 @@ test('pluginSetupDisposesEveryRegistrationHandle', async (t) => {
     'hook:compaction',
     'hook:context',
     'hook:experimental.idle',
+    'hook:experimental.step',
     'tool:1',
     'tool:2',
     'tool:3',

@@ -7,6 +7,10 @@ import {
   toWorkspaceTarget,
 } from './helpers.js';
 import {
+  normalizeVariantId,
+  stripPersistentVariantString,
+} from './model-capabilities.js';
+import {
   assertSpaceOpen,
   canManageTarget,
   ensureChannel,
@@ -24,6 +28,7 @@ export function createPeerActions({
   limits: effectiveLimits,
   now,
   root,
+  instructions,
 }) {
   function computePeers(action) {
     const base = action.name;
@@ -103,20 +108,24 @@ export function createPeerActions({
 
   function canonicalModelRef(ref) {
     if (!ref) return undefined;
+    const variant = ref.variant !== undefined && ref.variant !== ''
+      ? normalizeVariantId(ref.variant)
+      : undefined;
     return {
       id: ref.id,
       providerID: ref.providerID,
-      ...(ref.variant !== undefined && ref.variant !== ''
-        ? { variant: ref.variant }
+      ...(variant !== undefined && variant !== ''
+        ? { variant }
         : {}),
     };
   }
 
   function canonicalModelString(ref) {
     if (!ref) return null;
-    const base = `${ref.providerID}/${ref.id}`;
-    return ref.variant !== undefined && ref.variant !== ''
-      ? `${base}#${ref.variant}`
+    const canonical = canonicalModelRef(ref);
+    const base = `${canonical.providerID}/${canonical.id}`;
+    return canonical.variant !== undefined
+      ? `${base}#${canonical.variant}`
       : base;
   }
 
@@ -132,6 +141,45 @@ export function createPeerActions({
       });
     }
     return canonicalModelRef(resolved);
+  }
+
+  async function resolveAddedModel(caller, action) {
+    if (action.model !== undefined) return resolveActionModel(action);
+    const inherited = typeof caller?.model === 'string' ? caller.model.trim() : '';
+    if (inherited.length === 0) return undefined;
+    const stripped = stripPersistentVariantString(inherited);
+    if (stripped === inherited) return undefined;
+    if (typeof stripped !== 'string' || stripped.length === 0) return undefined;
+    try {
+      return await resolveActionModel({ model: stripped });
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function putRoleInstruction(sessionID, role) {
+    if (!instructions || typeof instructions.putRole !== 'function') return;
+    try {
+      await instructions.putRole(sessionID, role);
+    } catch {
+      // Best effort; hooks also attach instructions on context.
+    }
+  }
+
+  async function removeRoleInstruction(sessionID) {
+    if (!instructions || typeof instructions.removeRole !== 'function') return;
+    try {
+      await instructions.removeRole(sessionID);
+    } catch {
+      // Best effort cleanup.
+    }
+  }
+
+  async function removeRoleInstructions(sessionIDs) {
+    for (const sessionID of sessionIDs) {
+      if (typeof sessionID !== 'string' || sessionID.length === 0) continue;
+      await removeRoleInstruction(sessionID);
+    }
   }
 
   async function interruptSessionsBestEffort(sessionIDs) {
@@ -182,9 +230,7 @@ export function createPeerActions({
       ? await peerRuntime.resolveAgentId(action.agent)
       : undefined;
 
-    const resolvedModel = action.model !== undefined
-      ? await resolveActionModel(action)
-      : undefined;
+    const resolvedModel = await resolveAddedModel(caller, action);
     const rosterModel = canonicalModelString(resolvedModel);
 
     // Phase 1: prepare workspaces.
@@ -231,6 +277,7 @@ export function createPeerActions({
             agent: resolvedAgentId,
             workspacePath: entry.path,
             rootDir: entry.rootDir,
+            parentSessionID: caller.sessionID,
           });
         } catch (err) {
           throw toDeliveryError(err, { phase: 'create', name: entry.name });
@@ -306,9 +353,10 @@ export function createPeerActions({
       });
     }
 
-    // Phase 4: brief each peer.
+    // Phase 4: attach the role instruction and brief each peer.
     try {
       for (const item of committed) {
+        await putRoleInstruction(item.sessionID, 'peer');
         try {
           await peerRuntime.briefPeer({
             sessionID: item.sessionID,
@@ -329,6 +377,7 @@ export function createPeerActions({
       }
     } catch (err) {
       await interruptSessionsBestEffort(committed.map((item) => item.sessionID));
+      await removeRoleInstructions(committed.map((item) => item.sessionID));
       await cleanupPrepared(prepared);
       try {
         backend.transaction(() => {
@@ -475,6 +524,7 @@ export function createPeerActions({
       throw new StoreError('PERSIST_FAILED', { cause: err?.message ?? String(err) });
     }
     for (const member of outcome.updated) wakeEngine.noteMember(member);
+    await removeRoleInstructions(targets.map((target) => target.sessionID));
     return {
       killed: targets.map((target) => target.name),
       orphanedHelpers: outcome.orphanedHelpers,
