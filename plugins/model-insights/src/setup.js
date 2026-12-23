@@ -1,30 +1,62 @@
+import { registerModelContext } from './context/hook.js';
+import { createContextStore } from './context/store.js';
 import { createSnapshotStore } from './runtime/snapshot-store.js';
 import { registerModelInsightsTool } from './tools/model-insights/index.js';
 
-const SNAPSHOT_REFRESH_MS = 60_000;
+const CONTEXT_REFRESH_MS = 60_000;
 
 export async function setup(ctx) {
   const options = ctx?.options ?? {};
 
-  const store = createSnapshotStore(ctx, {
+  const contextStore = createContextStore({
     configFile: options.configFile,
     overrideFile: options.overrideFile,
   });
+  const snapshotStore = createSnapshotStore(ctx);
 
-  // Register even when the initial registry read fails. Each tool invocation
-  // retries the live read before returning any model as available.
-  await store.refresh();
-  const registration = await registerModelInsightsTool({
-    ctx,
-    snapshot: store.get,
-    refresh: store.refresh,
-  });
-  if (registration) store.start(SNAPSHOT_REFRESH_MS);
+  try {
+    await contextStore.refresh();
+  } catch {
+    // Config errors must never prevent setup or context registration.
+  }
+
+  const hookSupported = typeof ctx?.session?.hook === 'function';
+  let hookHandle = null;
+  if (hookSupported) {
+    try {
+      hookHandle = await registerModelContext(ctx, { getText: contextStore.getText });
+    } catch {
+      hookHandle = null;
+    }
+  }
+
+  let toolHandle = null;
+  try {
+    toolHandle = await registerModelInsightsTool({
+      ctx,
+      snapshot: snapshotStore.get,
+      refresh: snapshotStore.refresh,
+      getDiagnostics: contextStore.getDiagnostics,
+    });
+  } catch {
+    toolHandle = null;
+  }
+
+  const hookRegistered = hookSupported && Boolean(hookHandle);
+  const toolRegistered = Boolean(toolHandle);
+  if (hookRegistered || toolRegistered) {
+    contextStore.start(CONTEXT_REFRESH_MS);
+  }
 
   return async () => {
-    store.stop();
+    contextStore.stop();
     try {
-      await registration?.dispose?.();
+      await hookHandle?.dispose?.();
+    } catch {
+      // Cleanup errors must not affect OpenCode shutdown.
+    }
+    try {
+      await toolHandle?.dispose?.();
     } catch {
       // Cleanup errors must not affect OpenCode shutdown.
     }
