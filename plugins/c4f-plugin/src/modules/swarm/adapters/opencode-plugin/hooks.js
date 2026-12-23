@@ -8,6 +8,7 @@
 import { MEMBER_STATE } from '../../contract/constants.js';
 import { deliverWakeWithRetry } from '../../core/wake-dispatch.js';
 import { disposeAll } from '../../../../shared/index.js';
+import { registerExperimentalHook } from '../../../../shared/experimental-capability.js';
 import * as defaultPrompts from './prompts.js';
 import { createRoleInstructions } from './instructions.js';
 
@@ -83,20 +84,13 @@ export function registerHooks(
   const hookPrompts = prompts ?? defaultPrompts;
   const roleInstructions = instructions ?? createRoleInstructions(ctx, { prompts: hookPrompts });
   const lastStepNotice = new Map();
-  const registrations = [];
-  let stepHookRegistered = false;
+  const handles = [];
+  let stepHandle;
 
-  function addHook(name, callback) {
-    try {
-      const registration = ctx.session.hook(name, callback);
-      if (registration && typeof registration.catch === 'function') {
-        registration.catch(() => {});
-      }
-      registrations.push(registration);
-      return true;
-    } catch {
-      return false;
-    }
+  function registerHook(name, callback) {
+    const handle = registerExperimentalHook(ctx, name, callback);
+    handles.push(handle);
+    return handle;
   }
 
   function roleOf(resolved) {
@@ -119,9 +113,9 @@ export function registerHooks(
     return null;
   }
 
-  addHook('context', async (event) => {
+  registerHook('context', async (event) => {
     try {
-      if (!event || !Array.isArray(event.system)) return;
+      if (!event || typeof event !== 'object' || !Array.isArray(event.system)) return;
       const sessionID = sessionIdOf(event);
       const resolved = boardService.resolveSession(sessionID);
       if (!resolved || !isLiveMember(resolved.member)) return;
@@ -136,13 +130,23 @@ export function registerHooks(
         event.system.push(swarmPromptPart(resolved));
       }
 
-      // Native runtimes receive head notices through experimental.step so the
-      // system prefix and user content stay cache-stable. Older runtimes fall
-      // back to the context hook below.
-      if (nativeInstructions && stepHookRegistered) return;
+      // experimental.step delivers head notices only after it has actually
+      // been observed running for this exact session. A resolved registration
+      // is merely pending; until liveness is observed the context fallback
+      // stays active.
+      if (
+        typeof sessionID === 'string'
+        && sessionID.length > 0
+        && stepHandle?.alive?.(sessionID) === true
+      ) {
+        return;
+      }
 
       const unread = wakeEngine.unreadHead(sessionID);
-      if (!unread) return;
+      if (!unread) {
+        lastStepNotice.delete(sessionID);
+        return;
+      }
       const notice = hookPrompts.formatHeadNotice({
         headSeq: unread.headSeq,
         seenSeq: unread.seenSeq,
@@ -157,14 +161,15 @@ export function registerHooks(
         // Legacy fallback when the host lacks experimental.step.
         event.system.push({ type: 'text', text: notice });
       }
+      lastStepNotice.set(sessionID, `${unread.headSeq}:${unread.seenSeq}`);
     } catch {
       // Hook errors must never break model requests.
     }
   });
 
-  addHook('compaction', (event) => {
+  registerHook('compaction', (event) => {
     try {
-      if (!event || !Array.isArray(event.system)) return;
+      if (!event || typeof event !== 'object' || !Array.isArray(event.system)) return;
       const sessionID = sessionIdOf(event);
       const resolved = boardService.resolveSession(sessionID);
       if (!resolved || !isLiveMember(resolved.member)) return;
@@ -176,16 +181,29 @@ export function registerHooks(
     }
   });
 
-  stepHookRegistered = addHook('experimental.step', (event) => {
+  stepHandle = registerHook('experimental.step', (event) => {
     try {
-      if (!event || !Array.isArray(event.messages)) return;
+      if (!event || typeof event !== 'object' || !Array.isArray(event.messages)) return;
       const sessionID = sessionIdOf(event);
+      if (!sessionID) return;
+      // Keep per-session liveness in sync even when the event exposes the id
+      // outside event.sessionID (the helper already observes standard shapes).
+      try {
+        stepHandle?.liveness?.observe?.(sessionID);
+      } catch {
+        // Observation must never affect hook execution.
+      }
       const resolved = boardService.resolveSession(sessionID);
       if (!resolved || !isLiveMember(resolved.member)) return;
       if (!boardService.isSpaceOpen(resolved.space)) return;
 
       if (roleInstructions.available === true) {
-        roleInstructions.putRole(sessionID, roleOf(resolved)).catch(() => {});
+        try {
+          const pending = roleInstructions.putRole(sessionID, roleOf(resolved));
+          if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+        } catch {
+          // Instruction sync must never break step execution.
+        }
       }
 
       const unread = wakeEngine.unreadHead(sessionID);
@@ -214,9 +232,16 @@ export function registerHooks(
     }
   });
 
-  addHook('experimental.idle', async (event) => {
+  // Idle parking is the existing host wake lifecycle (parkOnStop plus
+  // deliverWakeWithRetry); no separate fallback mechanism is invented here.
+  // The helper records liveness/capability and swallows callback errors, so a
+  // host that silently never invokes experimental.idle does not break parking
+  // for hosts that do (those hosts call the callback directly).
+  registerHook('experimental.idle', async (event) => {
     try {
+      if (!event || typeof event !== 'object') return;
       const sessionID = sessionIdOf(event);
+      if (!sessionID) return;
       const resolved = boardService.resolveSession(sessionID);
       if (!resolved || !resolved.member) return;
       if (!isLiveMember(resolved.member)) return;
@@ -225,8 +250,10 @@ export function registerHooks(
 
       // Defer parking while this idle session still owns active background
       // work; the host wakes it again when that work settles.
-      if (Array.isArray(event?.background)
-        && event.background.some((item) => item && item.sessionID === sessionID)) {
+      const background = Array.isArray(event.background) ? event.background : [];
+      if (background.some((item) => (
+        item && typeof item === 'object' && item.sessionID === sessionID
+      ))) {
         return;
       }
 
@@ -259,9 +286,9 @@ export function registerHooks(
   });
 
   return {
-    ready: Promise.allSettled(registrations),
+    ready: Promise.allSettled(handles.map((handle) => Promise.resolve(handle.settled))),
     async dispose() {
-      await disposeAll(registrations);
+      await disposeAll(handles);
     },
   };
 }

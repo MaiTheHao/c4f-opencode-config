@@ -85,7 +85,10 @@ test('native instructions replace system prompt and auto-put role', async () => 
     };
     await hooks.context(event);
     assert.deepEqual(event.system, [{ type: 'text', text: 'AGENT SYSTEM' }]);
-    assert.deepEqual(event.messages[0].content, [{ type: 'text', text: 'hello' }]);
+    assert.deepEqual(event.messages[0].content, [
+      { type: 'text', text: 'hello' },
+      { type: 'text', text: prompts.formatHeadNotice({ headSeq: 5, seenSeq: 2 }) },
+    ]);
     assert.equal(
       calls.put.some((call) => (
         call.sessionID === sessionID
