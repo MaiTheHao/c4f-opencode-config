@@ -3,7 +3,25 @@ import { MEMBER_STATE, SPACE_STATE } from '../contract/constants.js';
 import { ensureCoordinatorSpace } from './spaces.js';
 import { findLatestUndeliveredCandidate, isOwner, resolveCaller } from './board-support.js';
 
-export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue }) {
+export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue, instructions }) {
+  async function putRole(sessionID, role) {
+    if (!instructions || typeof instructions.putRole !== 'function') return;
+    try {
+      await instructions.putRole(sessionID, role);
+    } catch {
+      // Instructions are best effort; context hook remains the fallback.
+    }
+  }
+
+  async function removeRole(sessionID) {
+    if (!instructions || typeof instructions.removeRole !== 'function') return;
+    try {
+      await instructions.removeRole(sessionID);
+    } catch {
+      // Instructions are best effort; context hook remains the fallback.
+    }
+  }
+
   async function ensureCoordinator(opts = {}) {
     const sessionID = opts.sessionID;
     const dir = opts.rootDir ?? root;
@@ -14,6 +32,7 @@ export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue }
     }
     wakeEngine.noteMember(result.member);
     wakeEngine.resolveSession(sessionID);
+    await putRole(sessionID, 'owner');
     return {
       space: result.space,
       member: result.member,
@@ -186,6 +205,9 @@ export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue }
           reason: 'owner_only',
         });
       }
+      const sessionIDs = backend.roster(space).list()
+        .map((member) => member?.sessionID)
+        .filter((sessionID) => typeof sessionID === 'string' && sessionID.length > 0);
       const closed = backend.transaction(() => {
         const record = backend.spaces.get(space);
         if (record.state !== SPACE_STATE.OPEN) throw new BusError('SPACE_CLOSED', { space });
@@ -200,6 +222,9 @@ export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue }
         return backend.spaces.close(space, { closedAt: now() });
       });
       wakeEngine.invalidateSpace(space);
+      for (const sessionID of sessionIDs) {
+        await removeRole(sessionID);
+      }
       return closed;
     });
   }

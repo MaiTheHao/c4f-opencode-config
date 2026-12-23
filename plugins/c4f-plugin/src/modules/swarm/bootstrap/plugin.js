@@ -74,6 +74,7 @@ export function createSwarmPlugin(opts = {}) {
         wakeEngine: container.wakeEngine,
         runtime: container.runtime,
         prompts: container.prompts,
+        instructions: container.instructions,
       });
       await hooksRegistration.ready;
       registrations.push(hooksRegistration);

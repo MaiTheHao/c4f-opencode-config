@@ -2,6 +2,12 @@ import { createHash } from 'node:crypto';
 import { BusError } from '../../contract/domain-errors.js';
 import { parseModelReferenceString } from '../../contract/board-schemas.js';
 import { MESSAGE_KIND } from '../../contract/constants.js';
+import {
+  enrichModelRow,
+  normalizeVariantId,
+  stripPersistentModelRef,
+  variantIdsFromRow,
+} from '../../core/model-capabilities.js';
 import { buildPromptMetadata } from './origin-acl.js';
 import { listAgents as discoverAgentRows } from './agents.js';
 
@@ -89,24 +95,7 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry } = {}) 
     if (variant.includes('#')) {
       throw variantValidationError('variant must not contain #');
     }
-    return variant;
-  }
-
-  function variantIdsFromRow(row) {
-    if (!row || typeof row !== 'object' || !Array.isArray(row.variants)) {
-      return undefined;
-    }
-    const ids = [];
-    for (const item of row.variants) {
-      if (typeof item === 'string') {
-        const id = item.trim();
-        if (id.length > 0) ids.push(id);
-      } else if (item && typeof item === 'object' && typeof item.id === 'string') {
-        const id = item.id.trim();
-        if (id.length > 0) ids.push(id);
-      }
-    }
-    return ids;
+    return normalizeVariantId(variant);
   }
 
   function validateVariantForRow(row, variant, modelLabel) {
@@ -178,10 +167,11 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry } = {}) 
         if (typeof model.variant !== 'string' || model.variant.trim().length === 0) {
           throw variantValidationError();
         }
-        variant = model.variant.trim();
-        if (variant.includes('#')) {
+        const rawVariant = model.variant.trim();
+        if (rawVariant.includes('#')) {
           throw variantValidationError('variant must not contain #');
         }
+        variant = normalizeVariantId(rawVariant);
       }
       if (explicitVariant !== undefined) {
         if (variant !== undefined && variant !== explicitVariant) {
@@ -204,7 +194,7 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry } = {}) 
     }
 
     const parsed = parseModelReferenceString(model);
-    let variant = parsed.variant;
+    let variant = parsed.variant === undefined ? undefined : normalizeVariantId(parsed.variant);
     if (explicitVariant !== undefined) {
       if (variant !== undefined && variant !== explicitVariant) {
         throw variantValidationError('variant conflicts with model #variant suffix');
@@ -261,12 +251,37 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry } = {}) 
     }
   }
 
+  async function inheritedModelFor(parentSessionID) {
+    if (typeof parentSessionID !== 'string' || parentSessionID.length === 0) return undefined;
+    if (!ctx?.session || typeof ctx.session.get !== 'function') return undefined;
+    try {
+      const info = await ctx.session.get({ sessionID: parentSessionID });
+      const parentModel = info?.model;
+      if (!parentModel) return undefined;
+      const stripped = stripPersistentModelRef(parentModel);
+      if (stripped === parentModel) return undefined;
+      if (!stripped) return undefined;
+      return await resolveModelRef(stripped);
+    } catch {
+      return undefined;
+    }
+  }
+
   async function createPeerSession(input = {}) {
-    const { name, model, variant, agent, workspacePath, rootDir: sessionRootDir } = input;
-    const resolvedModel = await resolveModelRef(
+    const {
+      name,
+      model,
+      variant,
+      agent,
+      workspacePath,
+      rootDir: sessionRootDir,
+      parentSessionID,
+    } = input;
+    const explicitModel = await resolveModelRef(
       model,
       variant !== undefined ? { variant } : undefined,
     );
+    const resolvedModel = explicitModel ?? await inheritedModelFor(parentSessionID);
     const directory = workspacePath ?? sessionRootDir;
 
     const createArgs = {
@@ -381,13 +396,8 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry } = {}) 
   }
 
   async function listModels() {
-    try {
-      if (!ctx?.model || typeof ctx.model.list !== 'function') return [];
-      const result = await ctx.model.list({ types: CHAT_MODEL_TYPES });
-      return Array.isArray(result?.data) ? result.data : [];
-    } catch {
-      return [];
-    }
+    const rows = await loadChatModels();
+    return rows.map(enrichModelRow);
   }
 
   function scanOptions(options = {}) {

@@ -8,6 +8,8 @@
 import { MEMBER_STATE } from '../../contract/constants.js';
 import { deliverWakeWithRetry } from '../../core/wake-dispatch.js';
 import { disposeAll } from '../../../../shared/index.js';
+import * as defaultPrompts from './prompts.js';
+import { createRoleInstructions } from './instructions.js';
 
 const RECOVERY_EVENT_TYPES = [
   'session.execution.failed',
@@ -60,7 +62,7 @@ function isLiveMember(member) {
 }
 
 /**
- * Register context/compaction/idle hooks.
+ * Register context/compaction/step/idle hooks.
  *
  * @param {Object} ctx
  * @param {Object} deps
@@ -68,25 +70,41 @@ function isLiveMember(member) {
  * @param {Object} deps.wakeEngine
  * @param {Object} deps.runtime
  * @param {Object} deps.prompts
+ * @param {Object} [deps.instructions]
  */
-export function registerHooks(ctx, { boardService, wakeEngine, runtime, prompts } = {}) {
+export function registerHooks(
+  ctx,
+  { boardService, wakeEngine, runtime, prompts, instructions } = {},
+) {
   if (!ctx?.session || typeof ctx.session.hook !== 'function') {
     return { ready: Promise.resolve(), async dispose() {} };
   }
 
+  const hookPrompts = prompts ?? defaultPrompts;
+  const roleInstructions = instructions ?? createRoleInstructions(ctx, { prompts: hookPrompts });
+  const lastStepNotice = new Map();
   const registrations = [];
+  let stepHookRegistered = false;
 
   function addHook(name, callback) {
-    const registration = ctx.session.hook(name, callback);
-    if (registration && typeof registration.catch === 'function') {
-      registration.catch(() => {});
+    try {
+      const registration = ctx.session.hook(name, callback);
+      if (registration && typeof registration.catch === 'function') {
+        registration.catch(() => {});
+      }
+      registrations.push(registration);
+      return true;
+    } catch {
+      return false;
     }
-    registrations.push(registration);
+  }
+
+  function roleOf(resolved) {
+    return resolved?.member?.addedBy === null ? 'owner' : 'peer';
   }
 
   function swarmPromptPart(resolved) {
-    const role = resolved?.member?.addedBy === null ? 'owner' : 'peer';
-    return { type: 'text', text: prompts.swarmSystemPrompt({ role }) };
+    return { type: 'text', text: hookPrompts.swarmSystemPrompt({ role: roleOf(resolved) }) };
   }
 
   function lastUserMessageContent(messages) {
@@ -101,7 +119,7 @@ export function registerHooks(ctx, { boardService, wakeEngine, runtime, prompts 
     return null;
   }
 
-  addHook('context', (event) => {
+  addHook('context', async (event) => {
     try {
       if (!event || !Array.isArray(event.system)) return;
       const sessionID = sessionIdOf(event);
@@ -109,11 +127,23 @@ export function registerHooks(ctx, { boardService, wakeEngine, runtime, prompts 
       if (!resolved || !isLiveMember(resolved.member)) return;
       if (!boardService.isSpaceOpen(resolved.space)) return;
 
-      event.system.push(swarmPromptPart(resolved));
+      const nativeInstructions = roleInstructions.available === true;
+      let instructionApplied = false;
+      if (nativeInstructions) {
+        instructionApplied = await roleInstructions.putRole(sessionID, roleOf(resolved));
+      }
+      if (!instructionApplied) {
+        event.system.push(swarmPromptPart(resolved));
+      }
+
+      // Native runtimes receive head notices through experimental.step so the
+      // system prefix and user content stay cache-stable. Older runtimes fall
+      // back to the context hook below.
+      if (nativeInstructions && stepHookRegistered) return;
 
       const unread = wakeEngine.unreadHead(sessionID);
       if (!unread) return;
-      const notice = prompts.formatHeadNotice({
+      const notice = hookPrompts.formatHeadNotice({
         headSeq: unread.headSeq,
         seenSeq: unread.seenSeq,
       });
@@ -124,7 +154,7 @@ export function registerHooks(ctx, { boardService, wakeEngine, runtime, prompts 
         // no `synthetic` field, so the notice is appended as plain text.
         content.push({ type: 'text', text: notice });
       } else {
-        // TODO: move out of system — breaks prefix cache
+        // Legacy fallback when the host lacks experimental.step.
         event.system.push({ type: 'text', text: notice });
       }
     } catch {
@@ -140,9 +170,47 @@ export function registerHooks(ctx, { boardService, wakeEngine, runtime, prompts 
       if (!resolved || !isLiveMember(resolved.member)) return;
       if (!boardService.isSpaceOpen(resolved.space)) return;
 
-      event.system.push({ type: 'text', text: prompts.SWARM_COMPACTION_PROMPT });
+      event.system.push({ type: 'text', text: hookPrompts.SWARM_COMPACTION_PROMPT });
     } catch {
       // Hook errors must never break compaction requests.
+    }
+  });
+
+  stepHookRegistered = addHook('experimental.step', (event) => {
+    try {
+      if (!event || !Array.isArray(event.messages)) return;
+      const sessionID = sessionIdOf(event);
+      const resolved = boardService.resolveSession(sessionID);
+      if (!resolved || !isLiveMember(resolved.member)) return;
+      if (!boardService.isSpaceOpen(resolved.space)) return;
+
+      if (roleInstructions.available === true) {
+        roleInstructions.putRole(sessionID, roleOf(resolved)).catch(() => {});
+      }
+
+      const unread = wakeEngine.unreadHead(sessionID);
+      if (!unread) {
+        lastStepNotice.delete(sessionID);
+        return;
+      }
+      const marker = `${unread.headSeq}:${unread.seenSeq}`;
+      if (lastStepNotice.get(sessionID) === marker) return;
+      const notice = hookPrompts.formatHeadNotice({
+        headSeq: unread.headSeq,
+        seenSeq: unread.seenSeq,
+      });
+      event.messages.push({
+        text: notice,
+        metadata: {
+          'c4f.swarm.head-notice': {
+            headSeq: unread.headSeq,
+            seenSeq: unread.seenSeq,
+          },
+        },
+      });
+      lastStepNotice.set(sessionID, marker);
+    } catch {
+      // Step hook errors must never break model requests.
     }
   });
 
@@ -154,6 +222,13 @@ export function registerHooks(ctx, { boardService, wakeEngine, runtime, prompts 
       if (!isLiveMember(resolved.member)) return;
       if (resolved.member.addedBy === null) return;
       if (!boardService.isSpaceOpen(resolved.space)) return;
+
+      // Defer parking while this idle session still owns active background
+      // work; the host wakes it again when that work settles.
+      if (Array.isArray(event?.background)
+        && event.background.some((item) => item && item.sessionID === sessionID)) {
+        return;
+      }
 
       const space = resolved.space;
       const name = resolved.member.name;
