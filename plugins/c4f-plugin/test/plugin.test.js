@@ -311,6 +311,37 @@ test('native 2.6.6 path registers the hidden step hook and injects one metadata-
   assert.equal(nonFirst.messages.length, 0, 'only the first step of a turn reminds');
 });
 
+test('delivered advisories name new agent changelog files and their signature tracks them', async (t) => {
+  const repos = [
+    {
+      name: 'c4f-opencode-config',
+      label: '~/.config/opencode',
+      branch: 'master',
+      state: 'behind',
+      ahead: 0,
+      behind: 1,
+      newChanges: ['changes/3.4.1.agent.md'],
+    },
+  ];
+
+  const native = await setupNative(t, { repos });
+  const stepEvent = { sessionID: 's1', first: true, messages: [] };
+  await native.hooks['experimental.step'](stepEvent);
+  assert.equal(stepEvent.messages.length, 1);
+  assert.match(stepEvent.messages[0].text, /New agent changelog files: changes\/3\.4\.1\.agent\.md/);
+  assert.match(stepEvent.messages[0].text, /step-by-step tasks/);
+  assert.match(stepEvent.messages[0].text, /breaking or multi-step/);
+  assert.deepEqual(stepEvent.messages[0].metadata, {
+    [ADVISORY_KEY]: 'c4f-opencode-config:behind:1:changes/3.4.1.agent.md',
+  });
+
+  const legacy = await setup(t, { repos });
+  const promptEvent = { sessionID: 's1', prompt: { text: 'hello' } };
+  await legacy.hooks.prompt(promptEvent);
+  assert.match(promptEvent.prompt.text, /New agent changelog files: changes\/3\.4\.1\.agent\.md/);
+  assert.match(promptEvent.prompt.text, /read the listed agent changelog files/);
+});
+
 test('native step reminders clear when up-to-date and re-arm on regression', async (t) => {
   const { work, clone } = await makeRepoPair(t);
   await commitAndPush(work, 'b.txt');

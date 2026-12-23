@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -61,7 +61,104 @@ test('probeRepo resolves @{u} and reports behind on a custom remote', async (t) 
   assert.equal(result.ahead, 0);
   assert.equal(result.branch, 'master');
   assert.equal(result.upstream, 'upstream/master');
+  assert.deepEqual(result.newChanges, []);
   assert.ok(result.head);
+});
+
+test('probeRepo reports upstream agent changelog files missing on the machine', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'c4f-probe-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { work, clone } = await makePair(root);
+
+  await mkdir(join(work, 'changes'), { recursive: true });
+  await writeFile(join(work, 'changes', '3.4.1.md'), '# 3.4.1 human\n');
+  await writeFile(join(work, 'changes', '3.4.1.agent.md'), '# 3.4.1 agent\n');
+  await writeFile(join(work, 'changes', 'foo.md'), '# foo human\n');
+  await writeFile(join(work, 'changes', 'foo.agent.md'), '# foo agent\n');
+  await writeFile(join(work, 'changes', 'keep.agent.md'), '# keep agent\n');
+  await git(work, 'add', '-A');
+  await git(work, 'commit', '-qm', 'changelogs');
+  await git(work, 'push', '-q', 'origin', 'master');
+
+  // A file already present locally is not new even before pulling it.
+  await mkdir(join(clone, 'changes'), { recursive: true });
+  await writeFile(join(clone, 'changes', 'keep.agent.md'), 'local copy\n');
+
+  const result = await probeRepo({ name: 'repo', role: 'main', path: clone, branch: 'master' });
+  assert.equal(result.state, 'behind');
+  assert.deepEqual(result.newChanges, ['changes/3.4.1.agent.md', 'changes/foo.agent.md']);
+  assert.ok(!result.newChanges.includes('changes/3.4.1.md'), 'human changelog is not listed');
+  assert.ok(!result.newChanges.includes('changes/foo.md'), 'human changelog is not listed');
+});
+
+test('probeRepo lists no newChanges when upstream has only human changelogs', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'c4f-probe-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { work, clone } = await makePair(root);
+
+  await mkdir(join(work, 'changes'), { recursive: true });
+  await writeFile(join(work, 'changes', '3.4.1.md'), '# 3.4.1 human\n');
+  await git(work, 'add', '-A');
+  await git(work, 'commit', '-qm', 'human changelog');
+  await git(work, 'push', '-q', 'origin', 'master');
+
+  const result = await probeRepo({ name: 'repo', role: 'main', path: clone, branch: 'master' });
+  assert.equal(result.state, 'behind');
+  assert.deepEqual(result.newChanges, []);
+});
+
+test('probeRepo reports no newChanges when upstream has no changes directory', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'c4f-probe-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { clone } = await makePair(root);
+
+  const result = await probeRepo({ name: 'repo', role: 'main', path: clone, branch: 'master' });
+  assert.equal(result.state, 'up-to-date');
+  assert.deepEqual(result.newChanges, []);
+});
+
+test('probeRepo sets newChanges to [] for non-action states', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'c4f-probe-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const missing = await probeRepo({
+    name: 'gone',
+    role: 'skills',
+    path: join(root, 'nope'),
+    branch: 'master',
+  });
+  assert.equal(missing.state, 'not-installed');
+  assert.deepEqual(missing.newChanges, []);
+
+  const plain = join(root, 'plain');
+  await run('git', ['init', '--quiet', plain], { env });
+  const unknown = await probeRepo({ name: 'plain', role: 'main', path: plain, branch: 'master' });
+  assert.equal(unknown.state, 'unknown');
+  assert.deepEqual(unknown.newChanges, []);
+});
+
+test('probeRepo preserves previous newChanges when fetch fails offline', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'c4f-probe-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { work, clone } = await makePair(root);
+
+  await mkdir(join(work, 'changes'), { recursive: true });
+  await writeFile(join(work, 'changes', '3.4.1.md'), '# 3.4.1 human\n');
+  await writeFile(join(work, 'changes', '3.4.1.agent.md'), '# 3.4.1 agent\n');
+  await git(work, 'add', '-A');
+  await git(work, 'commit', '-qm', 'changelog');
+  await git(work, 'push', '-q', 'origin', 'master');
+
+  const target = { name: 'repo', role: 'main', path: clone, branch: 'master' };
+  const previous = await probeRepo(target);
+  assert.equal(previous.state, 'behind');
+  assert.deepEqual(previous.newChanges, ['changes/3.4.1.agent.md']);
+
+  await git(clone, 'remote', 'set-url', 'origin', join(root, 'missing.git'));
+  const result = await probeRepo(target, { previous });
+  assert.equal(result.offline, true);
+  assert.equal(result.state, 'behind');
+  assert.deepEqual(result.newChanges, ['changes/3.4.1.agent.md']);
 });
 
 test('probeRepo reports up-to-date for a clean repo', async (t) => {
@@ -174,6 +271,7 @@ test('probeRepo falls back to local refs when offline without previous state', a
   assert.equal(result.offline, true);
   assert.equal(result.state, 'up-to-date');
   assert.equal(result.behind, 0);
+  assert.deepEqual(result.newChanges, []);
 });
 
 test('isFresh and needsAction drive the cache decision', () => {

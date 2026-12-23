@@ -60,6 +60,7 @@ Priority when two rules disagree: this Contract > an explicit user request > the
 | Editing agent, skill or plugin files during an install/update | Upstream content is reported as drift, not repaired |
 | Writing into harness folders/configs (`~/.claude`, `~/.codex`, `~/.gemini/config`, or env overrides) without explicit user approval | Cross-harness sync is opt-in per run via `cross` |
 
+- **Agent changelogs are part of the update.** Every release ships a human changelog (`changes/<version>.md`) and an agent task file (`changes/<version>.agent.md`). Read every `changes/*.agent.md` file the advisory names for a repo you updated (the human `changes/*.md` remains for humans; do not substitute it), and execute the step-by-step tasks it describes, including breaking or multi-step follow-ups, instead of stopping at `install`. Approval-gated actions (such as `cross`) still require explicit user approval.
 - **Fast-forward only.** Dirty, diverged, untracked-clash and in-progress states are user decisions: `references/manual-update.md`.
 - The script never stages, commits or pushes; do not add it. Preserving local commits is the manual flow.
 - `cross` is the only command that writes outside the two repos, and only after approval; it delegates to `cross-harness/sync.py` (atomic writes, safe MCP merge).
@@ -67,9 +68,9 @@ Priority when two rules disagree: this Contract > an explicit user request > the
 ## Workflow
 
 1. **Install** — `python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py install`. Add `--only main` or `--only skills` when the user asks for one repo. On a machine with no clone this must be the first command.
-2. **Read the output before reporting.** Each repo prints one block: `clone` / `update` / `state`, then `deps`, `config`, `local`, and `main` may print `cross`. Report a run as successful only when its exit code is `0`; anything else is a verdict to report, never to smooth over.
+2. **Read the output, then any new agent changelogs.** Each repo prints one block: `clone` / `update` / `state`, then `deps`, `config`, `local`, and `main` may print `cross`. Report a run as successful only when its exit code is `0`; anything else is a verdict to report, never to smooth over. When the update advisory named new agent changelog files (`changes/*.agent.md`, paths relative to each repo root), read those files after `install` succeeds instead of the human `changes/<version>.md`; execute the step-by-step tasks they describe, including breaking or multi-step follow-ups, instead of stopping at `install` (approval-gated actions still follow the Contract).
 3. **Cross-harness (only with approval).** When `install` exits `0` and the `main` block printed `cross      available for ...`, proactively ask the user once whether to sync cross-harness to the named harnesses (mention that it copies the `opencode` skill and merges the `opencode` MCP entry into their configs). If they approve, run `python3 ~/.config/opencode/skills/c4f-update/scripts/c4f_update.py cross` — add `--harnesses <subset>` if they chose specific harnesses, or `--no-mcp` / `--mcp-only` if requested. If they decline, skip; never run `cross` unapproved.
-4. **Report and stop.** Do not re-run `status` afterwards: `install` already printed the resulting state.
+4. **Report and stop.** Do not re-run `status` afterwards: `install` already printed the resulting state. Include what each named agent changelog required and what you completed.
 
 Use `status` only when the user asks a read-only question ("am I behind?"). Report like this:
 

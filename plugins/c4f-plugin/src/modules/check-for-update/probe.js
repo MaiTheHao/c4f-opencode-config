@@ -101,9 +101,27 @@ function reuseState(previous, base, upstream, error) {
     ahead: previous.ahead,
     behind: previous.behind,
     head: previous.head,
+    newChanges: Array.isArray(previous.newChanges) ? previous.newChanges : [],
     offline: true,
     error,
   };
+}
+
+const AGENT_CHANGELOG = /^changes\/.+\.agent\.md$/;
+
+async function listNewChanges(repoPath, upstream, timeout) {
+  const listed = await git(repoPath, ['ls-tree', '-r', '--name-only', upstream, '--', 'changes'], timeout);
+  if (!listed.ok || !listed.stdout) return [];
+  const paths = listed.stdout
+    .split(/\r?\n/)
+    .map((path) => path.trim())
+    .filter((path) => AGENT_CHANGELOG.test(path));
+  const missing = await Promise.all(paths.map(async (relative) => {
+    // Presence on disk is all that matters; git owns the ref comparison.
+    const present = await stat(join(repoPath, relative)).then(() => true, () => false);
+    return present ? undefined : relative;
+  }));
+  return missing.filter(Boolean).sort();
 }
 
 async function readCounts(repoPath, ref, timeout) {
@@ -132,18 +150,18 @@ export async function probeRepo(target, { fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT
   // A worktree/submodule stores .git as a file; a normal clone stores a directory.
   const dotGit = await stat(join(base.path, '.git')).catch(() => undefined);
   if (!dotGit || (!dotGit.isDirectory() && !dotGit.isFile())) {
-    return { ...base, state: 'not-installed' };
+    return { ...base, state: 'not-installed', newChanges: [] };
   }
 
   const resolved = await resolveUpstream(base.path, base.branch, fetchTimeoutMs);
   if (!resolved.ok) {
-    return { ...base, state: 'unknown', error: resolved.error };
+    return { ...base, state: 'unknown', error: resolved.error, newChanges: [] };
   }
 
   const { upstream } = resolved;
   const slash = upstream.indexOf('/');
   if (slash <= 0 || slash === upstream.length - 1) {
-    return { ...base, state: 'unknown', upstream, error: 'invalid upstream' };
+    return { ...base, state: 'unknown', upstream, error: 'invalid upstream', newChanges: [] };
   }
 
   const remote = upstream.slice(0, slash);
@@ -158,16 +176,21 @@ export async function probeRepo(target, { fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT
   const offline = fetched.ok ? undefined : true;
   const counts = await readCounts(base.path, upstream, fetchTimeoutMs);
   if (!counts) {
-    return { ...meta, state: 'unknown', offline, error: fetched.error ?? 'cannot compare with upstream' };
+    return { ...meta, state: 'unknown', offline, error: fetched.error ?? 'cannot compare with upstream', newChanges: [] };
   }
 
   const head = await git(base.path, ['rev-parse', '--short', 'HEAD'], fetchTimeoutMs);
+  const state = counts.behind > 0 ? 'behind' : 'up-to-date';
+  const newChanges = state === 'behind'
+    ? await listNewChanges(base.path, upstream, fetchTimeoutMs)
+    : [];
   return {
     ...meta,
-    state: counts.behind > 0 ? 'behind' : 'up-to-date',
+    state,
     ahead: counts.ahead,
     behind: counts.behind,
     head: head.ok ? head.stdout : undefined,
+    newChanges,
     offline,
     error: fetched.error,
   };
@@ -179,7 +202,7 @@ function failedRepo(target, previous, reason) {
   if (hasReusableState(previous, previous?.upstream)) {
     return reuseState(previous, base, previous.upstream, error);
   }
-  return { ...base, state: 'unknown', offline: true, error };
+  return { ...base, state: 'unknown', offline: true, error, newChanges: [] };
 }
 
 export async function probeAll(targets, { fetchTimeoutMs, previous = [] } = {}) {
