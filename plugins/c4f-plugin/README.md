@@ -10,6 +10,33 @@ independent and is registered in `src/modules/registry.js`.
 | `updateCheck` | Background probe of both C4F config repos, surfaced as an advisory in the next prompt |
 | `swarm` | Peer-to-peer swarm board with agent factory (`swarm/<id>` definitions plus native primary/all agents), tools, hooks, and `/swarm`, `/swarm-status`, `/swarm-close` commands |
 
+## Experimental API conventions
+
+Experimental OpenCode surfaces (`ctx.session.hook('experimental.*')`,
+`ctx.session.instructions.entry`, `ctx.experimental.generate.decisions`) may be absent, throw
+synchronously, reject, return unexpected shapes, or accept registration and never fire. Shared
+integration goes through `src/shared/experimental-capability.js`; the decision transport
+feature-detects `ctx.experimental.generate.decisions` itself.
+
+- **Probe before use.** Check the container and exact method (`typeof ... === 'function'`); a
+  missing surface marks the capability `unsupported` and the module falls back immediately.
+- **Registration is pending until observed.** A resolved `ctx.session.hook(...)` only means the host
+  accepted it. Fallbacks stay active until the experimental callback actually runs for that
+  `sessionID`; only then does that session's duplicate fallback go quiet, so another session stays
+  on fallback if its hook never fires.
+- **Failures latch and never escape.** In the shared helper, synchronous throws, rejected promises,
+  and invalid result shapes mark the capability `unsupported` so a removed API is not called again;
+  setup and hook callbacks never throw. The decision transport demotes its OpenCode transport on any
+  response-shape fault (falling through to direct adapters where configured); rejected calls fail
+  closed at the decision port layer as `DecisionError`s.
+- **Fallbacks are independent and idempotent.** They rely on stable APIs only (prompt hook, context
+  system part, direct HTTP) and dedupe by session and signature.
+- **No version-string gating.** OpenCode versions are hints; runtime probing and observed liveness
+  decide behavior.
+
+Degradation coverage lives in `test/shared/experimental-capability.test.js`,
+`test/swarm/experimental-degradation.test.js`, `test/plugin.test.js`, and `test/decision/`.
+
 ## Module: decision
 
 Code-only **Decision Port API** for calling decision models on `opencode`, `opencode-go`,
@@ -162,9 +189,10 @@ a SQLite FTS5 driver the tool reports which runtime to use.
 
 ## Module: check-for-update
 
-One cache file, one hook. The module probes the C4F repos and appends a single advisory block to the
-next admitted prompt, so the model learns about an outdated config through the conversation. The
-system prompt is never rewritten and there is no UI notification.
+One cache file, one probe pipeline. The module probes the C4F repos and surfaces a single advisory
+through the native channels or the next admitted prompt, so the model learns about an outdated
+config through the conversation. The system prompt is never rewritten and there is no UI
+notification.
 
 The probe runs once at setup and never blocks startup:
 
@@ -179,14 +207,18 @@ The probe runs once at setup and never blocks startup:
 just updated is not announced as behind on the next start. A running server keeps its in-memory state
 until it restarts.
 
-The `prompt` hook (`ctx.session.hook('prompt', …)`) is the only channel:
+Advisory delivery stays on the stable `prompt` hook (`ctx.session.hook('prompt', …)`) until the
+native `experimental.step` hook is actually observed running for that session; the
+`session.instructions.entry` channel is used opportunistically and latches off on failure (see
+[Experimental API conventions](#experimental-api-conventions)). Prompt-fallback behavior:
 
 - Runs at prompt admission, before attachment and skill resolution and durable inbox admission, so the edit becomes the canonical persisted user input.
 - Appends a `<c4f-update-check>` block listing every repo that is `behind` or `not-installed`, including its last known count when the fetch was offline.
 - Injects once per session per advisory signature (`repo:state:behind`), so the 30-minute refresh never repeats the block for the same counts.
 - Clears the per-session memory when nothing is pending, so a later regression with the same counts notifies again.
 - Skips prompts that already carry the marker, which keeps retries and concurrent admissions idempotent.
-- Degrades to probe-only when the runtime does not expose `session.hook`.
+- Degrades to probe-only when the runtime exposes neither the prompt hook nor a live experimental
+  step hook.
 
 Because the block is appended to the user's message, the user sees it in the transcript. It never runs
 `git pull`, edits files or bypasses approval. After the user agrees, the agent loads the `c4f-update`
@@ -233,8 +265,8 @@ c4f-plugin/
 │       │   ├── schema.js             # Tool name, description, input schema
 │       │   └── scripts/              # Python indexer (config, index, parser, storage, tokenizer)
 │       │       └── parsers/          # Một file cho mỗi định dạng (code AST, python, yaml, markdown, json, html, css, xml)
-│       ├── check-for-update/         # run(ctx, options) → probe + prompt advisory
-│       │   ├── index.js              # Probe scheduler + prompt hook
+│       ├── check-for-update/         # run(ctx, options) → probe + advisory channels
+│       │   ├── index.js              # Probe scheduler + native/fallback advisory hooks
 │       │   ├── probe.js              # git probe + state file
 │       │   └── warn.js               # Advisory block + signature
 │       └── swarm/                    # run(ctx, options) → native swarm plugin module
