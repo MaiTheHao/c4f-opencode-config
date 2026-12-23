@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import { resolveServiceStateFile } from './config.js';
+import { appendPersistentToRef, resolveModelMetadata } from './model-metadata.js';
 import { readServiceState } from './state-file.js';
 
 export class OpenCodeBridgeError extends Error {
@@ -18,28 +19,117 @@ export class OpenCodeBridgeError extends Error {
 }
 
 /**
- * Real OpenCode /api/event types consumed by this server.
- * Alias names (session.status, session.tool.started, session.tool.completed,
- * session.step.completed) are intentionally NOT included: they are never sent
- * to the OpenCode API; the wait engine still tolerates them from mocks.
+ * Real OpenCode 2.6.6 /api/event types accepted by this server.
+ * Legacy mock aliases (session.tool.started, session.tool.completed,
+ * session.step.completed) are intentionally NOT included in the real list;
+ * the wait engine still tolerates them from mocks.
  */
 export const VALID_EVENT_TYPES = new Set([
-  'session.idle',
-  'session.execution.started',
-  'session.execution.succeeded',
-  'session.execution.failed',
-  'session.execution.interrupted',
+  'agent.updated',
+  'artifact.updated',
+  'command.updated',
+  'config.updated',
+  'credential.switched',
+  'credential.updated',
+  'env_secret.updated',
+  'experimental.job.updated',
+  'experimental.mcp.event',
+  'experimental.push.updated',
+  'filesystem.changed',
+  'form.cancelled',
+  'form.created',
+  'form.replied',
+  'installation.update-available',
+  'installation.updated',
+  'integration.updated',
+  'location.shutdown',
+  'mcp.resources.changed',
+  'mcp.status.changed',
+  'model.updated',
+  'models-dev.refreshed',
   'permission.asked',
   'permission.replied',
-  'session.step.started',
+  'persistent-pty.added',
+  'persistent-pty.removed',
+  'persistent-pty.updated',
+  'plugin.updated',
+  'project.updated',
+  'provider.updated',
+  'pty.created',
+  'pty.deleted',
+  'pty.exited',
+  'pty.updated',
+  'reference.updated',
+  'session.agent.selected',
+  'session.archived',
+  'session.asset.added',
+  'session.asset.removed',
+  'session.asset.updated',
+  'session.compaction.delta',
+  'session.compaction.ended',
+  'session.compaction.failed',
+  'session.compaction.started',
+  'session.created',
+  'session.deleted',
+  'session.execution.failed',
+  'session.execution.interrupted',
+  'session.execution.started',
+  'session.execution.succeeded',
+  'session.forked',
+  'session.idle',
+  'session.inbox.cancelled',
+  'session.inbox.delivered',
+  'session.inbox.delivery.changed',
+  'session.inbox.enqueued',
+  'session.instructions.updated',
+  'session.metadata.updated',
+  'session.model.selected',
+  'session.moved',
+  'session.permissions',
+  'session.reasoning.delta',
+  'session.reasoning.ended',
+  'session.reasoning.started',
+  'session.renamed',
+  'session.retry.scheduled',
+  'session.revert.cleared',
+  'session.revert.committed',
+  'session.revert.staged',
+  'session.shell.ended',
+  'session.shell.started',
+  'session.skill.activated',
+  'session.status',
   'session.step.ended',
   'session.step.failed',
+  'session.step.first-token',
+  'session.step.started',
+  'session.step.streamed',
+  'session.synthetic',
+  'session.text.delta',
+  'session.text.ended',
+  'session.text.started',
   'session.tool.called',
+  'session.tool.durable',
+  'session.tool.failed',
+  'session.tool.input.delta',
+  'session.tool.input.ended',
+  'session.tool.input.started',
   'session.tool.progress',
   'session.tool.success',
-  'session.tool.failed',
-  'session.inbox.enqueued',
-  'session.inbox.delivered',
+  'session.unarchived',
+  'session.usage.updated',
+  'session.viewed',
+  'shell.created',
+  'shell.deleted',
+  'shell.exited',
+  'skill.updated',
+  'tui.command.execute',
+  'tui.prompt.append',
+  'tui.session.select',
+  'tui.toast.show',
+  'vcs.branch.updated',
+  'websearch.updated',
+  'worktree.resolved',
+  'worktree.updated',
 ]);
 
 const DEFAULT_EVENT_TYPES = [
@@ -58,6 +148,7 @@ const DEFAULT_EVENT_TYPES = [
   'session.tool.failed',
   'session.inbox.enqueued',
   'session.inbox.delivered',
+  'session.instructions.updated',
 ];
 
 function normalizeEventTypes(types) {
@@ -96,9 +187,19 @@ function normalizeModel(raw) {
       if (variantID) variants.push(variantID);
     }
   }
+  const metadata = resolveModelMetadata(raw, variants);
   let ref = providerID ? `${providerID}/${id}` : id;
-  if (variants.length > 0) ref += `#${variants.join(',')}`;
-  return { ref, providerID, id, name, variants };
+  if (metadata.variants.length > 0) ref += `#${metadata.variants.join(',')}`;
+  if (metadata.supportsPersistent) ref = appendPersistentToRef(ref);
+  return {
+    ref,
+    providerID,
+    id,
+    name,
+    variants: metadata.variants,
+    reasoning: metadata.reasoning,
+    supportsPersistent: metadata.supportsPersistent,
+  };
 }
 
 function normalizeAgent(raw) {
@@ -424,6 +525,12 @@ export function createOpenCodeBridge({
     return apiRequest('POST', `/api/session/${sessionPart(sessionID)}/command`, { body: payload });
   }
 
+  async function switchModel(sessionID, model) {
+    return apiRequest('POST', `/api/session/${sessionPart(sessionID)}/model`, {
+      body: { model },
+    });
+  }
+
   async function getSession(sessionID) {
     return apiRequest('GET', `/api/session/${sessionPart(sessionID)}`);
   }
@@ -663,6 +770,7 @@ export function createOpenCodeBridge({
     createSession,
     promptSession,
     commandSession,
+    switchModel,
     getSession,
     listSessions,
     getActiveSessions,

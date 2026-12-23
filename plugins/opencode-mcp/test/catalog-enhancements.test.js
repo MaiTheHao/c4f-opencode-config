@@ -109,6 +109,8 @@ test('verbose: true overrides format to full and returns verbose fields', async 
     id: 'deepseek-v4.1-flash-fast',
     name: 'DeepSeek V4.1 Flash Fast',
     variants: ['low', 'high'],
+    reasoning: null,
+    supportsPersistent: false,
     speedTier: 'fast',
     latencyHint: 'low',
     recommendedFor: ['ops', 'code', 'docs'],
@@ -138,13 +140,17 @@ test('format: "full" returns full fields', async () => {
     'latencyHint',
     'name',
     'providerID',
+    'reasoning',
     'recommendedFor',
     'ref',
     'speedTier',
+    'supportsPersistent',
     'variants',
   ]);
   assert.equal(result.models[0].providerID, 'provA');
   assert.deepEqual(result.models[0].variants, ['low', 'high']);
+  assert.equal(result.models[0].supportsPersistent, false);
+  assert.equal(result.models[0].reasoning, null);
 });
 
 test('verbose: false keeps compact format and accepts explicit format', async () => {

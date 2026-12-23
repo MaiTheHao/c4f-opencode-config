@@ -701,6 +701,12 @@ test('OPENCODE_MCP=0 disables activation cleanly', async (t) => {
 
 test('repo opencode.jsonc does not register opencode-mcp', async () => {
   const jsoncPath = fileURLToPath(new URL('../../../opencode.jsonc', import.meta.url));
-  const text = await readFile(jsoncPath, 'utf8');
+  let text;
+  try {
+    text = await readFile(jsoncPath, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return;
+    throw err;
+  }
   assert.equal(/opencode-mcp/i.test(text), false, 'opencode.jsonc must never register opencode-mcp');
 });

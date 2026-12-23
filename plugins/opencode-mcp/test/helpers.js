@@ -197,6 +197,7 @@ export function createMockBridge(options = {}) {
     },
     promptSession: async () => ({ id: `msg_${++state.messageSeq}`, time: { created: Date.now() } }),
     commandSession: async () => ({ ok: true }),
+    switchModel: async () => ({ ok: true }),
     getSession: async (sessionID) => state.sessions.get(sessionID) ?? { id: sessionID },
     listSessions: async () => state.sessionsList,
     getActiveSessions: async () => state.active,

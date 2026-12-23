@@ -1,6 +1,10 @@
 // opencode_catalog tool + opencode://catalog resource payload builder.
 
 import { toolResult } from '../wait-engine.js';
+import {
+  appendPersistentToRef,
+  resolveModelMetadata,
+} from '../model-metadata.js';
 
 const SECTIONS = new Set(['all', 'models', 'agents', 'commands', 'skills', 'mcp']);
 const FORMATS = new Set(['compact', 'full']);
@@ -36,9 +40,14 @@ function normalizeModel(raw) {
       .map((v) => (typeof v === 'string' ? v : v?.id ?? v?.name))
       .filter((v) => typeof v === 'string' && v !== '');
   }
+  const metadata = resolveModelMetadata(raw, variants);
+  variants = metadata.variants;
   let ref = typeof raw.ref === 'string' && raw.ref ? raw.ref : null;
   if (!ref && providerID && id) {
     ref = `${providerID}/${id}` + (variants.length ? `#${variants.join(',')}` : '');
+  }
+  if (ref && metadata.supportsPersistent) {
+    ref = appendPersistentToRef(ref);
   }
   if (!ref && !providerID && !id) return null;
   const name = typeof raw.name === 'string' ? raw.name : raw.name ?? null;
@@ -48,6 +57,8 @@ function normalizeModel(raw) {
     id: id ?? null,
     name,
     variants,
+    reasoning: metadata.reasoning,
+    supportsPersistent: metadata.supportsPersistent,
   };
   return { ...model, ...deriveModelHints(raw, model) };
 }
@@ -263,6 +274,8 @@ export async function getCatalog(args = {}, context = {}) {
       id: m.id,
       name: m.name,
       variants: [...m.variants],
+      reasoning: m.reasoning ?? null,
+      supportsPersistent: m.supportsPersistent === true,
       speedTier: m.speedTier,
       latencyHint: m.latencyHint,
       recommendedFor: [...m.recommendedFor],
