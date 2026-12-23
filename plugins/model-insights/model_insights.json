@@ -1,8 +1,8 @@
-
 {
-  "schemaVersion": 1,
-  "models": [
+  "schemaVersion": 2,
+  "recommendations": [
     {
+      "providerID": "opencode-go",
       "id": "deepseek-v4.1-flash",
       "costTier": 1,
       "triggers": [

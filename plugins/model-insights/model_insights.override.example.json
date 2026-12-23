@@ -1,8 +1,10 @@
 {
-  "schemaVersion": 1,
-  "models": [
+  "schemaVersion": 2,
+  "recommendations": [
     {
+      "providerID": "opencode-go",
       "id": "deepseek-v4.1-flash",
+      "variant": "high",
       "costTier": 2,
       "triggers": [
         "complex-bug",
@@ -14,6 +16,7 @@
       ]
     },
     {
+      "providerID": "opencode-go",
       "id": "mimo-v2.6-flash",
       "costTier": 3,
       "triggers": [
