@@ -97,14 +97,18 @@ test('acceptance: system prompt is byte-stable across turns with different unrea
 test('acceptance: prompt budget and forbidden legacy tokens', () => {
   const peer = prompts.swarmSystemPrompt({ role: 'peer' });
   const owner = prompts.swarmSystemPrompt({ role: 'owner' });
-  assert.equal(peer.length <= 1800, true, `peer length ${peer.length}`);
-  assert.equal(owner.length <= 2000, true, `owner length ${owner.length}`);
+  assert.equal(peer.includes(prompts.SWARM_TOOL_REFERENCE), true);
+  assert.equal(owner.includes(prompts.SWARM_TOOL_REFERENCE), true);
+  assert.equal(peer.length <= 5800, true, `peer length ${peer.length}`);
+  assert.equal(owner.length <= 5800, true, `owner length ${owner.length}`);
   assert.equal(peer.split('[done]').length - 1, 1);
   for (const prompt of [peer, owner]) {
     assert.doesNotMatch(prompt, /cherry-pick/);
     assert.doesNotMatch(prompt, /refs\/swarm/);
-    assert.doesNotMatch(prompt, /mentions_only/);
     assert.doesNotMatch(prompt, /Available agents/);
+    assert.doesNotMatch(prompt, /Reference is in/i);
+    assert.doesNotMatch(prompt, /action=help|action="help"/i);
+    assert.doesNotMatch(prompt, /see instructions|see docs|see the docs/i);
   }
 });
 
