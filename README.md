@@ -3,7 +3,7 @@
 **OpenCode 2.x configuration bundle for development and research — agents, skills, plugins, and supporting tools.**
 
 [![OpenCode 2.x](https://img.shields.io/badge/OpenCode-2.x-1f6feb?style=for-the-badge)](https://opencode.ai)
-[![Version](https://img.shields.io/badge/version-3.4.1-2ea043?style=for-the-badge)](package.json)
+[![Version](https://img.shields.io/badge/version-3.4.2-2ea043?style=for-the-badge)](package.json)
 [![MIT License](https://img.shields.io/badge/license-MIT-yellow?style=for-the-badge)](LICENSE)
 [![Install guide](https://img.shields.io/badge/install-guide-8957e5?style=for-the-badge)](INSTALLATION.md)
 

@@ -1157,3 +1157,92 @@ test('opencode_batch counts summary.quotaExceeded when fallback attempts also hi
   assert.equal(p.summary.succeeded, 1);
   assert.equal(p.summary.quotaExceeded, 1);
 });
+
+test('opencode_batch launches fallback immediately when one job hits quota while sibling is still running', async () => {
+  let seq = 0;
+  const mock = createMockBridge({
+    state: {
+      active: {},
+      inbox: {},
+      permissions: {},
+      messages: {},
+    },
+    methods: {
+      createSession: async (payload) => {
+        const id = `ses_${++seq}`;
+        mock.state.active[id] = { type: 'running' };
+        return { id, ...payload };
+      },
+      promptSession: async (sid) => ({ id: `msg_${sid}`, time: { created: 1000 + seq } }),
+    },
+  });
+
+  const promise = callTool(
+    'opencode_batch',
+    {
+      jobs: [
+        { id: 'quota-job', prompt: 'q', model: 'provA/m1', fallbackModels: ['provB/m2'] },
+        { id: 'slow-job', prompt: 'slow', model: 'provA/m3' },
+      ],
+      dir: '/tmp/batch-early-fallback',
+      waitSeconds: 5,
+    },
+    toolCtx(mock.bridge),
+  );
+
+  await waitFor(
+    () =>
+      mock.channel.subscriptions.length > 0 &&
+      mock.calls.filter((c) => c.method === 'promptSession').length === 2,
+    3000,
+    'initial batch launch',
+  );
+
+  // Only ses_1 fails quota; ses_2 stays active/running!
+  delete mock.state.active.ses_1;
+  mock.state.messages.ses_1 = idleMessages('ses_1', {
+    outcome: 'failed',
+    error: 'quota exceeded, retry after 10s',
+    time: Date.now(),
+  });
+  mock.channel.push({ id: 'evt_e1', type: 'session.idle', data: { sessionID: 'ses_1' } });
+
+  // Fallback ses_3 MUST launch while ses_2 is still active (no wave barrier).
+  await waitFor(
+    () =>
+      mock.calls.filter((c) => c.method === 'promptSession').length === 3 &&
+      mock.channel.subscriptions.length >= 2,
+    3000,
+    'immediate fallback launch before sibling finishes',
+  );
+  assert.ok(mock.state.active.ses_2, 'slow-job is still running when fallback launches');
+
+  // Now complete both ses_3 (fallback) and ses_2 (slow sibling).
+  mock.state.active = {};
+  mock.state.messages.ses_2 = idleMessages('ses_2', {
+    outcome: 'succeeded',
+    text: 'slow ok',
+    time: Date.now(),
+  });
+  mock.state.messages.ses_3 = idleMessages('ses_3', {
+    outcome: 'succeeded',
+    text: 'fallback ok',
+    time: Date.now(),
+  });
+  mock.channel.push({ id: 'evt_e2', type: 'session.idle', data: { sessionID: 'ses_3' } });
+  mock.channel.push({ id: 'evt_e3', type: 'session.idle', data: { sessionID: 'ses_2' } });
+
+  const result = await promise;
+  const p = result.structuredContent;
+  assert.equal(p.status, 'succeeded');
+  assert.equal(p.summary.succeeded, 2);
+  const quotaJob = p.results.find((r) => r.id === 'quota-job');
+  const slowJob = p.results.find((r) => r.id === 'slow-job');
+  assert.equal(quotaJob.sessionID, 'ses_3');
+  assert.equal(quotaJob.fallbackUsed, true);
+  assert.equal(quotaJob.text, 'fallback ok');
+  assert.equal(slowJob.sessionID, 'ses_2');
+  assert.equal(slowJob.text, 'slow ok');
+  // Compact JSON in content[0].text (no pretty-print newlines).
+  assert.equal(result.content[0].text.includes('\n  "'), false);
+});

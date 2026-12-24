@@ -123,7 +123,7 @@ export function isSettledStatus(status) {
 
 export function toolResult(payload, isError = false) {
   return {
-    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+    content: [{ type: 'text', text: JSON.stringify(payload) }],
     structuredContent: payload,
     isError: Boolean(isError),
   };

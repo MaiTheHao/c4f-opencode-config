@@ -15,7 +15,11 @@ import {
   createPermissionEvaluator,
   parseGuardOptions,
 } from '../permission-guard.js';
-import { recordSessionGuard, recordSessionStart } from '../session-telemetry.js';
+import {
+  recordApprovedPermissions,
+  recordSessionGuard,
+  recordSessionStart,
+} from '../session-telemetry.js';
 import { parseOutputOptions, applyOutputFormatting } from '../output-formatter.js';
 import {
   classifyQuotaError,
@@ -491,6 +495,17 @@ export default async function batchTool(args = {}, context = {}) {
     };
     if (wr?.outcome !== undefined) res.outcome = wr.outcome;
     copyExtraFields(res, wr);
+    if (Array.isArray(l.guardRejections) && l.guardRejections.length > 0) {
+      const merged = [...l.guardRejections];
+      const seenIds = new Set(merged.map((g) => g?.id).filter((id) => id !== undefined && id !== null));
+      if (Array.isArray(res.guardRejections)) {
+        for (const g of res.guardRejections) {
+          if (g?.id !== undefined && g?.id !== null && seenIds.has(g.id)) continue;
+          merged.push({ ...g });
+        }
+      }
+      res.guardRejections = merged;
+    }
     if (l.state && l.state.attempts.length > 0) {
       res.fallbackAttempts = l.state.attempts.map((a) => ({ ...a }));
       if (l.usedFallback && status === 'succeeded') res.fallbackUsed = true;
@@ -499,7 +514,22 @@ export default async function batchTool(args = {}, context = {}) {
   };
 
   let pending = launched;
+  const deadlineMs = waitSeconds > 0 ? startTime + waitSeconds * 1000 : startTime;
   while (pending.length > 0) {
+    const remainingWaitSeconds =
+      waitSeconds === 0
+        ? 0
+        : Math.max(0, (deadlineMs - Date.now()) / 1000);
+    const hasPendingFallbacks =
+      pending.length > 1 &&
+      pending.some(
+        (l) =>
+          l.desc.fallbackModels.length > 0 &&
+          l.state &&
+          l.state.candidateIdx < l.state.candidates.length,
+      );
+    const effectiveReturnOnFirstDone = returnOnFirstDone || hasPendingFallbacks;
+
     const sessionIDs = pending.map((l) => l.sessionID);
     const sinceBySession = {};
     const labels = {};
@@ -521,12 +551,12 @@ export default async function batchTool(args = {}, context = {}) {
       bridge,
       sessionIDs,
       sinceBySession,
-      waitSeconds,
+      waitSeconds: remainingWaitSeconds,
       permissionPolicy,
       limits: topLimits,
       limitsBySession,
       startedAtBySession,
-      returnOnFirstDone,
+      returnOnFirstDone: effectiveReturnOnFirstDone,
       onProgress: context?.onProgress,
       signal: context?.signal,
       labels,
@@ -551,9 +581,32 @@ export default async function batchTool(args = {}, context = {}) {
     }
 
     const nextPendingJobs = [];
+    const stillRunning = [];
+    const settledNow = [];
+    const preserveRunningState = (entries) => {
+      for (const { l, wr } of entries) {
+        if (Array.isArray(wr?.approvedPermissions) && wr.approvedPermissions.length > 0) {
+          recordApprovedPermissions(l.sessionID, wr.approvedPermissions);
+        }
+        if (Array.isArray(wr?.guardRejections) && wr.guardRejections.length > 0) {
+          if (!Array.isArray(l.guardRejections)) l.guardRejections = [];
+          const seenIds = new Set(
+            l.guardRejections.map((g) => g?.id).filter((id) => id !== undefined && id !== null),
+          );
+          for (const g of wr.guardRejections) {
+            if (g?.id !== undefined && g?.id !== null && seenIds.has(g.id)) continue;
+            l.guardRejections.push({ ...g });
+          }
+        }
+      }
+    };
     for (const l of pending) {
       const wr = bySid.get(l.sessionID) ?? null;
-      if (wr?.quotaExceeded && l.desc.fallbackModels.length > 0) {
+      if (
+        !context?.signal?.aborted &&
+        wr?.quotaExceeded &&
+        l.desc.fallbackModels.length > 0
+      ) {
         const state = l.state;
         state.attempts.push({
           model: l.modelArg ?? l.modelOut ?? null,
@@ -568,42 +621,112 @@ export default async function batchTool(args = {}, context = {}) {
           continue;
         }
       }
-      const res = await buildJobResult(l, wr);
-      results[l.idx] = applyOutputFormatting(res, l.desc.outputOptions);
+      const status = wr?.status ?? 'running';
+      if (status === 'running') {
+        stillRunning.push({ l, wr });
+        continue;
+      }
+      settledNow.push({ l, wr });
     }
 
-    if (nextPendingJobs.length === 0) break;
+    if (settledNow.length > 0) {
+      await Promise.all(
+        settledNow.map(async ({ l, wr }) => {
+          const res = await buildJobResult(l, wr);
+          results[l.idx] = applyOutputFormatting(res, l.desc.outputOptions);
+        }),
+      );
+    }
 
     const nextLaunched = [];
-    let nextJobCursor = 0;
-    const fallbackWorker = async () => {
-      for (;;) {
-        const cursor = nextJobCursor;
-        nextJobCursor += 1;
-        if (cursor >= nextPendingJobs.length) return;
-        const item = nextPendingJobs[cursor];
-        try {
-          const out = await launchWithFallbacks(item.desc, item.state, {
-            usedFallback: true,
-          });
-          if (out) nextLaunched.push(out);
-        } catch (err) {
-          results[item.idx] = applyOutputFormatting(
-            baseLaunchResult(item.desc, {
-              error: err && err.message ? String(err.message) : String(err),
-              hint: 'Check OpenCode service health and retry.',
-            }),
-            item.desc.outputOptions,
-          );
+    if (nextPendingJobs.length > 0) {
+      let nextJobCursor = 0;
+      const fallbackWorker = async () => {
+        for (;;) {
+          const cursor = nextJobCursor;
+          nextJobCursor += 1;
+          if (cursor >= nextPendingJobs.length) return;
+          const item = nextPendingJobs[cursor];
+          try {
+            const out = await launchWithFallbacks(item.desc, item.state, {
+              usedFallback: true,
+            });
+            if (out) nextLaunched.push(out);
+          } catch (err) {
+            results[item.idx] = applyOutputFormatting(
+              baseLaunchResult(item.desc, {
+                error: err && err.message ? String(err.message) : String(err),
+                hint: 'Check OpenCode service health and retry.',
+              }),
+              item.desc.outputOptions,
+            );
+          }
         }
-      }
-    };
-    const fallbackWorkers = Math.min(maxConcurrency, nextPendingJobs.length);
-    await Promise.all(
-      Array.from({ length: fallbackWorkers }, () => fallbackWorker()),
-    );
-    nextLaunched.sort((a, b) => a.idx - b.idx);
-    pending = nextLaunched;
+      };
+      const fallbackWorkers = Math.min(maxConcurrency, nextPendingJobs.length);
+      await Promise.all(
+        Array.from({ length: fallbackWorkers }, () => fallbackWorker()),
+      );
+    }
+
+    const timeLeftMs = deadlineMs - Date.now();
+    const shouldStopForCallerFirstDone = returnOnFirstDone && settledNow.length > 0;
+    const canKeepWaiting =
+      !shouldStopForCallerFirstDone &&
+      !context?.signal?.aborted &&
+      waitSeconds > 0 &&
+      timeLeftMs > 50;
+
+    if (nextLaunched.length > 0 && canKeepWaiting) {
+      preserveRunningState(stillRunning);
+      pending = [...stillRunning.map((s) => s.l), ...nextLaunched].sort(
+        (a, b) => a.idx - b.idx,
+      );
+      continue;
+    }
+
+    if (nextLaunched.length > 0) {
+      // Fallbacks were launched right as wait budget expired: record them as running.
+      await Promise.all(
+        [
+          ...stillRunning,
+          ...nextLaunched.map((l) => ({
+            l,
+            wr: {
+              sessionID: l.sessionID,
+              status: 'running',
+              elapsedMs: elapsed(),
+              text: '',
+              lastMessageID: null,
+              pendingPermissions: [],
+              error: null,
+              hint: "Session is still running. Call opencode_session with action='wait' or action='status' and this sessionID.",
+              lastActivity: null,
+            },
+          })),
+        ].map(async ({ l, wr }) => {
+          const res = await buildJobResult(l, wr);
+          results[l.idx] = applyOutputFormatting(res, l.desc.outputOptions);
+        }),
+      );
+      break;
+    }
+
+    if (stillRunning.length > 0 && canKeepWaiting && effectiveReturnOnFirstDone && !returnOnFirstDone) {
+      preserveRunningState(stillRunning);
+      pending = stillRunning.map((s) => s.l).sort((a, b) => a.idx - b.idx);
+      continue;
+    }
+
+    if (stillRunning.length > 0) {
+      await Promise.all(
+        stillRunning.map(async ({ l, wr }) => {
+          const res = await buildJobResult(l, wr);
+          results[l.idx] = applyOutputFormatting(res, l.desc.outputOptions);
+        }),
+      );
+    }
+    break;
   }
 
   const finalResults = results.map((r, i) => {

@@ -298,12 +298,12 @@ export default async function sessionTool(args = {}, context = {}) {
       : result && result.sessionID !== undefined
         ? [result]
         : [];
-    const enrichedResults = [];
-    for (let i = 0; i < rawResults.length; i += 1) {
-      const r = rawResults[i];
-      const sid = String(r?.sessionID ?? waitIDs[i] ?? '');
-      enrichedResults.push(await enrichResult(r, sid));
-    }
+    const enrichedResults = await Promise.all(
+      rawResults.map((r, i) => {
+        const sid = String(r?.sessionID ?? waitIDs[i] ?? '');
+        return enrichResult(r, sid);
+      }),
+    );
     const { status, summary } = summarizeWaitResults(enrichedResults);
     const payload = {
       action: 'wait',
