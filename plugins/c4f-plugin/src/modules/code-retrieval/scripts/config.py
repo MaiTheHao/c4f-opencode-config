@@ -3,9 +3,11 @@ from pathlib import Path
 
 # Chỉ mục luôn nằm trong thư mục local/ của PROJECT được index,
 # không phụ thuộc vào thư mục làm việc hiện tại (cwd) hay vị trí plugin.
-DEFAULT_DB_REL_PATH = Path("local") / "agents" / "retrieval" / "code_bm25.db"
+# Must match src/modules/code-retrieval/config.js (DEFAULT_DB_REL_PATH).
+DEFAULT_DB_REL_PATH = Path("local") / "agents" / "code-retrieval" / "code_bm25.db"
 
-ENV_DB_PATH = "C4F_RETRIEVAL_DB"
+ENV_DB_PATH = "C4F_CODE_RETRIEVAL_DB"
+LEGACY_ENV_DB_PATH = "C4F_RETRIEVAL_DB"
 
 # Ngôn ngữ lập trình có grammar Tree-sitter bắt buộc.
 CODE_EXTENSIONS: set[str] = {".java", ".ts", ".js"}
@@ -91,13 +93,13 @@ def resolve_db_path(root_dir: str | Path | None = None, db_path: str | Path | No
     """
     Xác định vị trí file SQLite theo thứ tự ưu tiên:
     1. --db truyền tay
-    2. biến môi trường C4F_RETRIEVAL_DB
-    3. <project_root>/local/agents/retrieval/code_bm25.db
+    2. biến môi trường C4F_CODE_RETRIEVAL_DB (legacy C4F_RETRIEVAL_DB)
+    3. <project_root>/local/agents/code-retrieval/code_bm25.db
     """
     if db_path:
         return Path(db_path).expanduser().resolve()
 
-    env_value = os.environ.get(ENV_DB_PATH)
+    env_value = os.environ.get(ENV_DB_PATH) or os.environ.get(LEGACY_ENV_DB_PATH)
     if env_value:
         return Path(env_value).expanduser().resolve()
 

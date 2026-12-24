@@ -7,6 +7,8 @@ import { createDecisionPort } from './port.js';
 const portsByContext = new WeakMap();
 const DISPOSE_GRACE_MS = 100;
 
+export const id = 'decision';
+
 function isWeakMapKey(value) {
   return Boolean(value && (typeof value === 'object' || typeof value === 'function'));
 }
@@ -166,6 +168,7 @@ export async function run(ctx, input = {}, deps = {}) {
   if (!options.enabled) {
     if (isWeakMapKey(ctx)) portsByContext.delete(ctx);
     return {
+      id,
       options,
       port: null,
       dispose: async () => {},
@@ -211,5 +214,5 @@ export async function run(ctx, input = {}, deps = {}) {
     await port.dispose();
   }
 
-  return { options, port, dispose };
+  return { id, options, port, dispose };
 }

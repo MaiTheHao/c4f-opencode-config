@@ -1,3 +1,9 @@
-export { fileExists, readJsonFile, writeJsonAtomic } from './fs.js';
-export { disposeAll, safeDispose } from './lifecycle.js';
-export { isEnabled, positiveFinite, resolveEnv } from './options.js';
+export * from './fs.js';
+export * from './lifecycle.js';
+export * from './options.js';
+export * from './diagnostics.js';
+export * from './paths.js';
+export * from './agents.js';
+export * from './lru.js';
+export * from './context-pipeline.js';
+export * from './experimental-capability.js';

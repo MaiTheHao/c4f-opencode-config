@@ -147,9 +147,10 @@ test('pluginRegistryExposesDecisionPortToDownstreamModulesWithoutRegisteringTool
     },
   };
   const consumer = {
+    id: 'consumer',
     async run(innerCtx) {
       seenPort = getDecisionPort(innerCtx);
-      return { dispose: async () => {} };
+      return { id: 'consumer', dispose: async () => {} };
     },
   };
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -16,7 +16,8 @@ import {
 } from '../src/modules/code-retrieval/index.js';
 import { renderSearch } from '../src/modules/code-retrieval/render.js';
 
-const DB_REL = 'local/agents/retrieval/code_bm25.db';
+const DB_REL = 'local/agents/code-retrieval/code_bm25.db';
+const LEGACY_DB_REL = 'local/agents/retrieval/code_bm25.db';
 
 function toolCtx(root, env = {}) {
   const tools = new Map();
@@ -268,4 +269,102 @@ test('backticks in query do not break the header code span', () => {
   });
   const header = content.split('\n')[0];
   assert.equal(header, '**1 hit(s)** for `a\'b` in `/r\'e`');
+});
+
+test('canonical C4F_CODE_RETRIEVAL_* env is preferred; legacy C4F_RETRIEVAL_* still accepted', () => {
+  const canonical = normalizeOptions({}, {
+    C4F_CODE_RETRIEVAL_TOOL: '0',
+    C4F_CODE_RETRIEVAL_SCRIPTS: '/canonical/scripts',
+    C4F_CODE_RETRIEVAL_ROOT: '/canonical/root',
+    C4F_CODE_RETRIEVAL_DB: '/canonical/db.sqlite',
+    C4F_CODE_RETRIEVAL_CODEMODE: '1',
+    C4F_RETRIEVAL_TOOL: '1',
+    C4F_RETRIEVAL_SCRIPTS: '/legacy/scripts',
+    C4F_RETRIEVAL_ROOT: '/legacy/root',
+    C4F_RETRIEVAL_DB: '/legacy/db.sqlite',
+    C4F_RETRIEVAL_CODEMODE: '0',
+  });
+  assert.equal(canonical.enabled, false);
+  assert.equal(canonical.scriptsDir, '/canonical/scripts');
+  assert.equal(canonical.root, '/canonical/root');
+  assert.equal(canonical.db, '/canonical/db.sqlite');
+  assert.equal(canonical.codemode, true);
+
+  const legacy = normalizeOptions({}, {
+    C4F_RETRIEVAL_TOOL: 'off',
+    C4F_RETRIEVAL_SCRIPTS: '/legacy/scripts',
+    C4F_RETRIEVAL_ROOT: '/legacy/root',
+    C4F_RETRIEVAL_DB: '/legacy/db.sqlite',
+    C4F_RETRIEVAL_CODEMODE: '1',
+  });
+  assert.equal(legacy.enabled, false);
+  assert.equal(legacy.scriptsDir, '/legacy/scripts');
+  assert.equal(legacy.root, '/legacy/root');
+  assert.equal(legacy.db, '/legacy/db.sqlite');
+  assert.equal(legacy.codemode, true);
+
+  const inputWins = normalizeOptions(
+    { scriptsDir: '/input/scripts', root: '/input/root', db: '/input/db', codemode: false },
+    { C4F_CODE_RETRIEVAL_SCRIPTS: '/env/s', C4F_CODE_RETRIEVAL_DB: '/env/db' },
+  );
+  assert.equal(inputWins.scriptsDir, '/input/scripts');
+  assert.equal(inputWins.root, '/input/root');
+  assert.equal(inputWins.db, '/input/db');
+  assert.equal(inputWins.codemode, false);
+});
+
+test('resolveDbPath prefers canonical DB when present, falls back to legacy when only legacy exists', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'c4f-code-retrieval-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const options = normalizeOptions({}, {});
+
+  const empty = resolveDbPath({ options, root: dir });
+  assert.ok(empty.endsWith(DB_REL), empty);
+  assert.equal(empty, join(dir, DB_REL));
+
+  const legacyDir = join(dir, 'local', 'agents', 'retrieval');
+  await mkdir(legacyDir, { recursive: true });
+  await writeFile(join(legacyDir, 'code_bm25.db'), '');
+  const diagnostics = { entries: [], record(entry) { this.entries.push(entry); } };
+  const fallback = resolveDbPath({ options, root: dir, diagnostics });
+  assert.equal(fallback, join(dir, LEGACY_DB_REL));
+  assert.equal(diagnostics.entries.length, 1);
+  assert.equal(diagnostics.entries[0].code, 'legacy-db-path');
+  // Diagnostic is recorded once per legacy path.
+  resolveDbPath({ options, root: dir, diagnostics });
+  assert.equal(diagnostics.entries.length, 1);
+
+  const canonicalDir = join(dir, 'local', 'agents', 'code-retrieval');
+  await mkdir(canonicalDir, { recursive: true });
+  await writeFile(join(canonicalDir, 'code_bm25.db'), '');
+  const preferred = resolveDbPath({ options, root: dir, diagnostics });
+  assert.equal(preferred, join(dir, DB_REL));
+});
+
+test('module exports canonical id and handles include id; dispose is idempotent', async () => {
+  const { id } = await import('../src/modules/code-retrieval/index.js');
+  assert.equal(id, 'code-retrieval');
+
+  const ctx = toolCtx('/repo');
+  const handle = await run(ctx, { enabled: false }, {});
+  assert.equal(handle.id, 'code-retrieval');
+  assert.equal(typeof handle.dispose, 'function');
+  await handle.dispose();
+  await handle.dispose();
+
+  const activeCtx = toolCtx('/repo');
+  const active = await run(activeCtx, {}, {});
+  assert.equal(active.id, 'code-retrieval');
+  assert.equal(activeCtx.tools.has('code_retrieval'), true);
+  await active.dispose();
+  assert.equal(activeCtx.tools.has('code_retrieval'), false);
+  await active.dispose();
+});
+
+test('code-retrieval source files do not import lodash', async () => {
+  const { readFile } = await import('node:fs/promises');
+  for (const file of ['render.js', 'store.js', 'index.js', 'config.js']) {
+    const source = await readFile(new URL(`../src/modules/code-retrieval/${file}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(source, /from ['"]lodash['"]/, `${file} must not import lodash`);
+  }
 });

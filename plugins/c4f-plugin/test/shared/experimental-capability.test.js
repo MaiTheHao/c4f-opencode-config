@@ -7,6 +7,7 @@ import {
   isArrayOf,
   probeEntryApi,
   registerExperimentalHook,
+  withTimeout,
 } from '../../src/shared/experimental-capability.js';
 
 function hookSetup(registrationImpl) {
@@ -95,6 +96,24 @@ test('createLivenessTracker: clear per session and globally', () => {
   tracker.clear();
   assert.equal(tracker.seen('s2'), false);
   assert.equal(tracker.seenAny(), false);
+});
+
+test('createLivenessTracker: bounded LRU caps retained sessions', () => {
+  const tracker = createLivenessTracker({ maxSessions: 2 });
+  assert.equal(tracker.maxSessions, 2);
+  tracker.observe('s1');
+  tracker.observe('s2');
+  tracker.observe('s3');
+  assert.equal(tracker.size, 2);
+  assert.equal(tracker.seen('s1'), false, 'oldest session evicted');
+  assert.equal(tracker.seen('s2'), true);
+  assert.equal(tracker.seen('s3'), true);
+  assert.equal(tracker.seenAny(), true);
+});
+
+test('createLivenessTracker: default cap is 2000', () => {
+  const tracker = createLivenessTracker();
+  assert.equal(tracker.maxSessions, 2000);
 });
 
 test('probeEntryApi: missing container or entry returns undefined', () => {
@@ -400,10 +419,15 @@ test('registerExperimentalHook: malformed events are swallowed, global only', as
   await result.dispose();
 });
 
-test('registerExperimentalHook: callback sync errors are swallowed and still alive', async () => {
+test('registerExperimentalHook: callback sync errors are swallowed and do not mark alive', async () => {
   const { ctx, hooks } = hookSetup();
+  const failures = [];
   const result = registerExperimentalHook(ctx, 'experimental.step', () => {
     throw new Error('callback boom');
+  }, {
+    onFailure(error, info) {
+      failures.push({ error, info });
+    },
   });
 
   let returnValue;
@@ -411,23 +435,114 @@ test('registerExperimentalHook: callback sync errors are swallowed and still ali
     returnValue = hooks[0].callback({ sessionID: 's1' });
   });
   assert.equal(returnValue, undefined);
-  assert.equal(result.alive('s1'), true);
-  assert.equal(result.capability.state(), 'available');
+  assert.equal(result.alive('s1'), false);
+  assert.equal(result.alive(), false);
+  assert.equal(result.capability.state(), 'unknown');
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].info.reason, 'callback-threw');
   await result.dispose();
 });
 
-test('registerExperimentalHook: callback async rejection is swallowed', async () => {
+test('registerExperimentalHook: callback async rejection is swallowed and does not mark alive', async () => {
   const { ctx, hooks } = hookSetup();
+  const failures = [];
   const result = registerExperimentalHook(ctx, 'experimental.idle', async () => {
     throw new Error('async callback boom');
+  }, {
+    onFailure(error, info) {
+      failures.push({ error, info });
+    },
   });
 
   const returned = hooks[0].callback({ sessionID: 's1' });
   assert.equal(typeof returned.then, 'function');
   assert.equal(await returned, undefined);
+  assert.equal(result.alive('s1'), false);
+  assert.equal(result.capability.state(), 'unknown');
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].info.reason, 'callback-rejected');
+  await result.dispose();
+});
+
+test('registerExperimentalHook: false sentinel does not observe liveness (sync and async)', async () => {
+  const { ctx, hooks } = hookSetup();
+
+  const syncResult = registerExperimentalHook(ctx, 'experimental.step', () => false);
+  assert.equal(hooks[0].callback({ sessionID: 's1' }), false);
+  assert.equal(syncResult.alive('s1'), false);
+  assert.equal(syncResult.alive(), false);
+  assert.equal(syncResult.capability.state(), 'unknown');
+  await syncResult.dispose();
+
+  const asyncHooks = hookSetup();
+  const asyncResult = registerExperimentalHook(asyncHooks.ctx, 'experimental.step', async () => false);
+  const pending = asyncHooks.hooks[0].callback({ sessionID: 's2' });
+  assert.equal(asyncResult.alive('s2'), false, 'not observed before resolution');
+  assert.equal(await pending, false);
+  assert.equal(asyncResult.alive('s2'), false);
+  assert.equal(asyncResult.capability.state(), 'unknown');
+  await asyncResult.dispose();
+});
+
+test('registerExperimentalHook: async success observes only after resolution', async () => {
+  const { ctx, hooks } = hookSetup();
+  let resolveCallback;
+  const result = registerExperimentalHook(ctx, 'experimental.step', () => new Promise((resolve) => {
+    resolveCallback = resolve;
+  }));
+  const pending = hooks[0].callback({ sessionID: 's1' });
+  assert.equal(result.alive('s1'), false);
+  assert.equal(result.capability.state(), 'unknown');
+  resolveCallback(true);
+  await pending;
   assert.equal(result.alive('s1'), true);
+  assert.equal(result.alive(), true);
   assert.equal(result.capability.state(), 'available');
   await result.dispose();
+});
+
+test('registerExperimentalHook: dispose clears tracked liveness', async () => {
+  const { ctx, hooks } = hookSetup();
+  const result = registerExperimentalHook(ctx, 'experimental.step', () => true);
+  hooks[0].callback({ sessionID: 's1' });
+  assert.equal(result.alive('s1'), true);
+  await result.dispose();
+  assert.equal(result.alive('s1'), false);
+  assert.equal(result.alive(), false);
+  assert.equal(result.isDisposed, true);
+});
+
+test('registerExperimentalHook: maxSessions bounds liveness tracker', async () => {
+  const { ctx, hooks } = hookSetup();
+  const result = registerExperimentalHook(ctx, 'experimental.step', () => true, { maxSessions: 2 });
+  hooks[0].callback({ sessionID: 'a' });
+  hooks[0].callback({ sessionID: 'b' });
+  hooks[0].callback({ sessionID: 'c' });
+  assert.equal(result.alive('a'), false);
+  assert.equal(result.alive('b'), true);
+  assert.equal(result.alive('c'), true);
+  await result.dispose();
+});
+
+test('withTimeout resolves/rejects normally and clears its timer', async () => {
+  assert.equal(await withTimeout(Promise.resolve('ok'), 1000, 'op'), 'ok');
+  await assert.rejects(
+    () => withTimeout(Promise.reject(new Error('boom')), 1000, 'op'),
+    /boom/,
+  );
+  const started = Date.now();
+  await assert.rejects(
+    () => withTimeout(new Promise(() => {}), 20, 'entry call'),
+    (error) => {
+      assert.equal(error.code, 'TIMEOUT');
+      assert.match(error.message, /entry call timed out after 20ms/);
+      return true;
+    },
+  );
+  assert.ok(Date.now() - started >= 10);
+  // Resolved-before-timeout does not later produce an unhandled error.
+  assert.equal(await withTimeout(Promise.resolve('fast'), 10), 'fast');
+  await new Promise((resolve) => setTimeout(resolve, 25));
 });
 
 test('registerExperimentalHook: callback return value, args and this forwarded', async () => {

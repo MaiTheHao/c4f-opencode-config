@@ -5,13 +5,16 @@
  * Rules enforced here:
  * - Never assume an experimental surface exists; probe container and method.
  * - Registration of an experimental hook is only "pending" until the wrapped
- *   callback is actually observed running for a session.
+ *   callback actually runs and returns a non-`false` result for a session.
  * - Swallow failures, mark the capability unsupported, and latch so a broken
  *   API is not hammered repeatedly.
- * - Track liveness per session so state cannot leak across sessions.
+ * - Track liveness per session (bounded LRU) so state cannot leak across
+ *   sessions.
  *
  * Zero external dependencies; pure ESM.
  */
+
+import { createBoundedLru } from './lru.js';
 
 const SESSION_ID_KEYS = ['sessionID'];
 
@@ -76,21 +79,30 @@ export function createCapability(name) {
   return capability;
 }
 
+export const DEFAULT_LIVENESS_SESSIONS = 2000;
+
 /**
- * Track which sessions have actually observed an experimental callback.
- * Liveness is global (any callback ran) and per-session (that session's event
- * was seen). `seen(undefined)` returns global liveness; `seen(other)` only
- * matches that exact non-empty string session id.
+ * Track which sessions have actually observed a live experimental callback.
+ * Liveness is global (any callback produced a non-`false` result) and
+ * per-session (that session's event was seen). Sessions are retained in a
+ * bounded LRU (default 2000) and can be cleared on dispose.
+ *
+ * `seen(undefined)` returns global liveness; `seen(other)` only matches that
+ * exact non-empty string session id.
  */
-export function createLivenessTracker() {
-  const sessions = new Set();
+export function createLivenessTracker(options = {}) {
+  const rawMax = Number(options?.maxSessions);
+  const maxSessions = Number.isFinite(rawMax) && rawMax >= 1
+    ? Math.floor(rawMax)
+    : DEFAULT_LIVENESS_SESSIONS;
+  const sessions = createBoundedLru({ max: maxSessions });
   let anyObserved = false;
 
   return {
     observe(sessionID) {
       anyObserved = true;
       if (typeof sessionID === 'string' && sessionID.length > 0) {
-        sessions.add(sessionID);
+        sessions.set(sessionID, true);
       }
     },
     seen(sessionID) {
@@ -109,6 +121,12 @@ export function createLivenessTracker() {
       }
       if (typeof sessionID === 'string') sessions.delete(sessionID);
     },
+    get maxSessions() {
+      return maxSessions;
+    },
+    get size() {
+      return sessions.size;
+    },
   };
 }
 
@@ -119,8 +137,10 @@ export function createLivenessTracker() {
  * 3. rejected registration Promise -> unsupported + `onFailure` (swallowed).
  *
  * A resolved registration is still only pending: `alive()` stays false until
- * the wrapped callback actually runs. Callback errors (sync throw or rejected
- * promise) are swallowed. Liveness is recorded globally and per session.
+ * the wrapped callback actually runs and returns a non-`false` result (sync or
+ * resolved promise). A callback returning `false` or throwing/rejecting does
+ * not mark liveness. Callback failures are swallowed and reported through
+ * `onFailure` when provided. Liveness is recorded globally and per session.
  *
  * `registered` is a live getter: it becomes false if the registration promise
  * rejects (or if registration throws synchronously).
@@ -128,11 +148,11 @@ export function createLivenessTracker() {
  * @param {object} ctx OpenCode plugin context
  * @param {string} name experimental hook name
  * @param {Function} callback hook callback
- * @param {{ onFailure?: Function }} [options]
+ * @param {{ onFailure?: Function, maxSessions?: number }} [options]
  */
 export function registerExperimentalHook(ctx, name, callback, options = {}) {
   const capability = createCapability(name);
-  const tracker = createLivenessTracker();
+  const tracker = createLivenessTracker({ maxSessions: options?.maxSessions });
   const onFailure = options && typeof options.onFailure === 'function'
     ? options.onFailure
     : undefined;
@@ -154,32 +174,53 @@ export function registerExperimentalHook(ctx, name, callback, options = {}) {
     }
   };
 
-  const wrapped = function wrappedExperimentalHook(...args) {
+  const reportCallbackFailure = (error, reason) => {
+    if (!onFailure) return;
     try {
-      tracker.observe(sessionIdOf(args[0]));
-      capability.markAvailable();
+      const outcome = onFailure(error, { name, reason, capability });
+      if (outcome && typeof outcome.then === 'function') outcome.catch(() => {});
     } catch {
-      // Observation errors must never affect host hook execution.
+      // Failure reporting must never escape.
     }
+  };
 
+  const markSuccess = (value, eventArg) => {
+    if (value !== false) {
+      try {
+        tracker.observe(sessionIdOf(eventArg));
+        capability.markAvailable();
+      } catch {
+        // Observation errors must never affect host hook execution.
+      }
+    }
+    return value;
+  };
+
+  const wrapped = function wrappedExperimentalHook(...args) {
+    const eventArg = args[0];
     let result;
     try {
       result = callback.apply(this, args);
-    } catch {
+    } catch (error) {
+      reportCallbackFailure(error, 'callback-threw');
       return undefined;
     }
 
     try {
       if (result && typeof result.then === 'function') {
         return Promise.resolve(result).then(
-          (value) => value,
-          () => undefined,
+          (value) => markSuccess(value, eventArg),
+          (error) => {
+            reportCallbackFailure(error, 'callback-rejected');
+            return undefined;
+          },
         );
       }
-    } catch {
+    } catch (error) {
+      reportCallbackFailure(error, 'callback-thenable');
       return undefined;
     }
-    return result;
+    return markSuccess(result, eventArg);
   };
 
   if (typeof callback !== 'function') {
@@ -213,6 +254,11 @@ export function registerExperimentalHook(ctx, name, callback, options = {}) {
   function dispose() {
     if (disposePromise) return disposePromise;
     disposed = true;
+    try {
+      tracker.clear();
+    } catch {
+      // Clearing liveness on dispose must never throw.
+    }
     disposePromise = (async () => {
       try {
         const target = registration && typeof registration.then === 'function'
@@ -355,6 +401,32 @@ export function guardedCall(capability, fn, ...args) {
 
   markAvailableSafe();
   return result;
+}
+
+/**
+ * Race a promise against a timer. On timeout rejects with an Error carrying
+ * `code = 'TIMEOUT'`. The timer is always cleared and is `.unref()`'d when
+ * available so it never keeps the process alive.
+ *
+ * @param {Promise|*} promise
+ * @param {number} ms timeout in milliseconds; non-positive/invalid disables
+ * @param {string} [label] operation label used in the timeout message
+ */
+export function withTimeout(promise, ms, label = 'operation') {
+  const source = Promise.resolve(promise);
+  if (!Number.isFinite(ms) || ms <= 0) return source;
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(`${label} timed out after ${ms}ms`);
+      error.code = 'TIMEOUT';
+      reject(error);
+    }, ms);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([source, timeout]).finally(() => {
+    clearTimeout(timer);
+  });
 }
 
 /**
