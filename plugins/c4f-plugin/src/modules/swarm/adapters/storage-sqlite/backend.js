@@ -18,10 +18,10 @@ function mapError(err) {
   });
 }
 
-export function createSqliteBoardBackend({ root, limits = {}, clock } = {}) {
+export function createSqliteBoardBackend({ root, limits = {}, clock, diagnostics } = {}) {
   const merged = { ...LIMITS, ...limits };
   const now = resolveClock(clock);
-  const { db, file } = openBoardDatabase({ root, limits: merged });
+  const { db, file } = openBoardDatabase({ root, limits: merged, diagnostics });
 
   try {
     db.exec('BEGIN IMMEDIATE');
@@ -196,6 +196,7 @@ export function createSqliteBoardBackend({ root, limits = {}, clock } = {}) {
     transaction,
     meta,
     limits: merged,
+    file,
     close,
   };
 }

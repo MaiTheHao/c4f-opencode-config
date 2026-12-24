@@ -7,6 +7,13 @@ import { createOpenCodeRuntime } from '../../src/modules/swarm/adapters/opencode
 import { createSwarmAgentRegistry } from '../../src/modules/swarm/agents/registry.js';
 import { defineSwarmAgent } from '../../src/modules/swarm/agents/factory.js';
 import * as prompts from '../../src/modules/swarm/adapters/opencode-plugin/prompts.js';
+import {
+  discoverAgents,
+  clearDiscoveryCache,
+} from '../../src/modules/swarm/adapters/opencode-runtime/agents.js';
+import { createSqliteBoardBackend } from '../../src/modules/swarm/adapters/storage-sqlite/backend.js';
+import { createWakeEngine } from '../../src/modules/swarm/core/wake-engine.js';
+import { createBoardService } from '../../src/modules/swarm/core/board-service.js';
 
 function makeRegistry() {
   return createSwarmAgentRegistry([
@@ -817,4 +824,94 @@ test('emptyCatalogVariantsRejectsVariantWhileMissingFieldForwards', async () => 
     id: 'claude-sonnet-4',
     variant: 'custom',
   });
+});
+
+test('discoverAgentsIsAsyncAndCached', async (t) => {
+  clearDiscoveryCache();
+  t.after(() => clearDiscoveryCache());
+  const root = await mkdtemp(join(tmpdir(), 'c4f-swarm-agents-async-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const agentDir = join(root, '.opencode', 'agents');
+  await mkdir(agentDir, { recursive: true });
+  const file = join(agentDir, 'cached.md');
+  await writeFile(file, '---\nmode: primary\ndescription: First\n---\nBody\n');
+  const options = { projectDir: root, projectOnly: true, now: () => 1000 };
+  const promise = discoverAgents(options);
+  assert.equal(typeof promise.then, 'function');
+  const first = await promise;
+  assert.equal(first.agents.find((agent) => agent.id === 'cached').description, 'First');
+
+  await writeFile(file, '---\nmode: primary\ndescription: Second\n---\nBody\n');
+  const cached = await discoverAgents(options);
+  assert.equal(cached.agents.find((agent) => agent.id === 'cached').description, 'First');
+  clearDiscoveryCache();
+  const refreshed = await discoverAgents(options);
+  assert.equal(refreshed.agents.find((agent) => agent.id === 'cached').description, 'Second');
+});
+
+test('runtimePrimaryAgentsCacheTtlAndResolveAgentIdUsesCache', async () => {
+  const rows = [
+    { id: 'primary-one', name: 'Primary One', description: 'Does primary work', mode: 'primary', hidden: false },
+  ];
+  const ctx = nativeCtx(rows);
+  let now = 10000;
+  const runtime = createOpenCodeRuntime({
+    ctx,
+    prompts,
+    rootDir: '/tmp',
+    registry: makeRegistry(),
+    now: () => now,
+  });
+  assert.equal(runtime.primaryAgentsAt, null);
+  await runtime.listPrimaryAgents();
+  assert.equal(ctx.listCalls, 1);
+  assert.equal(runtime.primaryAgentsAt, 10000);
+  assert.equal(runtime.hasFreshPrimaryAgents(), true);
+
+  now = 20000;
+  assert.equal(await runtime.resolveAgentId('primary-one'), 'primary-one');
+  assert.equal(ctx.listCalls, 1, 'fresh cache avoids refresh');
+
+  now = 10000 + 60001;
+  assert.equal(await runtime.resolveAgentId('primary-one'), 'primary-one');
+  assert.equal(ctx.listCalls, 2, 'stale cache refreshes once');
+  assert.equal(runtime.primaryAgentsAt, now);
+});
+
+test('boardService status uses peek with zero scans and models refreshes', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'c4f-swarm-agents-status-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const ctx = nativeCtx([
+    { id: 'primary-one', name: 'Primary One', description: 'Does primary work', mode: 'primary', hidden: false },
+  ]);
+  const runtime = createOpenCodeRuntime({ ctx, prompts, rootDir: root, registry: makeRegistry() });
+  const backend = createSqliteBoardBackend({ root });
+  t.after(() => backend.close());
+  const wakeEngine = createWakeEngine({ backend });
+  const service = createBoardService({
+    backend,
+    wakeEngine,
+    peerRuntime: runtime,
+    workspaceManager: {
+      async prepare() { return { mode: 'inherit', path: root, branch: null, rootDir: root }; },
+      async inspect() { return { dirty: false, unmerged: false, head: null }; },
+      async cleanup() { return { removed: false }; },
+    },
+    rateLimiter: { check() { return true; } },
+    rootDir: root,
+  });
+  const started = await service.ensureCoordinator({ sessionID: 'ses-owner' });
+  const space = started.space.id;
+
+  const models = await service.swarm(space, 'coordinator', { action: 'models' });
+  assert.equal(ctx.listCalls, 1);
+  assert.equal(models.primaryAgents.some((agent) => agent.id === 'primary-one'), true);
+
+  const status = await service.swarm(space, 'coordinator', { action: 'status' });
+  assert.equal(ctx.listCalls, 1, 'status action must not trigger a new scan');
+  assert.equal(status.primaryAgents.some((agent) => agent.id === 'primary-one'), true);
+
+  const models2 = await service.swarm(space, 'coordinator', { action: 'models' });
+  assert.equal(ctx.listCalls, 2, 'models action refreshes the agent cache');
+  assert.equal(models2.primaryAgents.some((agent) => agent.id === 'primary-one'), true);
 });

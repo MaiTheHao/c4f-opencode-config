@@ -7,7 +7,7 @@
 
 import { MEMBER_STATE } from '../../contract/constants.js';
 import { deliverWakeWithRetry } from '../../core/wake-dispatch.js';
-import { disposeAll } from '../../../../shared/index.js';
+import { createBoundedLru, disposeAll } from '../../../../shared/index.js';
 import { registerExperimentalHook } from '../../../../shared/experimental-capability.js';
 import * as defaultPrompts from './prompts.js';
 import { createRoleInstructions } from './instructions.js';
@@ -62,8 +62,18 @@ function isLiveMember(member) {
     && member.state !== MEMBER_STATE.KILLED;
 }
 
+function errorMessage(error) {
+  if (!error) return '';
+  if (typeof error === 'string') return error;
+  return typeof error.message === 'string' ? error.message : String(error);
+}
+
 /**
  * Register context/compaction/step/idle hooks.
+ *
+ * When `context` is provided (the shared context pipeline), the model-facing
+ * context contribution is registered as slot-20 contributor instead of a raw
+ * `ctx.session.hook('context')` registration.
  *
  * @param {Object} ctx
  * @param {Object} deps
@@ -72,23 +82,63 @@ function isLiveMember(member) {
  * @param {Object} deps.runtime
  * @param {Object} deps.prompts
  * @param {Object} [deps.instructions]
+ * @param {Object} [deps.context]
+ * @param {Function} [deps.isActiveSession]
+ * @param {Object} [deps.diagnostics]
  */
 export function registerHooks(
   ctx,
-  { boardService, wakeEngine, runtime, prompts, instructions } = {},
+  {
+    boardService,
+    wakeEngine,
+    runtime,
+    prompts,
+    instructions,
+    context: contextPipeline,
+    isActiveSession,
+    diagnostics,
+  } = {},
 ) {
-  if (!ctx?.session || typeof ctx.session.hook !== 'function') {
-    return { ready: Promise.resolve(), async dispose() {} };
+  const hasPipelineContributor = Boolean(
+    contextPipeline && typeof contextPipeline.addContributor === 'function',
+  );
+  if ((!ctx?.session || typeof ctx.session.hook !== 'function') && !hasPipelineContributor) {
+    return {
+      ready: Promise.resolve(),
+      async dispose() {},
+      clearSession() {},
+      clearAll() {},
+    };
   }
 
   const hookPrompts = prompts ?? defaultPrompts;
   const roleInstructions = instructions ?? createRoleInstructions(ctx, { prompts: hookPrompts });
-  const lastStepNotice = new Map();
+  const lastStepNotice = createBoundedLru({ max: 1000 });
+  const skipWarned = createBoundedLru({ max: 500 });
   const handles = [];
   let stepHandle;
 
+  function record(phase, code, message) {
+    try {
+      diagnostics?.record?.({ module: 'swarm', phase, code, message: errorMessage(message) });
+    } catch {
+      // Diagnostics must never affect hook execution.
+    }
+  }
+
+  function recordSkipOnce(sessionID, reason) {
+    const key = `${sessionID ?? 'unknown'}:${reason}`;
+    if (skipWarned.has(key)) return;
+    skipWarned.set(key, true);
+    record('hooks', 'head-notice-skipped', reason);
+  }
+
   function registerHook(name, callback) {
-    const handle = registerExperimentalHook(ctx, name, callback);
+    const handle = registerExperimentalHook(ctx, name, callback, {
+      onFailure: (error, { reason } = {}) => {
+        record('hooks', `hook-${reason ?? 'failed'}`, error ?? name);
+      },
+    });
     handles.push(handle);
     return handle;
   }
@@ -101,25 +151,21 @@ export function registerHooks(
     return { type: 'text', text: hookPrompts.swarmSystemPrompt({ role: roleOf(resolved) }) };
   }
 
-  function lastUserMessageContent(messages) {
-    if (!Array.isArray(messages)) return null;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const message = messages[i];
-      if (!message || message.role !== 'user') continue;
-      if (Array.isArray(message.content)) return message.content;
-      if (Array.isArray(message.parts)) return message.parts;
-      return null;
-    }
-    return null;
+  function tailUserMessageContent(messages) {
+    if (!Array.isArray(messages) || messages.length === 0) return null;
+    const last = messages[messages.length - 1];
+    if (!last || last.role !== 'user') return null;
+    return Array.isArray(last.content) ? last.content : null;
   }
 
-  registerHook('context', async (event) => {
+  const contextHandler = async (event) => {
     try {
       if (!event || typeof event !== 'object' || !Array.isArray(event.system)) return;
       const sessionID = sessionIdOf(event);
-      const resolved = boardService.resolveSession(sessionID);
+      if (typeof isActiveSession === 'function' && !isActiveSession(sessionID)) return;
+      const resolved = boardService?.resolveSession?.(sessionID);
       if (!resolved || !isLiveMember(resolved.member)) return;
-      if (!boardService.isSpaceOpen(resolved.space)) return;
+      if (!boardService?.isSpaceOpen?.(resolved.space)) return;
 
       const nativeInstructions = roleInstructions.available === true;
       let instructionApplied = false;
@@ -131,9 +177,9 @@ export function registerHooks(
       }
 
       // experimental.step delivers head notices only after it has actually
-      // been observed running for this exact session. A resolved registration
-      // is merely pending; until liveness is observed the context fallback
-      // stays active.
+      // been observed running for this exact session. Until liveness is
+      // observed the context fallback stays active, but only via a safe tail
+      // user message (never by mutating event.system).
       if (
         typeof sessionID === 'string'
         && sessionID.length > 0
@@ -142,77 +188,90 @@ export function registerHooks(
         return;
       }
 
-      const unread = wakeEngine.unreadHead(sessionID);
-      if (!unread) {
-        lastStepNotice.delete(sessionID);
-        return;
-      }
-      const notice = hookPrompts.formatHeadNotice({
-        headSeq: unread.headSeq,
-        seenSeq: unread.seenSeq,
-      });
-      const content = lastUserMessageContent(event.messages);
-      if (content) {
-        // Append to the last user message rather than the system prompt so the
-        // system prefix stays stable across turns. The SDK request TextPart has
-        // no `synthetic` field, so the notice is appended as plain text.
-        content.push({ type: 'text', text: notice });
-      } else {
-        // Legacy fallback when the host lacks experimental.step.
-        event.system.push({ type: 'text', text: notice });
-      }
-      lastStepNotice.set(sessionID, `${unread.headSeq}:${unread.seenSeq}`);
-    } catch {
-      // Hook errors must never break model requests.
-    }
-  });
-
-  registerHook('compaction', (event) => {
-    try {
-      if (!event || typeof event !== 'object' || !Array.isArray(event.system)) return;
-      const sessionID = sessionIdOf(event);
-      const resolved = boardService.resolveSession(sessionID);
-      if (!resolved || !isLiveMember(resolved.member)) return;
-      if (!boardService.isSpaceOpen(resolved.space)) return;
-
-      event.system.push({ type: 'text', text: hookPrompts.SWARM_COMPACTION_PROMPT });
-    } catch {
-      // Hook errors must never break compaction requests.
-    }
-  });
-
-  stepHandle = registerHook('experimental.step', (event) => {
-    try {
-      if (!event || typeof event !== 'object' || !Array.isArray(event.messages)) return;
-      const sessionID = sessionIdOf(event);
-      if (!sessionID) return;
-      // Keep per-session liveness in sync even when the event exposes the id
-      // outside event.sessionID (the helper already observes standard shapes).
-      try {
-        stepHandle?.liveness?.observe?.(sessionID);
-      } catch {
-        // Observation must never affect hook execution.
-      }
-      const resolved = boardService.resolveSession(sessionID);
-      if (!resolved || !isLiveMember(resolved.member)) return;
-      if (!boardService.isSpaceOpen(resolved.space)) return;
-
-      if (roleInstructions.available === true) {
-        try {
-          const pending = roleInstructions.putRole(sessionID, roleOf(resolved));
-          if (pending && typeof pending.catch === 'function') pending.catch(() => {});
-        } catch {
-          // Instruction sync must never break step execution.
-        }
-      }
-
-      const unread = wakeEngine.unreadHead(sessionID);
+      const unread = wakeEngine?.unreadHead?.(sessionID);
       if (!unread) {
         lastStepNotice.delete(sessionID);
         return;
       }
       const marker = `${unread.headSeq}:${unread.seenSeq}`;
       if (lastStepNotice.get(sessionID) === marker) return;
+      const notice = hookPrompts.formatHeadNotice({
+        headSeq: unread.headSeq,
+        seenSeq: unread.seenSeq,
+      });
+      const content = tailUserMessageContent(event.messages);
+      if (!content) {
+        recordSkipOnce(sessionID, 'tail is not a user message with array content');
+        return;
+      }
+      const already = content.some((part) => (
+        part && typeof part === 'object' && typeof part.text === 'string'
+        && part.text.includes(notice)
+      ));
+      if (!already) {
+        // Append to the final user message content so the system prefix stays
+        // stable across turns and earlier history is never mutated.
+        content.push({ type: 'text', text: notice });
+      }
+      lastStepNotice.set(sessionID, marker);
+    } catch (error) {
+      record('context', 'context-hook-failed', error);
+    }
+  };
+
+  if (hasPipelineContributor) {
+    handles.push(contextPipeline.addContributor({
+      id: 'swarm',
+      slot: 20,
+      onContext: contextHandler,
+    }));
+  } else {
+    registerHook('context', contextHandler);
+  }
+
+  registerHook('compaction', (event) => {
+    try {
+      if (!event || typeof event !== 'object' || !Array.isArray(event.system)) return;
+      const sessionID = sessionIdOf(event);
+      if (typeof isActiveSession === 'function' && !isActiveSession(sessionID)) return;
+      const resolved = boardService?.resolveSession?.(sessionID);
+      if (!resolved || !isLiveMember(resolved.member)) return;
+      if (!boardService?.isSpaceOpen?.(resolved.space)) return;
+
+      event.system.push({ type: 'text', text: hookPrompts.SWARM_COMPACTION_PROMPT });
+    } catch (error) {
+      record('compaction', 'compaction-hook-failed', error);
+    }
+  });
+
+  stepHandle = registerHook('experimental.step', (event) => {
+    if (!event || typeof event !== 'object' || !Array.isArray(event.messages)) return false;
+    try {
+      const sessionID = sessionIdOf(event);
+      if (!sessionID) return false;
+      if (typeof isActiveSession === 'function' && !isActiveSession(sessionID)) return false;
+      const resolved = boardService?.resolveSession?.(sessionID);
+      if (!resolved || !isLiveMember(resolved.member)) return false;
+      if (!boardService?.isSpaceOpen?.(resolved.space)) return false;
+
+      if (roleInstructions.available === true) {
+        try {
+          const pending = roleInstructions.putRole(sessionID, roleOf(resolved));
+          if (pending && typeof pending.catch === 'function') {
+            pending.catch((error) => record('step', 'role-instruction-failed', error));
+          }
+        } catch (error) {
+          record('step', 'role-instruction-failed', error);
+        }
+      }
+
+      const unread = wakeEngine?.unreadHead?.(sessionID);
+      if (!unread) {
+        lastStepNotice.delete(sessionID);
+        return true;
+      }
+      const marker = `${unread.headSeq}:${unread.seenSeq}`;
+      if (lastStepNotice.get(sessionID) === marker) return true;
       const notice = hookPrompts.formatHeadNotice({
         headSeq: unread.headSeq,
         seenSeq: unread.seenSeq,
@@ -227,26 +286,26 @@ export function registerHooks(
         },
       });
       lastStepNotice.set(sessionID, marker);
-    } catch {
-      // Step hook errors must never break model requests.
+      return true;
+    } catch (error) {
+      record('step', 'step-hook-failed', error);
+      return false;
     }
   });
 
   // Idle parking is the existing host wake lifecycle (parkOnStop plus
   // deliverWakeWithRetry); no separate fallback mechanism is invented here.
-  // The helper records liveness/capability and swallows callback errors, so a
-  // host that silently never invokes experimental.idle does not break parking
-  // for hosts that do (those hosts call the callback directly).
   registerHook('experimental.idle', async (event) => {
     try {
-      if (!event || typeof event !== 'object') return;
+      if (!event || typeof event !== 'object') return false;
       const sessionID = sessionIdOf(event);
-      if (!sessionID) return;
-      const resolved = boardService.resolveSession(sessionID);
-      if (!resolved || !resolved.member) return;
-      if (!isLiveMember(resolved.member)) return;
-      if (resolved.member.addedBy === null) return;
-      if (!boardService.isSpaceOpen(resolved.space)) return;
+      if (!sessionID) return false;
+      if (typeof isActiveSession === 'function' && !isActiveSession(sessionID)) return false;
+      const resolved = boardService?.resolveSession?.(sessionID);
+      if (!resolved || !resolved.member) return false;
+      if (!isLiveMember(resolved.member)) return false;
+      if (resolved.member.addedBy === null) return false;
+      if (!boardService?.isSpaceOpen?.(resolved.space)) return false;
 
       // Defer parking while this idle session still owns active background
       // work; the host wakes it again when that work settles.
@@ -254,40 +313,62 @@ export function registerHooks(
       if (background.some((item) => (
         item && typeof item === 'object' && item.sessionID === sessionID
       ))) {
-        return;
+        return true;
       }
 
       const space = resolved.space;
       const name = resolved.member.name;
       let result;
       try {
-        result = wakeEngine.parkOnStop(space, name);
-      } catch {
-        return;
+        result = wakeEngine?.parkOnStop?.(space, name);
+      } catch (error) {
+        record('idle', 'park-failed', error);
+        return false;
       }
-      if (!result || result.parked) return;
+      if (!result || result.parked) return true;
 
       const target = result.target;
-      if (!target) return;
+      if (!target) return true;
       const fallback = result.fallback;
 
       await deliverWakeWithRetry({
-        wakeMember: (t) => runtime.wakeMember(t),
-        recoverWakeFailure: (sp, memberName, opts) => boardService.recoverWakeFailure(sp, memberName, opts),
+        wakeMember: (t) => runtime?.wakeMember?.(t),
+        recoverWakeFailure: (sp, memberName, opts) => boardService.recoverWakeFailure?.(sp, memberName, opts),
         space,
         name,
         target,
         seq: target.seq,
         fallback,
       });
-    } catch {
+      return true;
+    } catch (error) {
       // Idle hook errors are swallowed; never break the host.
+      record('idle', 'idle-hook-failed', error);
+      return false;
     }
   });
 
+  function clearSession(sessionID) {
+    if (typeof sessionID !== 'string' || sessionID.length === 0) return;
+    lastStepNotice.delete(sessionID);
+    for (const key of skipWarned.keys()) {
+      if (key.startsWith(`${sessionID}:`)) skipWarned.delete(key);
+    }
+    if (typeof roleInstructions?.clear === 'function') roleInstructions.clear(sessionID);
+  }
+
+  function clearAll() {
+    lastStepNotice.clear();
+    skipWarned.clear();
+    if (typeof roleInstructions?.clearAll === 'function') roleInstructions.clearAll();
+  }
+
   return {
     ready: Promise.allSettled(handles.map((handle) => Promise.resolve(handle.settled))),
+    clearSession,
+    clearAll,
     async dispose() {
+      clearAll();
       await disposeAll(handles);
     },
   };
@@ -301,13 +382,23 @@ export function registerHooks(
  * @param {Object} ctx
  * @param {Object} deps
  * @param {Object} deps.boardService
+ * @param {Function} [deps.isActiveSession]
+ * @param {Object} [deps.diagnostics]
  * @returns {() => Promise<void>}
  */
-export function registerEventRecovery(ctx, { boardService } = {}) {
+export function registerEventRecovery(ctx, { boardService, isActiveSession, diagnostics } = {}) {
   let stopped = false;
   let iterator = null;
   let pendingTimer = null;
   let cancelWait = null;
+
+  function record(phase, code, message) {
+    try {
+      diagnostics?.record?.({ module: 'swarm', phase, code, message: errorMessage(message) });
+    } catch {
+      // Diagnostics must never affect recovery.
+    }
+  }
 
   function wait(ms) {
     return new Promise((resolve) => {
@@ -330,6 +421,7 @@ export function registerEventRecovery(ctx, { boardService } = {}) {
         if (resolveWait) resolveWait();
         else resolve();
       }, ms);
+      if (pendingTimer && typeof pendingTimer.unref === 'function') pendingTimer.unref();
     });
   }
 
@@ -337,8 +429,8 @@ export function registerEventRecovery(ctx, { boardService } = {}) {
     if (!active) return;
     try {
       if (typeof active.return === 'function') await active.return();
-    } catch {
-      // Cleanup is best effort and never throws.
+    } catch (error) {
+      record('event-recovery', 'iterator-close-failed', error);
     }
   }
 
@@ -347,10 +439,11 @@ export function registerEventRecovery(ctx, { boardService } = {}) {
     try {
       const sessionID = sessionIdOf(event);
       if (!sessionID) return;
+      if (typeof isActiveSession === 'function' && !isActiveSession(sessionID)) return;
       const reason = eventReasonOf(event);
-      await boardService.markSessionStopped(sessionID, reason);
-    } catch {
-      // Swallow per-event errors; one bad event must not stop recovery.
+      await boardService?.markSessionStopped?.(sessionID, reason);
+    } catch (error) {
+      record('event-recovery', 'process-event-failed', error);
     }
   }
 
@@ -360,8 +453,9 @@ export function registerEventRecovery(ctx, { boardService } = {}) {
       let source;
       try {
         source = await ctx.event.subscribe({ types: [...RECOVERY_EVENT_TYPES] });
-      } catch {
+      } catch (error) {
         if (stopped) break;
+        record('event-recovery', 'subscribe-failed', error);
         await wait(delay);
         delay = Math.min(delay * 2, 5000);
         continue;
@@ -369,8 +463,8 @@ export function registerEventRecovery(ctx, { boardService } = {}) {
       if (stopped) {
         try {
           if (source && typeof source.return === 'function') await source.return();
-        } catch {
-          // best effort cleanup
+        } catch (error) {
+          record('event-recovery', 'iterator-close-failed', error);
         }
         break;
       }
@@ -398,7 +492,8 @@ export function registerEventRecovery(ctx, { boardService } = {}) {
           let step;
           try {
             step = await active.next();
-          } catch {
+          } catch (error) {
+            record('event-recovery', 'iterator-next-failed', error);
             break;
           }
           if (!step || step.done) break;
@@ -407,8 +502,8 @@ export function registerEventRecovery(ctx, { boardService } = {}) {
           processedAny = true;
         }
         if (processedAny) delay = 50;
-      } catch {
-        // Best effort; reconnect after the current subscription fails.
+      } catch (error) {
+        record('event-recovery', 'consume-failed', error);
       } finally {
         if (iterator === active) {
           iterator = null;
@@ -427,7 +522,7 @@ export function registerEventRecovery(ctx, { boardService } = {}) {
 
   const consuming = consume();
   if (consuming && typeof consuming.catch === 'function') {
-    consuming.catch(() => {});
+    consuming.catch((error) => record('event-recovery', 'recovery-loop-failed', error));
   }
 
   return async () => {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, writeFile, access } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile, readFile, chmod, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -358,4 +358,64 @@ test('killMissingWorkspacePeerUnblocksClose', async (t) => {
   assert.equal(await branchExists(repo, `swarm/${space}/peer1`), false);
   const closed = await service.closeSpace(space, 'coordinator');
   assert.equal(closed.state, 'closed');
+});
+
+test('sleeping fake git is killed on per-call timeout and fails fast', async (t) => {
+  const repo = await initRepo(t);
+  const shimDir = await makeWorkspaceRoot(t);
+  const pidFile = join(shimDir, 'git.pid');
+  const shim = join(shimDir, 'git');
+  await writeFile(
+    shim,
+    `#!/bin/sh\necho $$ > "${pidFile}"\nsleep 10\n`,
+    { mode: 0o755 },
+  );
+  await chmod(shim, 0o755);
+  const originalPath = process.env.PATH ?? '';
+  const originalPidFile = process.env.FAKE_GIT_PID_FILE;
+  process.env.PATH = `${shimDir}:${originalPath}`;
+  process.env.FAKE_GIT_PID_FILE = pidFile;
+  t.after(() => {
+    process.env.PATH = originalPath;
+    if (originalPidFile === undefined) delete process.env.FAKE_GIT_PID_FILE;
+    else process.env.FAKE_GIT_PID_FILE = originalPidFile;
+  });
+
+  const startedResolve = Date.now();
+  const resolved = await resolveSharedRoot(repo, { timeoutMs: 150 });
+  const resolveElapsed = Date.now() - startedResolve;
+  assert.equal(resolve(resolved), resolve(repo), 'timeout falls back to rootDir');
+  assert.ok(resolveElapsed >= 100, `resolve timeout too early: ${resolveElapsed}ms`);
+  assert.ok(resolveElapsed < 2000, `resolve timeout too slow: ${resolveElapsed}ms`);
+
+  let pid;
+  for (let i = 0; i < 20 && !pid; i += 1) {
+    try {
+      pid = Number((await readFile(pidFile, 'utf8')).trim());
+    } catch {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+  assert.ok(Number.isInteger(pid) && pid > 0, 'fake git pid recorded');
+  // The process group was SIGKILLed; wait briefly for reaping.
+  let alive = true;
+  for (let i = 0; i < 30 && alive; i += 1) {
+    try {
+      process.kill(pid, 0);
+      await new Promise((r) => setTimeout(r, 10));
+    } catch {
+      alive = false;
+    }
+  }
+  assert.equal(alive, false, 'sleeping fake git process was killed');
+
+  const workspaceRoot = await makeWorkspaceRoot(t);
+  const manager = createWorkspaceManager({ rootDir: repo, workspaceRoot, timeoutMs: 120 });
+  const startedPrepare = Date.now();
+  await assert.rejects(
+    () => manager.prepare({ space: 'sw-timeout', mode: 'share', name: 'peer', rootDir: repo }),
+    (err) => err.code === 'DELIVERY_FAILED' && /timed out/i.test(err.message),
+  );
+  const prepareElapsed = Date.now() - startedPrepare;
+  assert.ok(prepareElapsed < 2000, `prepare timeout too slow: ${prepareElapsed}ms`);
 });

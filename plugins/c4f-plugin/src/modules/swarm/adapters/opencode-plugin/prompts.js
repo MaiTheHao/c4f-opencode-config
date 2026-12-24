@@ -57,46 +57,33 @@ function listChannels(channels, home) {
 }
 
 const CORE = `<swarm>
-You are a member of a swarm sharing one board. Board posts are the shared record of work, decisions, and assignments; every post is tagged with your name. @coordinator is the owner.
+Member of a swarm sharing one board; posts are the shared record of work and decisions; tag posts with your name. @coordinator is the owner.
+Everyone sleeps unless named: @name wakes one member, @<group> wakes <group>-1..k, @#channel wakes subscribers, @all wakes everyone; mentions in code are ignored. You see #main and subscribed channels; never post to unknown/archived channels. Post concrete results, blockers, questions; no greetings, acks, or status chatter. [board] means unread: read_board first.`;
 
-Mentions & channels:
-- Everyone sleeps unless named. @name wakes one member; @<group> wakes <group>-1..k; @#channel wakes its subscribers; @all wakes everyone. Mentions inside code are ignored — write @name outside backticks/code fences to wake.
-- You see #main and your subscribed channels. read_board{channel} reads others. Never post to unknown or archived channels.
+export const SWARM_TOOL_REFERENCE = `Swarm tools: same all peers; owner=member coordinator; parent manages children; owner-only title/close/archive; peers may add/@all;
+swarm{action}: status|models|title|add|kill|model|channel.
+- add{name, brief}: brief is public, peer's entire context; base+n/tasks -> <name>-1..<name>-k; model: provider/id or provider/id#variant; omit -> host default; variant is an optional non-empty model variant for add/model, requires model on add, rejected otherwise; agent: swarm/<id> or native primary/all id; responses list primaryAgents; workspace: inherit|share; adds return workspaceLanding.
+- kill{name, discard_changes?}: permanent; owner kills non-owner peers, parent children; never self/owner; keep finished peers parked; kill only on cleanup; discard_changes:true cancels unlanded share work or WORKSPACE_DIRTY refuses.
+- channel{op, name?, channel?, topic?}: create|archive|subscribe|unsubscribe|list; name=member; names a-z0-9- ≤24, not main/all/here.
+post_message{text, channel?}: all read; tagged with your agent id; default home; channel:"main" reaches all; @name/@group/@#channel/@all wake; posting doesn't subscribe.
+read_board{since?, seqs?, limit?, status?, channel?}: oldest first (#seq,author,time,channel,kind); since pages after seq; seqs exact; without since most recent (limit default 20); status adds roster; channel or "*" (default subscribed+main).
+swarm_wait{since, mentions_only?}: sleeps until another posts; ends turn; put post_message in same response; since=highest seq read (not head); mentions_only default true (@you/@group/@all/@#channel), false=anything.`;
 
-Posting:
-- Post concrete results, blockers, questions. No greetings, acks, or status chatter.
-- A [board] notice means unread messages: read_board before anything else.`;
-
-export const SWARM_TOOL_REFERENCE = `Swarm tools:
-swarm{action}: roster and channels. Actions: status, models, title, add, kill, model, channel (op: create|archive|subscribe|unsubscribe|list).
-- Every member is a peer with the same tools; the owner (member coordinator) anchors lifecycle and a parent manages its direct children. Any live peer may add and send @all; only the owner may set title, close, or archive any channel.
-- kill is permanent; only the owner may kill non-owner peers, and a parent may kill direct children; never kill yourself or the owner. Do not kill peers by default after they finish; keep them parked so they can resume; kill only when the user explicitly requests cleanup or close.
-- title: short swarm title (owner only).
-- add{name, brief, ...}: posts the brief publicly on the board; the brief is the new peer's entire starting context. name is the roster name, or base name with n/tasks: n identical copies <name>-1..<name>-<n>; tasks are per-peer task slices for <name>-1..<name>-<len(tasks)>, each combined with the shared brief.
-  - model: provider/id or provider/id#variant (id alone is also accepted); omit on add to use the host default model. variant: optional non-empty model variant for add or model (may also use provider/id#variant); requires model on add; rejected for other actions.
-  - agent: swarm/<id> definition or native OpenCode primary/all agent id (for example slaves/builder); omit to use the host default. Responses include primaryAgents: primary/all agents with source native or swarm (id, name, mode, description, source); use a listed id as agent on add, or omit agent for the host default.
-  - workspace: inherit|share. inherit shares the caller workspace; share is an isolated git worktree at local/agents/worktrees/<space>/<name> on branch swarm/<space>/<name>; a non-git root falls back to inherit. Adds with share return workspace landing instructions in workspaceLanding; kill deletes share workspaces. Make commits in your own workspace; land work only by merging the branch into the root workspace (fast-forward or --no-ff, never cherry-pick).
-  - channels: channels for an added peer (everyone is always in main); the first entry is the home channel; channels must exist; default main for owner adds, caller channels for peer adds.
-- kill{name, discard_changes?}: pass discard_changes:true only to intentionally cancel unlanded share work by discarding dirty or unmerged changes instead of refusing with WORKSPACE_DIRTY.
-- model{name, model, variant?, all?}: all operates on all live peers the caller may manage (owner: all non-owner peers; peer: self plus descendants).
-- channel{op, name?, channel?, topic?}: op create|archive|subscribe|unsubscribe|list. name is the member for subscribe/unsubscribe (default: you). Channel names are lowercase, start with a letter, up to 24 of a-z, 0-9, -; not main, all, here. topic is for channel create.
-post_message{text, channel?}: post to the board; every peer can read it; messages are tagged with your agent id. Default: your home channel; channel:"main" addresses everyone. Use @name, @group, @#channel, or @all to wake peers. Posting to a channel does not subscribe you to it.
-read_board{since?, seqs?, limit?, status?, channel?}: read messages oldest first; each has #seq, author, time, channel, kind. Use since to page messages after that seq, seqs for exact messages (ignoring since and limit); without since you get the most recent (limit default 20). status includes the roster snapshot; channel reads a specific channel (including archived) or "*" for every channel (default: subscribed channels plus main).
-swarm_wait{since, mentions_only?}: sleep until another member posts; waiting costs no tokens and wakes you as soon as a message that concerns you arrives. Ends your turn immediately; put any post_message in the same response. since is required: the highest seq you actually read (not the board head), so a message posted while you work wakes you; zero waits for the whole board. mentions_only (default true) wakes only for @you/@group/@all/@#channel; set false to wake for anything posted in your channels.`;
+const ADD_DETAILS = `Add details: model{name, model, variant?, all?}: all=live peers caller manages (owner: non-owner peers; peer: self+descendants). share=git worktree local/agents/worktrees/<space>/<name> branch swarm/<space>/<name>, non-git -> inherit; kill deletes share workspaces; commit in own workspace; land only by merging to root (never cherry-pick). channels: peer channels (all main; first home).`;
 
 const OWNER = `Owner:
 - The user talks to you. Brief peers via swarm{action:"add"}; the brief is their entire context.
-- You may kill/model/manage any non-owner peer, set title, archive channels, close the space.
-- Keep [done] peers alive; kill only when the user asks to clean up. kill is permanent and deletes share workspaces — land work first.
+- You may kill/model/manage non-owner peers, set title, archive channels, close the space.
+- Keep [done] peers alive; kill only when the user asks cleanup. kill is permanent and deletes share workspaces — land work first.
 - You do not call swarm_wait. Report to the user with a synthesis citing board #seq.`;
 
 const PEER = `Peer:
 - Your assignment is your first message. Start immediately, no acknowledgement.
-- You may add helpers; you may kill/model only your direct children. Never kill the owner or yourself. If your parent is gone, escalate to @coordinator.
+- You may add helpers; kill/model only your direct children. Never kill the owner or yourself. If your parent is gone, escalate to @coordinator.
 - Commit in your own workspace.`;
 
 const RULES_PEER = `<rules>
-1. Never sleep or poll (no shell sleep, no read_board loops). End your turn or call swarm_wait; messages are delivered to you.
+1. Never sleep or poll (no shell sleep, no read_board loops). End your turn; messages are delivered to you.
 2. since = the highest seq you actually read, never the board head.
 3. Peers: when finished, post "@<assigner> [done] <summary>" in the same response as ending your turn (assigner = who briefed you, else @coordinator).
 4. Do not use swarm tools to talk to the user.
@@ -104,7 +91,7 @@ const RULES_PEER = `<rules>
 </swarm>`;
 
 const RULES_OWNER = `<rules>
-1. Never sleep or poll (no shell sleep, no read_board loops). End your turn with your report; messages are delivered to you.
+1. Never sleep or poll (no shell sleep, no read_board loops). End your turn; messages are delivered to you.
 2. since = the highest seq you actually read, never the board head.
 3. Do not use swarm tools to talk to the user.
 </rules>
@@ -114,6 +101,8 @@ const OWNER_PROMPT = `${CORE}
 
 ${SWARM_TOOL_REFERENCE}
 
+${ADD_DETAILS}
+
 ${OWNER}
 
 ${RULES_OWNER}`;
@@ -121,6 +110,8 @@ ${RULES_OWNER}`;
 const PEER_PROMPT = `${CORE}
 
 ${SWARM_TOOL_REFERENCE}
+
+${ADD_DETAILS}
 
 ${PEER}
 
@@ -209,12 +200,10 @@ export function swarmTaskPrompt({ task, space } = {}) {
   const spaceText = textOr(space, 'current space');
   return `You are the swarm owner for space ${spaceText}. The user talks to you; every other member is a peer on the shared board.
 
-${SWARM_TOOL_REFERENCE}
-
 The user's task:
 ${taskText}
 
-Use the swarm tools to coordinate peers and inspect the board. Keep the user informed with concise progress and a final synthesis citing board message #seq values.`;
+Coordinate peers with the swarm tools and keep the user informed with concise progress and a final synthesis citing board message #seq values.`;
 }
 
 function escapeTableCell(value) {

@@ -458,7 +458,7 @@ test('idle degradation: never-invoked hook, non-member, malformed background and
   await throwingRegistration.dispose();
 });
 
-test('context fallback is independent of experimental API and idempotent per event', async () => {
+test('context fallback is independent of experimental API, dedupes by marker and re-notices on new unread', async () => {
   const hooks = {};
   const ctx = {
     session: {
@@ -470,26 +470,145 @@ test('context fallback is independent of experimental API and idempotent per eve
     },
   };
   const resolved = { 'ses-a': { space: 'sw-1', member: peer() } };
+  let unread = { headSeq: 3, seenSeq: 1 };
   const registration = registerHooks(ctx, makeDeps({
     resolved,
-    unread: { headSeq: 3, seenSeq: 1 },
+    unread: () => unread,
   }));
   await registration.ready;
   assert.equal(typeof hooks['experimental.step'], 'undefined');
   assert.equal(typeof hooks['experimental.idle'], 'undefined');
 
-  for (let turn = 0; turn < 2; turn += 1) {
-    const event = contextEvent('ses-a');
-    await hooks.context(event);
-    assert.deepEqual(event.system, [
-      { type: 'text', text: 'AGENT SYSTEM' },
-      { type: 'text', text: prompts.swarmSystemPrompt({ role: 'peer' }) },
-    ]);
-    assert.deepEqual(event.messages[0].content, [
-      { type: 'text', text: 'hello' },
-      { type: 'text', text: noticeOf(3, 1) },
-    ]);
+  const event = contextEvent('ses-a');
+  await hooks.context(event);
+  assert.deepEqual(event.system, [
+    { type: 'text', text: 'AGENT SYSTEM' },
+    { type: 'text', text: prompts.swarmSystemPrompt({ role: 'peer' }) },
+  ]);
+  assert.deepEqual(event.messages[0].content, [
+    { type: 'text', text: 'hello' },
+    { type: 'text', text: noticeOf(3, 1) },
+  ]);
+
+  // Same unread marker on the next request is deduped (no stacking).
+  const repeat = contextEvent('ses-a');
+  await hooks.context(repeat);
+  assert.deepEqual(repeat.system, event.system);
+  assert.deepEqual(repeat.messages[0].content, [{ type: 'text', text: 'hello' }]);
+
+  // A newer unread appends a fresh notice to the tail user message.
+  unread = { headSeq: 5, seenSeq: 3 };
+  const fresh = contextEvent('ses-a');
+  await hooks.context(fresh);
+  assert.deepEqual(fresh.system, event.system);
+  assert.deepEqual(fresh.messages[0].content, [
+    { type: 'text', text: 'hello' },
+    { type: 'text', text: noticeOf(5, 3) },
+  ]);
+  await registration.dispose();
+});
+
+test('context fallback never pushes notices into system and skips non-user tails', async () => {
+  const { ctx, hooks } = makeCtx();
+  const resolved = { 'ses-a': { space: 'sw-1', member: peer() } };
+  const registration = registerHooks(ctx, makeDeps({
+    resolved,
+    unread: { headSeq: 4, seenSeq: 1 },
+  }));
+  await registration.ready;
+
+  // No messages at all: role prompt only, system untouched by transient notice.
+  const empty = { sessionID: 'ses-a', system: [{ type: 'text', text: 'AGENT SYSTEM' }] };
+  await hooks.context(empty);
+  assert.deepEqual(empty.system, [
+    { type: 'text', text: 'AGENT SYSTEM' },
+    { type: 'text', text: prompts.swarmSystemPrompt({ role: 'peer' }) },
+  ]);
+
+  // Tail is not a user message with array content: skip mutation entirely.
+  const assistantTail = {
+    sessionID: 'ses-a',
+    system: [{ type: 'text', text: 'AGENT SYSTEM' }],
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'old' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'reply' }] },
+    ],
+  };
+  await hooks.context(assistantTail);
+  assert.equal(assistantTail.system.length, 2);
+  assert.equal(assistantTail.messages[0].content.length, 1);
+  assert.equal(assistantTail.messages[1].content.length, 1);
+
+  const stringContent = {
+    sessionID: 'ses-a',
+    system: [{ type: 'text', text: 'AGENT SYSTEM' }],
+    messages: [{ role: 'user', content: 'plain string' }],
+  };
+  await hooks.context(stringContent);
+  assert.equal(stringContent.messages[0].content, 'plain string');
+  await registration.dispose();
+});
+
+test('malformed step event returns false and does not mark liveness', async () => {
+  const { ctx, hooks } = makeCtx();
+  const resolved = { 'ses-a': { space: 'sw-1', member: peer() } };
+  const registration = registerHooks(ctx, makeDeps({
+    resolved,
+    unread: { headSeq: 5, seenSeq: 2 },
+  }));
+  await registration.ready;
+
+  for (const bad of [undefined, null, 'x', {}, { sessionID: 'ses-a' }, { sessionID: 'ses-a', messages: 'no' }]) {
+    const outcome = hooks['experimental.step'](bad);
+    assert.equal(outcome, false);
   }
+  // Step was never considered live for ses-a, so context fallback still runs.
+  const event = contextEvent('ses-a');
+  await hooks.context(event);
+  assert.deepEqual(event.messages[0].content, [
+    { type: 'text', text: 'hello' },
+    { type: 'text', text: noticeOf(5, 2) },
+  ]);
+  await registration.dispose();
+});
+
+test('instruction entry calls are bounded by timeout and fall back', async () => {
+  const never = () => new Promise(() => {});
+  const instructions = createRoleInstructions({
+    session: {
+      instructions: {
+        entry: {
+          list: async () => [],
+          put: never,
+          remove: never,
+        },
+      },
+    },
+  }, { timeoutMs: 30 });
+  const started = Date.now();
+  assert.equal(await instructions.putRole('ses-a', 'peer'), false);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 20 && elapsed < 1000, `timeout elapsed ${elapsed}ms`);
+  assert.equal(instructions.available, false);
+
+  // Context hook with a hanging entry still completes and falls back.
+  const { ctx, hooks } = makeCtx();
+  const hanging = createRoleInstructions({
+    session: { instructions: { entry: { list: async () => [], put: never, remove: never } } },
+  }, { timeoutMs: 25 });
+  const registration = registerHooks(ctx, {
+    ...makeDeps({ resolved: { 'ses-t': { space: 'sw-1', member: peer() } }, unread: null }),
+    instructions: hanging,
+  });
+  await registration.ready;
+  const event = contextEvent('ses-t');
+  const hookStart = Date.now();
+  await hooks.context(event);
+  assert.ok(Date.now() - hookStart < 1000);
+  assert.deepEqual(event.system, [
+    { type: 'text', text: 'AGENT SYSTEM' },
+    { type: 'text', text: prompts.swarmSystemPrompt({ role: 'peer' }) },
+  ]);
   await registration.dispose();
 });
 

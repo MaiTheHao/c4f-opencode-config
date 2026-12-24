@@ -23,6 +23,8 @@ import {
 import { buildStatusSnapshot } from './board-status.js';
 import { dispatchWakes } from './wake-dispatch.js';
 
+const MENTION_SCAN_LIMIT = 100;
+
 export function createMessageActions({
   backend,
   wakeEngine,
@@ -31,6 +33,7 @@ export function createMessageActions({
   limits: effectiveLimits,
   now,
   enqueue,
+  enqueueDispatch,
   recoverWakeFailure,
 }) {
   async function postMessage(space, caller, input) {
@@ -75,16 +78,29 @@ export function createMessageActions({
     const { message, targets, warnings } = committed;
     let woken = [];
     let deliveryWarnings = [];
+    const schedule = typeof enqueueDispatch === 'function' ? enqueueDispatch : enqueue;
     try {
-      const summary = await dispatchWakes({
-        space,
-        message,
-        targets,
-        wakeMember: (target) => peerRuntime.wakeMember(target),
-        recoverWakeFailure,
+      const summary = await schedule(space, async () => {
+        try {
+          return await dispatchWakes({
+            space,
+            message,
+            targets,
+            wakeMember: (target) => peerRuntime.wakeMember(target),
+            recoverWakeFailure,
+          });
+        } catch (err) {
+          return {
+            woken: [],
+            deliveryWarnings: (targets ?? []).map((target) => ({
+              name: target.name,
+              reason: errorReason(err),
+            })),
+          };
+        }
       });
-      woken = summary.woken;
-      deliveryWarnings = summary.deliveryWarnings;
+      woken = summary.woken ?? [];
+      deliveryWarnings = summary.deliveryWarnings ?? [];
     } catch (err) {
       deliveryWarnings = (targets ?? []).map((target) => ({
         name: target.name,
@@ -157,7 +173,21 @@ export function createMessageActions({
         messages.sort((a, b) => Number(a.seq) - Number(b.seq));
       }
 
-      const truncatedResult = truncateMessages(messages, maxBytes);
+      const previewCharsRaw = Number(effectiveLimits.readBoardMessageTextChars);
+      const previewChars = Number.isFinite(previewCharsRaw) && previewCharsRaw > 0
+        ? Math.floor(previewCharsRaw)
+        : LIMITS.readBoardMessageTextChars;
+      const previewMessages = messages.map((message) => {
+        if (!message || typeof message.text !== 'string' || message.text.length <= previewChars) {
+          return message;
+        }
+        return {
+          ...message,
+          text: `${message.text.slice(0, previewChars)}…`,
+          textTruncated: true,
+        };
+      });
+      const truncatedResult = truncateMessages(previewMessages, maxBytes);
       const kept = truncatedResult.messages;
       const byteTruncated = truncatedResult.truncated;
 
@@ -252,6 +282,7 @@ export function createMessageActions({
           try {
             const after = logStore.readFiltered({
               since: response.nextSince,
+              limit: MENTION_SCAN_LIMIT,
               channels,
               channelMinSeq,
             });

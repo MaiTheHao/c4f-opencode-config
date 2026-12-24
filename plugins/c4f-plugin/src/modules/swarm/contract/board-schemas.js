@@ -6,13 +6,15 @@ export const LIMITS = Object.freeze({
   maxSpaceBytes: 268435456,
   maxAddBatch: 16,
   defaultReadLimit: 20,
-  readBoardMaxBytes: 524288,
+  readBoardMaxBytes: 65536,
+  readBoardMessageTextChars: 2000,
   maxTextChars: 65536,
   maxTitleChars: 200,
   maxDescriptionChars: 512,
   maxLivePeers: 0,
   rateLimitMax: 10,
   rateLimitWindowMs: 60000,
+  sqliteBusyTimeoutMs: 1000,
 });
 
 const READ_BOARD_MAX_LIMIT = 500;

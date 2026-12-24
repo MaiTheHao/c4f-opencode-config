@@ -2,21 +2,86 @@ import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs/promises';
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { BusError } from '../../contract/domain-errors.js';
 import { WORKSPACE_MODE, WORKSPACE_MODES } from '../../contract/constants.js';
 import { validateSpaceId, validateMemberName } from '../../contract/board-schemas.js';
 
-const execFileAsync = promisify(execFile);
 const MAX_BUFFER = 10 * 1024 * 1024;
+export const DEFAULT_GIT_TIMEOUT_MS = 5000;
 
-async function tryGit(args, cwd) {
+function killProcessTree(child) {
+  if (!child || typeof child.pid !== 'number') return;
   try {
-    const { stdout, stderr } = await execFileAsync('git', args, {
-      cwd,
-      encoding: 'utf8',
-      maxBuffer: MAX_BUFFER,
-    });
+    if (process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
+    else child.kill('SIGKILL');
+  } catch {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // Process already gone.
+    }
+  }
+}
+
+function execGit(args, { cwd, maxBuffer }, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let child;
+    let settled = false;
+    let timer = null;
+    const finish = (err, stdout, stderr) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (err) {
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+        return;
+      }
+      resolve({ stdout, stderr });
+    };
+    try {
+      child = execFile(
+        'git',
+        args,
+        {
+          cwd,
+          encoding: 'utf8',
+          maxBuffer,
+          killSignal: 'SIGKILL',
+          detached: process.platform !== 'win32',
+        },
+        (err, stdout, stderr) => {
+          finish(err, typeof stdout === 'string' ? stdout : '', typeof stderr === 'string' ? stderr : '');
+        },
+      );
+    } catch (err) {
+      finish(err, '', err?.message ?? '');
+      return;
+    }
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        const timeoutError = new Error(`git command timed out after ${timeoutMs}ms`);
+        timeoutError.code = 'ETIMEDOUT';
+        timeoutError.killed = true;
+        killProcessTree(child);
+        finish(timeoutError, '', timeoutError.message);
+      }, timeoutMs);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+    }
+  });
+}
+
+async function tryGit(args, cwd, { timeoutMs = DEFAULT_GIT_TIMEOUT_MS } = {}) {
+  try {
+    const { stdout, stderr } = await execGit(
+      args,
+      { cwd, maxBuffer: MAX_BUFFER },
+      timeoutMs,
+    );
     return { ok: true, code: 0, stdout: stdout ?? '', stderr: stderr ?? '' };
   } catch (err) {
     const stdout = typeof err?.stdout === 'string' ? err.stdout : '';
@@ -34,8 +99,8 @@ async function tryGit(args, cwd) {
   }
 }
 
-async function assertGit(args, cwd) {
-  const res = await tryGit(args, cwd);
+async function assertGit(args, cwd, opts) {
+  const res = await tryGit(args, cwd, opts);
   if (!res.ok) {
     const message = (res.stderr || res.stdout || 'git command failed').trim();
     throw new BusError('DELIVERY_FAILED', { message, args });
@@ -43,19 +108,19 @@ async function assertGit(args, cwd) {
   return res.stdout;
 }
 
-async function isGitRepo(rootDir) {
-  const res = await tryGit(['-C', rootDir, 'rev-parse', '--is-inside-work-tree']);
+async function isGitRepo(rootDir, opts) {
+  const res = await tryGit(['-C', rootDir, 'rev-parse', '--is-inside-work-tree'], undefined, opts);
   return res.ok && res.stdout.trim() === 'true';
 }
 
-async function refExists(rootDir, ref) {
-  const res = await tryGit(['-C', rootDir, 'rev-parse', '--verify', '--quiet', ref]);
+async function refExists(rootDir, ref, opts) {
+  const res = await tryGit(['-C', rootDir, 'rev-parse', '--verify', '--quiet', ref], undefined, opts);
   return res.ok && res.stdout.trim().length > 0;
 }
 
-async function isAncestor(rootDir, ref, target) {
+async function isAncestor(rootDir, ref, target, opts) {
   const args = ['-C', rootDir, 'merge-base', '--is-ancestor', ref, target];
-  const res = await tryGit(args);
+  const res = await tryGit(args, undefined, opts);
   if (res.ok) return true;
   if (res.code === 1) return false;
   const text = `${res.stderr}\n${res.stdout}`;
@@ -119,7 +184,7 @@ function isInside(parent, child) {
  * @param {string} rootDir
  * @returns {Promise<string>}
  */
-export async function resolveSharedRoot(rootDir) {
+export async function resolveSharedRoot(rootDir, { timeoutMs = DEFAULT_GIT_TIMEOUT_MS } = {}) {
   let fallback;
   try {
     fallback = path.resolve(
@@ -130,7 +195,11 @@ export async function resolveSharedRoot(rootDir) {
   }
   if (typeof rootDir !== 'string' || rootDir.trim().length === 0) return fallback;
   try {
-    const res = await tryGit(['-C', rootDir, 'worktree', 'list', '--porcelain']);
+    const res = await tryGit(
+      ['-C', rootDir, 'worktree', 'list', '--porcelain'],
+      undefined,
+      { timeoutMs },
+    );
     if (!res.ok) return fallback;
     const line = res.stdout
       .split(/\r?\n/)
@@ -173,6 +242,10 @@ export function createWorkspaceManager(opts = {}) {
       'worktrees',
     ),
   );
+  const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+    ? opts.timeoutMs
+    : DEFAULT_GIT_TIMEOUT_MS;
+  const gitOpts = { timeoutMs };
 
   function resolveRootDir(callRootDir) {
     const candidate = callRootDir ?? baseRootDir;
@@ -228,7 +301,7 @@ export function createWorkspaceManager(opts = {}) {
     }
 
     const workspacePath = workspacePathFor(spaceId, name);
-    if (!(await isGitRepo(rootDir))) {
+    if (!(await isGitRepo(rootDir, gitOpts))) {
       return { mode: WORKSPACE_MODE.INHERIT, path: rootDir, branch: null, rootDir };
     }
 
@@ -237,13 +310,13 @@ export function createWorkspaceManager(opts = {}) {
 
     const branchRef = `refs/heads/${branch}`;
     const pathPreExisted = await pathExists(workspacePath);
-    const branchPreExisted = await refExists(rootDir, branchRef);
+    const branchPreExisted = await refExists(rootDir, branchRef, gitOpts);
 
     async function rollbackPrepare() {
       try {
         if (!pathPreExisted && await pathExists(workspacePath)) {
           try {
-            await assertGit(['-C', rootDir, 'worktree', 'remove', '--force', workspacePath]);
+            await assertGit(['-C', rootDir, 'worktree', 'remove', '--force', workspacePath], undefined, gitOpts);
           } catch {
             try {
               await removeDirectory(workspacePath);
@@ -252,15 +325,15 @@ export function createWorkspaceManager(opts = {}) {
             }
           }
         }
-        if (await isGitRepo(rootDir)) {
+        if (await isGitRepo(rootDir, gitOpts)) {
           try {
-            await assertGit(['-C', rootDir, 'worktree', 'prune']);
+            await assertGit(['-C', rootDir, 'worktree', 'prune'], undefined, gitOpts);
           } catch {
             // best effort rollback
           }
-          if (!branchPreExisted && await refExists(rootDir, branchRef)) {
+          if (!branchPreExisted && await refExists(rootDir, branchRef, gitOpts)) {
             try {
-              await assertGit(['-C', rootDir, 'update-ref', '-d', branchRef]);
+              await assertGit(['-C', rootDir, 'update-ref', '-d', branchRef], undefined, gitOpts);
             } catch {
               // best effort rollback
             }
@@ -274,6 +347,8 @@ export function createWorkspaceManager(opts = {}) {
     try {
       await assertGit(
         ['-C', rootDir, 'worktree', 'add', '-b', branch, workspacePath, 'HEAD'],
+        undefined,
+        gitOpts,
       );
     } catch (err) {
       await rollbackPrepare();
@@ -299,18 +374,18 @@ export function createWorkspaceManager(opts = {}) {
 
     if (!(await pathExists(workspacePath))) {
       let unmerged = false;
-      if (await refExists(rootDir, branch)) {
-        const merged = await isAncestor(rootDir, branch, 'HEAD');
+      if (await refExists(rootDir, branch, gitOpts)) {
+        const merged = await isAncestor(rootDir, branch, 'HEAD', gitOpts);
         unmerged = !merged;
       }
       return { dirty: false, unmerged, head: null, missing: true };
     }
 
-    const statusOut = await assertGit(['-C', workspacePath, 'status', '--porcelain']);
+    const statusOut = await assertGit(['-C', workspacePath, 'status', '--porcelain'], undefined, gitOpts);
     const dirty = statusOut.trim().length > 0;
-    const head = (await assertGit(['-C', workspacePath, 'rev-parse', 'HEAD'])).trim();
+    const head = (await assertGit(['-C', workspacePath, 'rev-parse', 'HEAD'], undefined, gitOpts)).trim();
 
-    const merged = await isAncestor(rootDir, branch, 'HEAD');
+    const merged = await isAncestor(rootDir, branch, 'HEAD', gitOpts);
 
     return { dirty, unmerged: !merged, head };
   }
@@ -332,19 +407,19 @@ export function createWorkspaceManager(opts = {}) {
     }
 
     if (!(await pathExists(workspacePath))) {
-      if (await isGitRepo(rootDir)) {
-        await assertGit(['-C', rootDir, 'worktree', 'prune']);
-        if (await refExists(rootDir, `refs/heads/${branch}`)) {
-          await assertGit(['-C', rootDir, 'branch', '-D', branch]);
+      if (await isGitRepo(rootDir, gitOpts)) {
+        await assertGit(['-C', rootDir, 'worktree', 'prune'], undefined, gitOpts);
+        if (await refExists(rootDir, `refs/heads/${branch}`, gitOpts)) {
+          await assertGit(['-C', rootDir, 'branch', '-D', branch], undefined, gitOpts);
         }
       }
       return { removed: false };
     }
 
-    await assertGit(['-C', rootDir, 'worktree', 'remove', '--force', workspacePath]);
-    await assertGit(['-C', rootDir, 'worktree', 'prune']);
-    if (await refExists(rootDir, `refs/heads/${branch}`)) {
-      await assertGit(['-C', rootDir, 'branch', '-D', branch]);
+    await assertGit(['-C', rootDir, 'worktree', 'remove', '--force', workspacePath], undefined, gitOpts);
+    await assertGit(['-C', rootDir, 'worktree', 'prune'], undefined, gitOpts);
+    if (await refExists(rootDir, `refs/heads/${branch}`, gitOpts)) {
+      await assertGit(['-C', rootDir, 'branch', '-D', branch], undefined, gitOpts);
     }
     return { removed: true };
   }

@@ -1,5 +1,6 @@
 import { BusError } from '../contract/domain-errors.js';
 import { MEMBER_STATE, SPACE_STATE } from '../contract/constants.js';
+import { createBoundedLru } from '../../../shared/index.js';
 import { parseCodeMentions, parseMentions } from './mentions.js';
 import {
   resolveClock,
@@ -19,10 +20,19 @@ export function createWakeEngine({ backend, clock } = {}) {
   if (!backend) throw new BusError('INVALID_ACTION', { field: 'backend' });
   const now = resolveClock(clock);
 
-  /** @type {Map<string, { loaded: boolean, heads: Map<string, number> }>} */
-  const headStates = new Map();
-  /** @type {Map<string, { space: string, member: Object, subscriptions: Array<{channel:string, subscribedAtSeq:number, isHome:boolean}> }>} */
-  const sessions = new Map();
+  /** @type {import('../../../shared/lru.js')....} */
+  const headStates = createBoundedLru({ max: 64 });
+  /** @type bounded LRU of cached member sessions */
+  const sessions = createBoundedLru({ max: 2000 });
+  // Negative cache for closed/killed/non-member sessions (bounded TTL).
+  const negative = createBoundedLru({ max: 2000, ttlMs: 60000 });
+
+  function markNegative(sessionID) {
+    if (typeof sessionID === 'string' && sessionID.length > 0) {
+      sessions.delete(sessionID);
+      negative.set(sessionID, true);
+    }
+  }
 
   function getHeadState(space) {
     let state = headStates.get(space);
@@ -50,7 +60,28 @@ export function createWakeEngine({ backend, clock } = {}) {
 
   function loadSession(sessionID) {
     const resolved = backend.resolveSession(sessionID);
-    if (!resolved) return null;
+    if (!resolved) {
+      markNegative(sessionID);
+      return null;
+    }
+    let spaceRecord;
+    try {
+      spaceRecord = backend.spaces.get(resolved.space);
+    } catch (err) {
+      if (err && (err.code === 'UNKNOWN_SPACE' || err.code === 'SPACE_CLOSED')) {
+        markNegative(sessionID);
+        return null;
+      }
+      throw err;
+    }
+    if (!spaceRecord || spaceRecord.state !== SPACE_STATE.OPEN) {
+      markNegative(sessionID);
+      return null;
+    }
+    if (resolved.member?.killed || resolved.member?.state === MEMBER_STATE.KILLED) {
+      markNegative(sessionID);
+      return null;
+    }
     const subscriptions = normalizeSubscriptions(
       backend.channels(resolved.space).listForMember(resolved.member.name),
     );
@@ -59,6 +90,7 @@ export function createWakeEngine({ backend, clock } = {}) {
       member: { ...resolved.member },
       subscriptions,
     };
+    negative.delete(sessionID);
     sessions.set(sessionID, entry);
     return entry;
   }
@@ -72,7 +104,7 @@ export function createWakeEngine({ backend, clock } = {}) {
   }
 
   function findCachedBySpaceName(space, name) {
-    for (const [sessionID, entry] of sessions) {
+    for (const [sessionID, entry] of sessions.entries()) {
       if (entry.space === space && entry.member?.name === name) {
         return { sessionID, entry };
       }
@@ -88,22 +120,28 @@ export function createWakeEngine({ backend, clock } = {}) {
 
   function resolveSession(sessionID) {
     if (sessionID === null || sessionID === undefined) return null;
+    if (negative.get(sessionID) !== undefined) return null;
     const cached = sessions.get(sessionID);
     if (cached) {
       let spaceRecord;
       try {
         spaceRecord = backend.spaces.get(cached.space);
       } catch (err) {
-        if (err && err.code === 'UNKNOWN_SPACE') {
-          sessions.delete(sessionID);
+        if (err && (err.code === 'UNKNOWN_SPACE' || err.code === 'SPACE_CLOSED')) {
+          markNegative(sessionID);
           return null;
         }
         throw err;
       }
-      if (spaceRecord.state === SPACE_STATE.OPEN) return cloneSession(cached);
-      sessions.delete(sessionID);
-      const fresh = loadSession(sessionID);
-      return fresh ? cloneSession(fresh) : null;
+      if (!spaceRecord || spaceRecord.state !== SPACE_STATE.OPEN) {
+        markNegative(sessionID);
+        return null;
+      }
+      if (cached.member?.killed || cached.member?.state === MEMBER_STATE.KILLED) {
+        markNegative(sessionID);
+        return null;
+      }
+      return cloneSession(cached);
     }
     const entry = loadSession(sessionID);
     return entry ? cloneSession(entry) : null;
@@ -126,8 +164,14 @@ export function createWakeEngine({ backend, clock } = {}) {
     const oldSessionID = cached.sessionID;
     const nextSessionID = member.sessionID ?? null;
     cached.entry.member = { ...member };
+    if (member.killed || member.state === MEMBER_STATE.KILLED) {
+      markNegative(oldSessionID);
+      if (nextSessionID) markNegative(nextSessionID);
+      return;
+    }
     if (nextSessionID && nextSessionID !== oldSessionID) {
       sessions.delete(oldSessionID);
+      negative.delete(nextSessionID);
       const existing = sessions.get(nextSessionID);
       if (existing && existing.space === cached.entry.space
         && existing.member?.name !== cached.entry.member.name) {
@@ -150,9 +194,10 @@ export function createWakeEngine({ backend, clock } = {}) {
 
   function invalidateSpace(space) {
     headStates.delete(space);
-    for (const [sessionID, entry] of [...sessions.entries()]) {
+    for (const [sessionID, entry] of sessions.entries()) {
       if (entry.space === space) sessions.delete(sessionID);
     }
+    negative.clear();
   }
 
   function invalidateSpaces(spaces) {
@@ -162,6 +207,7 @@ export function createWakeEngine({ backend, clock } = {}) {
 
   function unreadHead(sessionID) {
     if (sessionID === null || sessionID === undefined) return null;
+    if (negative.get(sessionID) !== undefined) return null;
     let entry = sessions.get(sessionID);
     if (!entry) {
       const fresh = resolveSession(sessionID);

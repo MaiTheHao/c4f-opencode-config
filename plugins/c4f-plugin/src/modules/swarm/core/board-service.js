@@ -129,6 +129,7 @@ export function createBoardService({
   clock,
   rootDir,
   instructions,
+  sessionHooks,
 } = {}) {
   if (!backend) throw new BusError('INVALID_ACTION', { field: 'backend' });
   if (!wakeEngine) throw new BusError('INVALID_ACTION', { field: 'wakeEngine' });
@@ -138,21 +139,28 @@ export function createBoardService({
   const effectiveLimits = { ...LIMITS, ...(limits ?? {}) };
   const now = resolveClock(clock);
   const root = rootDir ?? null;
+  const AGENTS_CACHE_TTL_MS = 60000;
 
-  /** @type {Map<string, Promise<void>>} */
-  const queues = new Map();
-
-  function enqueue(space, fn) {
-    const key = typeof space === 'string' ? space : String(space);
-    const prev = queues.get(key) ?? Promise.resolve();
-    const run = prev.then(() => fn());
-    const tail = run.then(() => undefined, () => undefined);
-    queues.set(key, tail);
-    tail.then(() => {
-      if (queues.get(key) === tail) queues.delete(key);
-    });
-    return run;
+  function createQueue() {
+    /** @type {Map<string, Promise<void>>} */
+    const queues = new Map();
+    return function enqueue(key, fn) {
+      const normalized = typeof key === 'string' ? key : String(key);
+      const prev = queues.get(normalized) ?? Promise.resolve();
+      const run = prev.then(() => fn());
+      const tail = run.then(() => undefined, () => undefined);
+      queues.set(normalized, tail);
+      tail.then(() => {
+        if (queues.get(normalized) === tail) queues.delete(normalized);
+      });
+      return run;
+    };
   }
+
+  // Short DB mutation queue per space.
+  const enqueue = createQueue();
+  // Wake delivery queue per space preserving board seq ordering.
+  const enqueueDispatch = createQueue();
 
   const lifecycle = createBoardLifecycle({
     backend,
@@ -161,6 +169,7 @@ export function createBoardService({
     root,
     enqueue,
     instructions,
+    sessionHooks,
   });
   const peerActions = createPeerActions({
     backend,
@@ -171,6 +180,8 @@ export function createBoardService({
     now,
     root,
     instructions,
+    enqueue,
+    sessionHooks,
   });
   const channelActions = createChannelActions({ backend, wakeEngine, now });
   const messages = createMessageActions({
@@ -181,6 +192,7 @@ export function createBoardService({
     limits: effectiveLimits,
     now,
     enqueue,
+    enqueueDispatch,
     recoverWakeFailure: lifecycle.recoverWakeFailure,
   });
 
@@ -216,11 +228,24 @@ export function createBoardService({
     throw new BusError('INVALID_ACTION', { action: action.action });
   }
 
-  async function fetchPrimaryAgents() {
-    const list = peerRuntime?.listPrimaryAgents;
-    if (typeof list !== 'function') return [];
+  async function fetchPrimaryAgents({ refresh = false } = {}) {
+    const runtime = peerRuntime;
+    if (!runtime) return [];
     try {
-      const agents = await list.call(peerRuntime);
+      if (!refresh && typeof runtime.peekPrimaryAgents === 'function') {
+        const cached = runtime.peekPrimaryAgents();
+        if (Array.isArray(cached) && cached.length > 0) {
+          if (typeof runtime.hasFreshPrimaryAgents === 'function') {
+            if (runtime.hasFreshPrimaryAgents()) return cached;
+          } else {
+            const at = runtime.primaryAgentsAt;
+            if (typeof at !== 'number' || Date.now() - at < AGENTS_CACHE_TTL_MS) return cached;
+          }
+        }
+      }
+      const list = runtime.listPrimaryAgents;
+      if (typeof list !== 'function') return [];
+      const agents = await list.call(runtime);
       return Array.isArray(agents) ? agents : [];
     } catch {
       return [];
@@ -234,10 +259,16 @@ export function createBoardService({
         resolveCaller(backend, space, caller);
         const rawModels = await peerRuntime.listModels();
         const models = Array.isArray(rawModels) ? rawModels.map(enrichModelRow) : [];
-        const primaryAgents = await fetchPrimaryAgents();
+        const primaryAgents = await fetchPrimaryAgents({ refresh: true });
         return { models, primaryAgents };
       }
-      const result = await enqueue(space, async () => handleSwarmAction(space, caller, action));
+      // add/kill/model perform external workspace/session/prompt I/O outside
+      // the short DB mutation queue; their handlers enqueue only DB mutations.
+      const result = action.action === 'add'
+        || action.action === 'kill'
+        || action.action === 'model'
+        ? await handleSwarmAction(space, caller, action)
+        : await enqueue(space, async () => handleSwarmAction(space, caller, action));
       const primaryAgents = await fetchPrimaryAgents();
       if (result && typeof result === 'object' && !Array.isArray(result)) {
         return { ...result, primaryAgents };

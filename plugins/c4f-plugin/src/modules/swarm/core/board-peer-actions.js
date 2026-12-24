@@ -17,6 +17,7 @@ import {
   isDescendant,
   isDirectChild,
   isOwner,
+  resolveCaller,
   toDeliveryError,
 } from './board-support.js';
 
@@ -29,7 +30,12 @@ export function createPeerActions({
   now,
   root,
   instructions,
+  enqueue,
+  sessionHooks,
 }) {
+  const schedule = typeof enqueue === 'function'
+    ? enqueue
+    : (_space, fn) => Promise.resolve().then(fn);
   function computePeers(action) {
     const base = action.name;
     let count;
@@ -224,8 +230,7 @@ export function createPeerActions({
       }
     }
 
-    const { effectiveChannels, home } = computeAddChannels(space, caller, action);
-
+    const initialChannels = computeAddChannels(space, caller, action);
     const resolvedAgentId = action.agent !== undefined
       ? await peerRuntime.resolveAgentId(action.agent)
       : undefined;
@@ -233,7 +238,7 @@ export function createPeerActions({
     const resolvedModel = await resolveAddedModel(caller, action);
     const rosterModel = canonicalModelString(resolvedModel);
 
-    // Phase 1: prepare workspaces.
+    // Phase 1: prepare workspaces outside the space mutation queue.
     const prepared = [];
     try {
       for (const peer of peers) {
@@ -262,7 +267,7 @@ export function createPeerActions({
       throw toDeliveryError(err, { phase: 'prepare' });
     }
 
-    // Phase 2: create peer sessions (no prompt yet).
+    // Phase 2: create peer sessions outside the space mutation queue.
     const created = [];
     try {
       for (let i = 0; i < prepared.length; i += 1) {
@@ -293,21 +298,43 @@ export function createPeerActions({
       throw toDeliveryError(err, { phase: 'create' });
     }
 
-    // Phase 3: one transaction for BRIEF + roster + subscriptions.
+    // Phase 3: one short enqueue + transaction for BRIEF + roster + subscriptions,
+    // re-validating space/caller/names/caps/channels inside the transaction.
     let committed;
     try {
-      committed = backend.transaction(() => {
-        const logStore = backend.log(space);
+      committed = await schedule(space, async () => backend.transaction(() => {
+        assertSpaceOpen(backend, space);
+        const freshCaller = resolveCaller(backend, space, caller);
         const rosterStore = backend.roster(space);
+        const currentNames = new Set(rosterStore.list().map((member) => member.name));
+        for (const peer of peers) {
+          if (currentNames.has(peer.name)) {
+            throw new BusError('NAME_CONFLICT', { space, name: peer.name });
+          }
+        }
+        const cap = Number(effectiveLimits.maxLivePeers) || 0;
+        if (cap > 0) {
+          const livePeers = rosterStore.countLivePeers();
+          if (livePeers + peers.length > cap) {
+            throw new BusError('PEER_CAP', {
+              space,
+              maxLivePeers: cap,
+              livePeers,
+              requested: peers.length,
+            });
+          }
+        }
+        const freshChannels = computeAddChannels(space, freshCaller, action);
+        const logStore = backend.log(space);
         const channelStore = backend.channels(space);
         const out = [];
         for (const item of created) {
           const entry = item.entry;
           const briefRecord = logStore.append({
             kind: MESSAGE_KIND.BRIEF,
-            from: caller.name,
+            from: freshCaller.name,
             text: `@${entry.name} ${entry.brief}`,
-            channel: home,
+            channel: freshChannels.home,
             time: now(),
           });
           const rosterRecord = rosterStore.put({
@@ -320,18 +347,18 @@ export function createPeerActions({
             lastReadSeq: briefRecord.seq,
             lastNudgedSeq: 0,
             killed: false,
-            addedBy: caller.name,
+            addedBy: freshCaller.name,
             workspace: entry.mode,
             workspacePath: entry.workspacePath,
           });
           channelStore.subscribe('main', entry.name, briefRecord.seq, {
-            home: home === 'main',
+            home: freshChannels.home === 'main',
           });
-          if (home !== 'main') {
-            channelStore.subscribe(home, entry.name, briefRecord.seq, { home: true });
+          if (freshChannels.home !== 'main') {
+            channelStore.subscribe(freshChannels.home, entry.name, briefRecord.seq, { home: true });
           }
-          for (const channel of effectiveChannels) {
-            if (channel === 'main' || channel === home) continue;
+          for (const channel of freshChannels.effectiveChannels) {
+            if (channel === 'main' || channel === freshChannels.home) continue;
             channelStore.subscribe(channel, entry.name, briefRecord.seq, { home: false });
           }
           out.push({
@@ -341,8 +368,13 @@ export function createPeerActions({
             rosterRecord,
           });
         }
-        return out;
-      });
+        return {
+          items: out,
+          effectiveChannels: freshChannels.effectiveChannels,
+          home: freshChannels.home,
+          callerName: freshCaller.name,
+        };
+      }));
     } catch (err) {
       await interruptSessionsBestEffort(created.map((item) => item.sessionID));
       await cleanupPrepared(prepared);
@@ -353,9 +385,21 @@ export function createPeerActions({
       });
     }
 
-    // Phase 4: attach the role instruction and brief each peer.
+    const committedItems = committed.items;
+    const effectiveChannels = committed.effectiveChannels;
+    const home = committed.home;
+    const callerName = committed.callerName;
+    for (const item of committedItems) {
+      try {
+        sessionHooks?.onMemberAdded?.(space, item.rosterRecord);
+      } catch {
+        // Activation callbacks are best effort.
+      }
+    }
+
+    // Phase 4: attach the role instruction and brief each peer outside the lock.
     try {
-      for (const item of committed) {
+      for (const item of committedItems) {
         await putRoleInstruction(item.sessionID, 'peer');
         try {
           await peerRuntime.briefPeer({
@@ -369,39 +413,44 @@ export function createPeerActions({
             channels: [...effectiveChannels],
             groupIndex: item.entry.index,
             groupCount: item.entry.count,
-            from: caller.name,
+            from: callerName,
           });
         } catch (err) {
           throw toDeliveryError(err, { phase: 'brief', name: item.entry.name });
         }
       }
     } catch (err) {
-      await interruptSessionsBestEffort(committed.map((item) => item.sessionID));
-      await removeRoleInstructions(committed.map((item) => item.sessionID));
+      await interruptSessionsBestEffort(committedItems.map((item) => item.sessionID));
+      await removeRoleInstructions(committedItems.map((item) => item.sessionID));
       await cleanupPrepared(prepared);
       try {
-        backend.transaction(() => {
+        await schedule(space, async () => backend.transaction(() => {
           const rosterStore = backend.roster(space);
           const channelStore = backend.channels(space);
-          for (const item of committed) {
+          for (const item of committedItems) {
             rosterStore.delete(item.entry.name);
             channelStore.removeMemberSubscriptions(item.entry.name);
           }
-        });
+        }));
       } catch {
         // best effort rollback
       }
       wakeEngine.invalidateSpace(space);
+      try {
+        sessionHooks?.onMembersRemoved?.(space, committedItems.map((item) => item.rosterRecord));
+      } catch {
+        // Activation callbacks are best effort.
+      }
       throw toDeliveryError(err, { phase: 'brief' });
     }
 
-    for (const item of committed) {
+    for (const item of committedItems) {
       wakeEngine.noteAppend(space, item.briefRecord);
       wakeEngine.noteMember(item.rosterRecord);
     }
 
     return {
-      peers: committed.map((item) => ({
+      peers: committedItems.map((item) => ({
         name: item.entry.name,
         sessionID: item.sessionID,
         seq: item.briefRecord.seq,
@@ -445,6 +494,16 @@ export function createPeerActions({
       }
     }
 
+    const snapshot = new Map(targets.map((target) => [target.name, {
+      sessionID: target.sessionID,
+      killed: target.killed,
+      state: target.state,
+      workspace: target.workspace,
+      workspacePath: target.workspacePath,
+    }]));
+
+    // Workspace inspection / cleanup and session interruption happen outside
+    // the short DB mutation queue.
     let discarded = false;
     for (const target of targets) {
       if (target.killed || target.state === MEMBER_STATE.KILLED) continue;
@@ -499,8 +558,49 @@ export function createPeerActions({
 
     let outcome;
     try {
-      outcome = backend.transaction(() => {
+      outcome = await schedule(space, async () => backend.transaction(() => {
+        assertSpaceOpen(backend, space);
+        const freshCaller = resolveCaller(backend, space, caller);
         const rosterStore = backend.roster(space);
+        for (const target of targets) {
+          const current = rosterStore.get(target.name);
+          const prior = snapshot.get(target.name);
+          if (
+            !current
+            || current.killed
+            || current.state === MEMBER_STATE.KILLED
+            || current.sessionID !== prior.sessionID
+            || current.workspace !== prior.workspace
+            || current.workspacePath !== prior.workspacePath
+          ) {
+            throw new BusError('PERSIST_FAILED', {
+              space,
+              name: target.name,
+              cause: 'CONCURRENT_MODIFICATION',
+            });
+          }
+          if (isOwner(current) || current.name === 'coordinator') {
+            throw new BusError('FORBIDDEN', {
+              space,
+              name: current.name,
+              reason: 'coordinator',
+            });
+          }
+          if (current.name === freshCaller.name) {
+            throw new BusError('FORBIDDEN', {
+              space,
+              name: current.name,
+              reason: 'self',
+            });
+          }
+          if (!isOwner(freshCaller) && !isDirectChild(freshCaller, current)) {
+            throw new BusError('OWNERSHIP_DENIED', {
+              space,
+              name: current.name,
+              caller: freshCaller.name,
+            });
+          }
+        }
         const updated = [];
         for (const target of targets) {
           updated.push(rosterStore.update(target.name, {
@@ -518,12 +618,17 @@ export function createPeerActions({
             && killedNames.has(member.addedBy))
           .map((member) => member.name);
         return { updated, orphanedHelpers };
-      });
+      }));
     } catch (err) {
       if (err instanceof BusError || err instanceof StoreError) throw err;
       throw new StoreError('PERSIST_FAILED', { cause: err?.message ?? String(err) });
     }
     for (const member of outcome.updated) wakeEngine.noteMember(member);
+    try {
+      sessionHooks?.onMembersRemoved?.(space, outcome.updated);
+    } catch {
+      // Activation callbacks are best effort.
+    }
     await removeRoleInstructions(targets.map((target) => target.sessionID));
     return {
       killed: targets.map((target) => target.name),
@@ -577,6 +682,9 @@ export function createPeerActions({
     }
     const resolvedModel = await resolveActionModel(action);
     const canonicalModel = canonicalModelString(resolvedModel);
+    const snapshot = new Map(targets.map((target) => [target.name, target.sessionID]));
+
+    // Session switching happens outside the short DB mutation queue.
     for (const target of targets) {
       try {
         await peerRuntime.switchModel({
@@ -587,10 +695,50 @@ export function createPeerActions({
         throw toDeliveryError(err, { phase: 'switchModel', name: target.name });
       }
     }
-    const updated = backend.transaction(() => targets.map((target) => roster.update(target.name, {
-      model: canonicalModel,
-      updatedAt: now(),
-    })));
+
+    let updated;
+    try {
+      updated = await schedule(space, async () => backend.transaction(() => {
+        assertSpaceOpen(backend, space);
+        const freshCaller = resolveCaller(backend, space, caller);
+        const rosterStore = backend.roster(space);
+        const freshMembers = rosterStore.list();
+        for (const target of targets) {
+          const current = rosterStore.get(target.name);
+          if (
+            !current
+            || current.killed
+            || current.state === MEMBER_STATE.KILLED
+            || current.sessionID !== snapshot.get(target.name)
+          ) {
+            throw new BusError('PERSIST_FAILED', {
+              space,
+              name: target.name,
+              cause: 'CONCURRENT_MODIFICATION',
+            });
+          }
+          const allowed = action.all
+            ? !isOwner(current) && (isOwner(freshCaller)
+              || current.name === freshCaller.name
+              || isDescendant(freshMembers, freshCaller.name, current.name))
+            : canManageTarget(freshCaller, current);
+          if (!allowed) {
+            throw new BusError('OWNERSHIP_DENIED', {
+              space,
+              name: current.name,
+              caller: freshCaller.name,
+            });
+          }
+        }
+        return targets.map((target) => rosterStore.update(target.name, {
+          model: canonicalModel,
+          updatedAt: now(),
+        }));
+      }));
+    } catch (err) {
+      if (err instanceof BusError || err instanceof StoreError) throw err;
+      throw new StoreError('PERSIST_FAILED', { cause: err?.message ?? String(err) });
+    }
     for (const member of updated) wakeEngine.noteMember(member);
     return {
       updated: updated.map((member) => member.name),

@@ -47,6 +47,8 @@ export function createSwarmContainer(opts = {}) {
     definitions: definitionsOverride,
     ctx,
     workspaceRoot,
+    diagnostics,
+    sessionHooks,
   } = options;
 
   const effectiveLimits = { ...LIMITS, ...(limits ?? {}) };
@@ -61,6 +63,7 @@ export function createSwarmContainer(opts = {}) {
     root: effectiveStateRoot,
     limits: effectiveLimits,
     clock,
+    diagnostics,
   });
 
   const workspaceManager = workspaceManagerOverride ?? createWorkspaceManager({
@@ -94,7 +97,12 @@ export function createSwarmContainer(opts = {}) {
   }
 
   const wakeEngine = createWakeEngine({ backend, clock });
-  const instructions = createRoleInstructions(ctx, { prompts: resolvedPrompts });
+  const instructions = createRoleInstructions(ctx, {
+    prompts: resolvedPrompts,
+    ...(options.instructionsTimeoutMs !== undefined
+      ? { timeoutMs: options.instructionsTimeoutMs }
+      : {}),
+  });
 
   const boardService = createBoardService({
     backend,
@@ -106,6 +114,7 @@ export function createSwarmContainer(opts = {}) {
     clock,
     rootDir,
     instructions,
+    sessionHooks,
   });
 
   return {

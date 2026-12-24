@@ -30,8 +30,10 @@ export async function registerSwarmAgents(ctx, registry) {
   if (!registry || typeof registry.list !== 'function' || typeof registry.agentId !== 'function') {
     throw new TypeError('registerSwarmAgents requires a swarm agent registry');
   }
+  const definitions = registry.list();
+  if (definitions.length === 0) return undefined;
   return ctx.agent.transform((editor) => {
-    for (const definition of registry.list()) {
+    for (const definition of definitions) {
       editor.update(registry.agentId(definition.id), (agent) => {
         applyDefinition(agent, definition);
       });

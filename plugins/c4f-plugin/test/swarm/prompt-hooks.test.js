@@ -73,7 +73,9 @@ test('rolePromptsContainToolReference', () => {
   assert.equal(peer.split(reference).length - 1, 1);
 
   const taskPrompt = prompts.swarmTaskPrompt({ task: 'ship it', space: 'sw-1' });
-  assert.equal(taskPrompt.includes(reference), true);
+  assert.equal(taskPrompt.includes(reference), false);
+  assert.match(taskPrompt, /The user's task:/);
+  assert.match(taskPrompt, /swarm tools/i);
 });
 
 test('toolReferenceCoversEveryActionWorkspaceModeAndChannelOp', () => {
@@ -227,4 +229,34 @@ test('eventRecoveryRetriesRejectedSubscription', async (t) => {
   const afterCleanup = subscribeCalls.length;
   await sleep(120);
   assert.equal(subscribeCalls.length, afterCleanup);
+});
+
+test('eventRecoveryIgnoresNonMemberSessionsWithoutDbWork', async (t) => {
+  const markCalls = [];
+  let resolveSeen;
+  const seen = new Promise((resolve) => { resolveSeen = resolve; });
+  const ctx = {
+    event: {
+      subscribe: async () => eventSource([
+        { type: 'session.execution.failed', sessionID: 'ses-ghost', data: { reason: 'nope' } },
+        { type: 'session.execution.failed', sessionID: 'ses-active', data: { reason: 'boom' } },
+      ]),
+    },
+  };
+  const cleanup = registerEventRecovery(ctx, {
+    isActiveSession: (sessionID) => sessionID === 'ses-active',
+    boardService: {
+      async markSessionStopped(sessionID, reason) {
+        markCalls.push({ sessionID, reason });
+        resolveSeen();
+      },
+    },
+  });
+  t.after(() => cleanup());
+  await Promise.race([
+    seen,
+    sleep(1000).then(() => { throw new Error('active event was not processed'); }),
+  ]);
+  assert.deepEqual(markCalls, [{ sessionID: 'ses-active', reason: 'boom' }]);
+  await cleanup();
 });
