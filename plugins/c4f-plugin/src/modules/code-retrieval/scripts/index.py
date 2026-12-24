@@ -35,7 +35,7 @@ def index_codebase(
     Quét toàn bộ mã nguồn và tài liệu/cấu hình dưới `root_dir`, bóc tách
     AST/chunk cấu trúc và lưu chỉ mục FTS5 vào SQLite.
 
-    `db_path` mặc định: <root_dir>/local/agents/retrieval/code_bm25.db
+    `db_path` mặc định: <root_dir>/local/agents/code-retrieval/code_bm25.db
     """
     root = resolve_project_root(root_dir)
     db = resolve_db_path(root, db_path)
@@ -145,8 +145,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--db",
         default=None,
-        help="Đường dẫn file SQLite (mặc định: <root>/local/agents/retrieval/code_bm25.db, "
-        "hoặc $C4F_RETRIEVAL_DB)",
+        help="Đường dẫn file SQLite (mặc định: <root>/local/agents/code-retrieval/code_bm25.db, "
+        "hoặc $C4F_CODE_RETRIEVAL_DB / legacy $C4F_RETRIEVAL_DB)",
     )
     parser.add_argument("--json", action="store_true", help="In kết quả dạng JSON (machine-readable)")
     parser.add_argument("--rebuild", action="store_true", help="Buộc index lại toàn bộ từ đầu")

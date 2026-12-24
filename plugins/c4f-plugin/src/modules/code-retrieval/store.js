@@ -1,4 +1,3 @@
-import _ from 'lodash';
 import { fileExists, safeDispose } from '../../shared/index.js';
 import { TOKENIZER_VERSION, normalizeTokens } from './tokenize.js';
 
@@ -37,7 +36,7 @@ export function quoteToken(token) {
  * are kept, so a pathological query cannot build an unbounded OR chain.
  */
 export function buildMatchQuery(text) {
-  const tokens = _.uniq(normalizeTokens(text)).slice(0, MAX_MATCH_TOKENS);
+  const tokens = [...new Set(normalizeTokens(text))].slice(0, MAX_MATCH_TOKENS);
   if (tokens.length === 0) return '';
   return tokens.map(quoteToken).join(' OR ');
 }
@@ -201,7 +200,7 @@ function readStatus(connection) {
 
 function clampTopK(topK) {
   if (!Number.isInteger(topK)) return DEFAULT_TOP_K;
-  return _.clamp(topK, 1, MAX_TOP_K);
+  return Math.min(MAX_TOP_K, Math.max(1, topK));
 }
 
 /**
@@ -288,19 +287,18 @@ async function initSearchStore(path, { driver, drivers }) {
       } catch {
         return { status: STATUS_ERROR, hits: [] };
       }
-      const hits = _.sortBy(
-        rows
-          .map((row) => ({
-            score: Number(row?.score),
-            file_path: String(row?.file_path ?? ''),
-            symbol: String(row?.symbol ?? ''),
-            node_type: String(row?.node_type ?? ''),
-            start_line: Number(row?.start_line ?? 0),
-            end_line: Number(row?.end_line ?? 0),
-          }))
-          .filter((hit) => Number.isFinite(hit.score)),
-        'score',
-      ).slice(0, limit);
+      const hits = rows
+        .map((row) => ({
+          score: Number(row?.score),
+          file_path: String(row?.file_path ?? ''),
+          symbol: String(row?.symbol ?? ''),
+          node_type: String(row?.node_type ?? ''),
+          start_line: Number(row?.start_line ?? 0),
+          end_line: Number(row?.end_line ?? 0),
+        }))
+        .filter((hit) => Number.isFinite(hit.score))
+        .sort((a, b) => a.score - b.score)
+        .slice(0, limit);
       return { status: STATUS_OK, hits };
     },
     close: async () => {

@@ -19,6 +19,12 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 from index import index_codebase, main  # noqa: E402
 import index as index_module  # noqa: E402
+from config import (  # noqa: E402
+    DEFAULT_DB_REL_PATH,
+    ENV_DB_PATH,
+    LEGACY_ENV_DB_PATH,
+    resolve_db_path,
+)
 from storage import SCHEMA_VERSION, SQLiteFTSStore  # noqa: E402
 from tokenizer import TOKENIZER_VERSION, tokenize_code  # noqa: E402
 
@@ -39,7 +45,7 @@ class IndexerHarness(unittest.TestCase):
                 encoding="utf-8",
             )
             self.files.extend((markdown, typescript))
-        self.db_path = self.root / "local" / "agents" / "retrieval" / "code_bm25.db"
+        self.db_path = self.root / "local" / "agents" / "code-retrieval" / "code_bm25.db"
 
     def tearDown(self):
         self.temp_dir.cleanup()
@@ -186,6 +192,43 @@ class IndexerHarness(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertIn("indexed", json.loads(stdout.getvalue()))
         self.assertIn("fts_chunks", self._tables())
+
+    def test_canonical_default_db_path(self):
+        self.assertEqual(
+            DEFAULT_DB_REL_PATH,
+            Path("local") / "agents" / "code-retrieval" / "code_bm25.db",
+        )
+        self.assertEqual(ENV_DB_PATH, "C4F_CODE_RETRIEVAL_DB")
+        self.assertEqual(LEGACY_ENV_DB_PATH, "C4F_RETRIEVAL_DB")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                resolve_db_path(self.root),
+                self.root.resolve() / DEFAULT_DB_REL_PATH,
+            )
+
+    def test_env_db_alias_canonical_preferred_and_legacy_accepted(self):
+        canonical_target = self.root / "canonical" / "x.db"
+        legacy_target = self.root / "legacy" / "x.db"
+        with mock.patch.dict(
+            os.environ,
+            {
+                ENV_DB_PATH: str(canonical_target),
+                LEGACY_ENV_DB_PATH: str(legacy_target),
+            },
+            clear=True,
+        ):
+            self.assertEqual(resolve_db_path(self.root), canonical_target.resolve())
+        with mock.patch.dict(
+            os.environ,
+            {LEGACY_ENV_DB_PATH: str(legacy_target)},
+            clear=True,
+        ):
+            self.assertEqual(resolve_db_path(self.root), legacy_target.resolve())
+
+    def test_index_codebase_uses_canonical_default_path(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            stats = index_codebase(self.root)
+        self.assertEqual(Path(stats["db"]), self.db_path.resolve())
 
     def test_writer_sets_busy_timeout(self):
         store = SQLiteFTSStore(self.db_path)

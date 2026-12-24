@@ -18,6 +18,8 @@ import {
 import { DESCRIPTION, INPUT_SCHEMA, MAX_QUERY_LENGTH, TOOL_NAME } from './schema.js';
 import { disposeSearchStores, openSearchStore } from './store.js';
 
+export const id = 'code-retrieval';
+
 export class RetrievalArgsError extends Error {
   constructor(message) {
     super(message);
@@ -60,7 +62,12 @@ function failureContent({ options, error }) {
  * the Python CLI (`scripts/index.py`, incl. `--watch`). `openStore` is
  * injectable for tests and defaults to {@link openSearchStore}.
  */
-export async function registerCodeRetrievalTool({ ctx, options, openStore = openSearchStore }) {
+export async function registerCodeRetrievalTool({
+  ctx,
+  options,
+  openStore = openSearchStore,
+  diagnostics,
+}) {
   if (typeof ctx?.tool?.transform !== 'function') return undefined;
 
   const transformResult = await ctx.tool.transform((editor) => {
@@ -73,7 +80,7 @@ export async function registerCodeRetrievalTool({ ctx, options, openStore = open
         try {
           const args = normalizeArgs(input);
           const root = await resolveRoot({ options, ctx, input: args, sessionID: context?.sessionID });
-          const dbPath = resolveDbPath({ options, root });
+          const dbPath = resolveDbPath({ options, root, diagnostics });
           const store = await openStore(dbPath);
 
           if (store.status === 'NOT_INITIALIZED') {
@@ -116,8 +123,11 @@ export async function registerCodeRetrievalTool({ ctx, options, openStore = open
     });
   });
 
+  let disposed = false;
   return {
     async dispose() {
+      if (disposed) return;
+      disposed = true;
       await safeDispose(transformResult);
       await disposeSearchStores();
     },
@@ -128,18 +138,23 @@ export async function registerCodeRetrievalTool({ ctx, options, openStore = open
 export async function run(ctx, input = {}, deps = {}) {
   const options = normalizeOptions(input, resolveEnv(ctx));
   if (!options.enabled) {
-    return { options, dispose: async () => {} };
+    return { id, options, dispose: async () => {} };
   }
 
   const registration = await registerCodeRetrievalTool({
     ctx,
     options,
     openStore: deps.openStore,
+    diagnostics: deps?.diagnostics,
   });
 
+  let disposed = false;
   return {
+    id,
     options,
     async dispose() {
+      if (disposed) return;
+      disposed = true;
       await registration?.dispose?.();
     },
   };

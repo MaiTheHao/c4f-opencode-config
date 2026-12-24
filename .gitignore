@@ -6,5 +6,7 @@ opencode.jsonc
 local/
 __pycache__/
 
-# User-local model metadata override (see plugins/model-insights/README.md)
+# User-local model metadata override (canonical merged module path)
+plugins/c4f-plugin/src/modules/model-insights/model_insights.override.json
+# Keep legacy override path ignored during transition
 plugins/model-insights/model_insights.override.json
