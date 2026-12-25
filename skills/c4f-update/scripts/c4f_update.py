@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -645,15 +646,30 @@ def cmd_cross(targets: list[Target], harnesses: str | None, mcp_only: bool, no_m
 
 
 STATE_VERSION = 1
+UPDATE_STATE_FILENAME = "c4f-update-check-state.json"
+LEGACY_UPDATE_STATE_FILENAME = "c4f-update-state.json"
+MODEL_INSIGHTS_LEGACY_OVERRIDE_REL = Path("plugins/model-insights/model_insights.override.json")
+MODEL_INSIGHTS_CANONICAL_OVERRIDE_REL = Path(
+    "plugins/c4f-plugin/src/modules/model-insights/model_insights.override.json"
+)
 
 
-def update_state_file() -> Path:
-    """Advisory cache the c4f-plugin update check reads. Mirrors its default location."""
+def _update_state_dir() -> Path:
     base = os.environ.get("XDG_CACHE_HOME")
     if not base and os.name == "nt":
         base = os.environ.get("LOCALAPPDATA")
     root = Path(base).expanduser() if base else Path.home() / ".cache"
-    return root / "opencode" / "c4f-update-state.json"
+    return root / "opencode"
+
+
+def update_state_file() -> Path:
+    """Canonical advisory cache the c4f-plugin update check reads."""
+    return _update_state_dir() / UPDATE_STATE_FILENAME
+
+
+def legacy_update_state_file() -> Path:
+    """Pre-v3.5 advisory cache path, still read when the canonical file is absent."""
+    return _update_state_dir() / LEGACY_UPDATE_STATE_FILENAME
 
 
 def forget_update_cache(targets: list[Target]) -> str | None:
@@ -661,17 +677,27 @@ def forget_update_cache(targets: list[Target]) -> str | None:
 
     The plugin caches ahead/behind counts for 30 minutes, so without this a repo
     that was just updated is still announced as behind on the next start. Repos
-    this run did not touch keep their entries. Best-effort: an unreadable or
-    foreign cache file is already ignored by the plugin, so it is left alone and
-    never fails an install. Returns a line to print only when the file changed
-    (or could not be rewritten).
+    this run did not touch keep their entries. The canonical state file is read
+    first, falling back to the legacy v3.4 filename, and the canonical file is
+    always (re)written with a refreshed `checkedAt`. Best-effort: an unreadable
+    or foreign cache file is already ignored by the plugin, so it is left alone
+    and never fails an install. Returns a line to print only when the file
+    changed (or could not be rewritten).
     """
-    file = update_state_file()
-    try:
-        data = json.loads(file.read_text("utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict) or data.get("version") != STATE_VERSION or not isinstance(data.get("repos"), list):
+    canonical = update_state_file()
+    legacy = legacy_update_state_file()
+    data = None
+    for file in (canonical, legacy):
+        try:
+            candidate = json.loads(file.read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (isinstance(candidate, dict)
+                and candidate.get("version") == STATE_VERSION
+                and isinstance(candidate.get("repos"), list)):
+            data = candidate
+            break
+    if data is None:
         return None
 
     names = {target.name for target in targets}
@@ -687,6 +713,8 @@ def forget_update_cache(targets: list[Target]) -> str | None:
         return None
 
     data["repos"] = kept
+    data["checkedAt"] = int(time.time() * 1000)
+    file = canonical
     temp = file.with_name(f"{file.name}.{os.getpid()}.tmp")
     try:
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -695,7 +723,75 @@ def forget_update_cache(targets: list[Target]) -> str | None:
     except OSError:
         temp.unlink(missing_ok=True)
         return "skipped — state file not writable, the cached counts are stale"
-    return f"dropped {', '.join(sorted(dropped))} — next OpenCode start re-probes"
+    return f"dropped {', '.join(sorted(dropped))} — next refresh re-probes"
+
+
+def _repo_roots(repo_root: Path) -> list[Path]:
+    root = Path(repo_root)
+    roots = [root]
+    try:
+        expanded = Path(str(repo_root)).expanduser()
+    except (OSError, RuntimeError):
+        expanded = root
+    if expanded != root:
+        roots.append(expanded)
+    return roots
+
+
+def migrate_model_insights_override(repo_root: Path) -> list[str]:
+    """Non-destructively copy the legacy model-insights user override.
+
+    Called after a successful main-repo install/pull. Never overwrites an
+    existing canonical override, never deletes the legacy copy, and never
+    raises so it cannot fail an install. Returns `migrate    ...` lines.
+    """
+    lines: list[str] = []
+    try:
+        for root in _repo_roots(repo_root):
+            legacy = root / MODEL_INSIGHTS_LEGACY_OVERRIDE_REL
+            if not legacy.is_file():
+                continue
+            canonical = root / MODEL_INSIGHTS_CANONICAL_OVERRIDE_REL
+            try:
+                legacy_bytes = legacy.read_bytes()
+            except OSError as exc:
+                lines.append(
+                    f"migrate    could not read {MODEL_INSIGHTS_LEGACY_OVERRIDE_REL.as_posix()}: {exc}"
+                )
+                return lines
+            if canonical.exists():
+                try:
+                    canonical_bytes = canonical.read_bytes()
+                except OSError:
+                    canonical_bytes = None
+                if canonical_bytes == legacy_bytes:
+                    lines.append("migrate    override already canonical (legacy copy kept)")
+                else:
+                    lines.append(
+                        "migrate    CONFLICT: both legacy and canonical override exist; kept both — reconcile manually"
+                    )
+                return lines
+            temp = canonical.with_name(f".{canonical.name}.{os.getpid()}.tmp")
+            try:
+                canonical.parent.mkdir(parents=True, exist_ok=True)
+                temp.write_bytes(legacy_bytes)
+                os.replace(temp, canonical)
+            except OSError as exc:
+                temp.unlink(missing_ok=True)
+                lines.append(
+                    f"migrate    could not copy override to {MODEL_INSIGHTS_CANONICAL_OVERRIDE_REL.parent.as_posix()}/: {exc}"
+                )
+                return lines
+            lines.append(
+                "migrate    model_insights.override.json -> plugins/c4f-plugin/src/modules/model-insights/"
+            )
+            lines.append(
+                "migrate    legacy copy kept at plugins/model-insights/model_insights.override.json — remove after verifying the new path"
+            )
+            return lines
+        return lines
+    except Exception as exc:  # noqa: BLE001 - migration must never fail an install
+        return [f"migrate    skipped ({exc})"]
 
 
 def _install_one(target: Target, deps: bool, config: bool,
@@ -707,11 +803,13 @@ def _install_one(target: Target, deps: bool, config: bool,
         return EXIT_MANUAL, [f"  blocked    {state}"]
 
     cloned = False
+    installed_ok = False
     if state in ("missing", "empty"):
         ok, message = _clone(target)
         if not ok:
             return EXIT_MANUAL, [f"  clone      FAILED: {message}"]
         cloned = True
+        installed_ok = True
         changed_repos.add(target.name)
         lines.append(f"  clone      ok -> {git(target.path, 'rev-parse', '--short', 'HEAD')[1]}")
 
@@ -727,6 +825,7 @@ def _install_one(target: Target, deps: bool, config: bool,
             code = EXIT_MANUAL
             lines.append(f"  update     FAILED: {err or out}")
         else:
+            installed_ok = True
             new = git(target.path, "rev-parse", "--short", "HEAD")[1]
             _, commits, _ = git(target.path, "rev-list", "--count", f"{old}..{new}")
             _, files, _ = git(target.path, "diff", "--name-only", f"{old}..{new}")
@@ -737,6 +836,7 @@ def _install_one(target: Target, deps: bool, config: bool,
             if len(changed) > 8:
                 lines.append(f"    (+{len(changed) - 8} more)")
     elif snap.verdict in ("up-to-date", "local-changes"):
+        installed_ok = True
         lines.append(f"  state      {snap.verdict} at {snap.head}")
     else:
         code = EXIT_MANUAL
@@ -752,6 +852,12 @@ def _install_one(target: Target, deps: bool, config: bool,
         cfg_state, cfg_code = _ensure_config(target.path, config)
         lines.append(f"  config     {cfg_state}")
         code = max(code, cfg_code)
+        if installed_ok:
+            try:
+                migrate_lines = migrate_model_insights_override(target.path)
+            except Exception as exc:  # noqa: BLE001 - migration must never fail an install
+                migrate_lines = [f"migrate    skipped ({exc})"]
+            lines.extend(f"  {line}" for line in migrate_lines)
         missing = [n for n in ("cli.json", "service.json") if not (target.path / n).exists()]
         if missing:
             lines.append(f"  local      {', '.join(missing)} absent — credentials, created by the OpenCode CLI, never from git")
