@@ -319,18 +319,24 @@ Stdio proxy:
 ## Tests
 
 ```bash
+# Type-check both plugin entrypoints (replaces the old tsc --noEmit; there is no TS/tsconfig)
+npm run typecheck
+
 # All MCP plugin tests (temporary state and ports; never touches the real daemon)
-node --test plugins/opencode-mcp/test/*.test.js
+node --test "plugins/opencode-mcp/test/*.test.js"
 
 # Live daemon checks (opt-in; requires a running OpenCode service)
-OPENCODE_MCP_LIVE=1 node --test plugins/opencode-mcp/test/live.test.js
+OPENCODE_MCP_LIVE=1 node --test "plugins/opencode-mcp/test/live.test.js"
 
 # Python harness helpers
 python3 -m py_compile cross-harness/sync.py
 python3 cross-harness/sync.py --help
 python3 cross-harness/sync.py --print-mcp
 
-# Existing repository plugin tests (must stay green)
-node --test plugins/c4f-plugin/test/*.test.js
-node --test plugins/model-insights/tests/**/*.test.js
+# Other repository plugin tests (must stay green; model-insights is now a c4f-plugin module)
+node --test "plugins/c4f-plugin/test/**/*.test.js"
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s plugins/c4f-plugin/test -p "test_*.py"
 ```
+
+The former standalone `plugins/model-insights` plugin no longer exists; its tests live under
+`plugins/c4f-plugin/test/model-insights/**` and run with the recursive `c4f-plugin` command above.

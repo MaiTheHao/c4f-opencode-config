@@ -3,7 +3,7 @@
 **OpenCode 2.x configuration bundle for development and research — agents, skills, plugins, and supporting tools.**
 
 [![OpenCode 2.x](https://img.shields.io/badge/OpenCode-2.x-1f6feb?style=for-the-badge)](https://opencode.ai)
-[![Version](https://img.shields.io/badge/version-3.4.2-2ea043?style=for-the-badge)](package.json)
+[![Version](https://img.shields.io/badge/version-3.5.0-2ea043?style=for-the-badge)](package.json)
 [![MIT License](https://img.shields.io/badge/license-MIT-yellow?style=for-the-badge)](LICENSE)
 [![Install guide](https://img.shields.io/badge/install-guide-8957e5?style=for-the-badge)](INSTALLATION.md)
 
@@ -21,18 +21,18 @@
 
 ## Key features
 
-- **Peer-to-peer swarm** — agents coordinate through the board and direct messages, with synchronization tools (`swarm`, `post_message`, `read_board`, `swarm_wait`), `/swarm` command, and session-created `swarm/<id>` agents.
+- **Peer-to-peer swarm** — agents coordinate through the board and direct messages, with synchronization tools (`swarm`, `post_message`, `read_board`, `swarm_wait`), `/swarm` command, and session-created `swarm/<id>` agents. Setup is RAM-only; the board database and git shared-root work resolve lazily on first `/swarm` activation, and the four swarm tools are only visible to active swarm members.
 - **Preconfigured agent set** — agents for planning, part-by-part execution, and review; research agents that split tasks, gather sources, and verify conclusions; specialized agents for analysis, critique, review, worker, and web research.
 - **Code/docs search** — `code_retrieval` tool using Tree-sitter AST + BM25 over a SQLite FTS5 index, supporting Java, TypeScript/JavaScript, Python, YAML, Markdown, JSON, HTML, CSS, and XML.
-- **Bundled plugins** — `c4f-plugin` provides swarm, `code_retrieval`, repo update checks, and Decision Port API; `model-insights` injects model recommendations as system context and provides compact read-only runtime queries for availability, pricing, classification, and variants; `opencode-mcp` embeds an MCP server in the OpenCode service lifecycle for external harnesses.
+- **Bundled plugins** — `c4f-plugin` provides five modules under one registry: `decision` (Decision Port API), `code-retrieval`, `update-check`, `model-insights` (system-context recommendations + compact read-only runtime model queries), and `swarm`; `opencode-mcp` embeds an MCP server in the OpenCode service lifecycle for external harnesses.
+- **Leaf-aware context pipeline** — one `context` hook composes fixed slots; leaf subagents receive no `<model_recommendations>` block, no `model_insights` tool schema, and no update-check advisory (they keep `code_retrieval`).
 - **Supporting skills** — `agent-team` orchestrates subagents and reuses sessions; `c4f-agent-optimize` audits/refactors agent configuration; `metric` reads OpenCode session metrics via the official HTTP API.
 - **Safe install and update** — a single command bootstraps/updates the config and skills repo; fast-forward only and stops when local changes are detected and need handling.
 
 ## Components & documentation
 
 - **Install, download/update, local configuration, and troubleshooting:** [INSTALLATION.md](INSTALLATION.md)
-- **`c4f-plugin` plugin** (swarm, `code_retrieval`, update checks, Decision Port API): [plugins/c4f-plugin/README.md](plugins/c4f-plugin/README.md)
-- **`model-insights` plugin** (system-context recommendations + read-only runtime queries): [plugins/model-insights/README.md](plugins/model-insights/README.md)
+- **`c4f-plugin` plugin** (five modules: decision, code-retrieval, update-check, model-insights, swarm): [plugins/c4f-plugin/README.md](plugins/c4f-plugin/README.md)
 - **`opencode-mcp` plugin** (embedded MCP server + stdio proxy): [plugins/opencode-mcp/README.md](plugins/opencode-mcp/README.md)
 
 ## License

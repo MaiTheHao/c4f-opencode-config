@@ -39,7 +39,8 @@ The `install` command sets up the first time and is also used for later updates;
 | Path is not a git repo and not empty | **Refuse**; do not move, rename, or delete anything, only print manual steps |
 | Dependencies | Run `npm install` when `package.json` exists and `node_modules` is missing, or `package.json`/`package-lock.json` changed since the previous install; `--no-deps` skips this |
 | Configuration | Create `opencode.jsonc` (`$schema`, `experimental.subagent_depth: 2`) **only when it does not exist**; never overwrite an existing file; `--no-config` skips this |
-| Warning cache | Clear entries for the repos that were just cloned/pulled from the update cache so the next OpenCode launch does not report them as behind |
+| Warning cache | Clear entries for the repos that were just cloned/pulled from the update cache (`$XDG_CACHE_HOME/opencode/c4f-update-check-state.json`, reading legacy `c4f-update-state.json` if only that exists) so the next OpenCode launch does not report them as behind |
+| Override migration | Non-destructive: if a legacy `plugins/model-insights/model_insights.override.json` exists, copy it byte-for-byte to the canonical merged path `plugins/c4f-plugin/src/modules/model-insights/model_insights.override.json` when absent (printing `migrate` lines); the legacy file stays in place. When both exist and differ, keep both and print a conflict line; never overwrite |
 
 The two repos are handled independently: `main` being blocked does not stop the `skills` install.
 
@@ -94,8 +95,9 @@ Update only one repo with `install --only main` or `install --only skills`. The 
 
 - The script is **fast-forward only**. A tree with local changes (`dirty`), a diverged branch (`diverged`), an untracked file clash (`untracked-clash`), unpushed local commits (`ahead-only`), or an in-progress merge/rebase will stop so the user can decide.
 - The script does not automatically `stash`, `reset`, `clean`, `checkout`, or resolve conflicts; it does not stage, commit, or push. Do not use `git reset --hard`, `git checkout -- .`, `git clean -fd`, or `git stash drop` without per-path approval.
-- Never overwrite `opencode.jsonc`, `cli.json`, `service.json`, `local/`; do not delete `node_modules` (`npm install` runs only when missing or when manifests changed).
+- Never overwrite `opencode.jsonc`, `cli.json`, `service.json`, `local/`, or a user model-insights override (`plugins/c4f-plugin/src/modules/model-insights/model_insights.override.json` and the legacy `plugins/model-insights/model_insights.override.json`); do not delete `node_modules` (`npm install` runs only when missing or when manifests changed).
 - Do not modify agent, skill, or plugin files during install/update.
+- In v3.5 the tracked `plugins/model-insights/*.json` files are removed upstream because `model-insights` is now a module inside `c4f-plugin`. Before updating, copy any local customizations of the old tracked `model_insights.json` into `model_insights.override.json` (legacy or canonical path); the installer's non-destructive migration copies the legacy override to the canonical module directory and never deletes the legacy copy.
 - Only report installation success when the command returns **exit code 0**. If there is an error or a status that needs manual handling, state the exact cause and next step; do not reset, clean, stash, or overwrite local data on your own.
 
 The detailed manual handling procedure is in [`skills/c4f-update/references/manual-update.md`](skills/c4f-update/references/manual-update.md).
@@ -104,7 +106,9 @@ The detailed manual handling procedure is in [`skills/c4f-update/references/manu
 
 - `opencode.jsonc` contains machine-specific settings and is not committed to Git. Keep a backup if needed; the script only creates the file when it does not yet exist and never overwrites it.
 - `cli.json` and `service.json` are credentials created by the OpenCode CLI and do not come from Git.
-- `local/` is gitignored and used for runtime data.
+- `local/` is gitignored and used for runtime data. v3.5 canonical runtime paths are `local/agents/swarm/board.db` and `local/agents/code-retrieval/code_bm25.db`; existing legacy files (`local/agents/swarm_state/bus.db`, `local/agents/retrieval/code_bm25.db`) are read in place when the canonical file is absent, with no destructive move.
+- `plugins/c4f-plugin/src/modules/model-insights/model_insights.override.json` is gitignored and is the canonical user override for model recommendations (whole-catalog replacement). The legacy `plugins/model-insights/model_insights.override.json` is read only when the canonical override is absent.
+- `plugins/c4f-plugin/src/modules/model-insights/model_insights.json` is the tracked default catalog; `model_insights.override.example.json` beside it is the documented example override format.
 
 ## Troubleshooting
 
