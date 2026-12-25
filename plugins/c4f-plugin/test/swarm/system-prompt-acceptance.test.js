@@ -1,8 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as prompts from '../../src/modules/swarm/adapters/opencode-plugin/prompts.js';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { registerHooks } from '../../src/modules/swarm/adapters/opencode-plugin/hooks.js';
 import { registerTools } from '../../src/modules/swarm/adapters/opencode-plugin/tools.js';
+import { setup as pluginSetup } from '../../src/setup.js';
+import { createBoundedLru } from '../../src/shared/index.js';
+import * as swarmModule from '../../src/modules/swarm/index.js';
 
 function makeHookCtx() {
   const hooks = {};
@@ -99,8 +105,8 @@ test('acceptance: prompt budget and forbidden legacy tokens', () => {
   const owner = prompts.swarmSystemPrompt({ role: 'owner' });
   assert.equal(peer.includes(prompts.SWARM_TOOL_REFERENCE), true);
   assert.equal(owner.includes(prompts.SWARM_TOOL_REFERENCE), true);
-  assert.equal(peer.length <= 5800, true, `peer length ${peer.length}`);
-  assert.equal(owner.length <= 5800, true, `owner length ${owner.length}`);
+  assert.equal(peer.length <= 3200, true, `peer length ${peer.length}`);
+  assert.equal(owner.length <= 3200, true, `owner length ${owner.length}`);
   assert.equal(peer.split('[done]').length - 1, 1);
   for (const prompt of [peer, owner]) {
     assert.match(prompt, /never cherry-pick/);
@@ -217,4 +223,84 @@ test('acceptance: boardWakeText renders metadata once', () => {
   assert.match(text, /^\[board\] #4 POST from @lead in #main to @builder:\n/);
   assert.match(text, /\nbody line\n\nread_board for anything missed, then act\.$/);
   assert.equal(text.split('#4 POST from @lead in #main to @builder').length - 1, 1);
+});
+
+
+test('acceptance: pipeline keeps swarm then model sections byte-identical per session', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'c4f-swarm-accept-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const hooks = {};
+  const tools = [];
+  const commands = [];
+  const sent = [];
+  const ctx = {
+    location: { directory: root },
+    options: {},
+    permission: { assert: async () => {} },
+    agent: { list: async () => ({ data: [] }) },
+    model: { list: async () => ({ data: [] }) },
+    session: {
+      hook: async (name, callback) => {
+        hooks[name] = callback;
+        return { dispose: async () => {} };
+      },
+      create: async () => ({ id: 'ses-peer-1' }),
+      prompt: async (args) => { sent.push(args); },
+      interrupt: async () => {},
+    },
+    tool: {
+      transform: (callback) => {
+        callback({ add(tool) { tools.push(tool); } });
+        return { dispose: async () => {} };
+      },
+    },
+    command: {
+      transform: (callback) => {
+        callback({ add(command) { commands.push(command); } });
+        return { dispose: async () => {} };
+      },
+    },
+  };
+  const dispose = await pluginSetup(ctx, { swarm: swarmModule });
+  t.after(() => dispose());
+  const context = dispose.context;
+
+  // Model-insights contributor mock (slot 30) with a per-session snapshot LRU.
+  let configText = 'MODEL CONFIG A';
+  const snapshots = createBoundedLru({ max: 500 });
+  context.addContributor({
+    id: 'model-insights-mock',
+    slot: 30,
+    onContext: (event) => {
+      const sessionID = event.sessionID;
+      if (!snapshots.has(sessionID)) snapshots.set(sessionID, `<model_recommendations>${configText}</model_recommendations>`);
+      const text = snapshots.get(sessionID);
+      if (!event.system.some((part) => part.text === text)) {
+        event.system.push({ type: 'text', text });
+      }
+    },
+  });
+
+  // Activate the owner through the real `/swarm` command.
+  const start = commands.find((command) => command.name === 'swarm');
+  assert.ok(start);
+  await start.execute({ sessionID: 'ses-1', prompt: { text: 'plan the work' }, delivery: 'steer' });
+  assert.equal(sent.length, 1);
+
+  const modelContributor = context; // keep reference for clarity
+  assert.ok(modelContributor);
+  const event1 = { sessionID: 'ses-1', agent: 'primary', system: [{ type: 'text', text: 'HOST' }], messages: [] };
+  await hooks.context(event1);
+  const event2 = { sessionID: 'ses-1', agent: 'primary', system: [{ type: 'text', text: 'HOST' }], messages: [] };
+  await hooks.context(event2);
+  assert.equal(JSON.stringify(event1.system), JSON.stringify(event2.system));
+  assert.equal(event1.system[0].text, 'HOST');
+  assert.equal(event1.system[1].text, prompts.swarmSystemPrompt({ role: 'owner' }));
+  assert.match(event1.system[2].text, /^<model_recommendations>MODEL CONFIG A<\/model_recommendations>$/);
+
+  // Config change must not alter the existing session snapshot.
+  configText = 'MODEL CONFIG B';
+  const event3 = { sessionID: 'ses-1', agent: 'primary', system: [{ type: 'text', text: 'HOST' }], messages: [] };
+  await hooks.context(event3);
+  assert.equal(JSON.stringify(event1.system), JSON.stringify(event3.system));
 });

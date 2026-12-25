@@ -8,7 +8,8 @@ import { createWakeEngine } from '../../src/modules/swarm/core/wake-engine.js';
 import { createBoardService } from '../../src/modules/swarm/core/board-service.js';
 import { BusError } from '../../src/modules/swarm/contract/domain-errors.js';
 import { MEMBER_STATE } from '../../src/modules/swarm/contract/constants.js';
-import { validateSwarmAction } from '../../src/modules/swarm/contract/board-schemas.js';
+import { validateSwarmAction, LIMITS } from '../../src/modules/swarm/contract/board-schemas.js';
+import { truncateMessages } from '../../src/modules/swarm/core/helpers.js';
 
 function createSpyLimiter() {
   const calls = [];
@@ -267,14 +268,15 @@ test('readBoardRejectsOversizedSeqs', async (t) => {
   );
 });
 
-test('maxLengthPostIsReadable', async (t) => {
+test('maxLengthPostIsPreviewedAndReadable', async (t) => {
   const { service, space } = await setup(t);
   const text = 'a'.repeat(65536);
   await service.postMessage(space, 'coordinator', { text });
   const page = await service.readBoard(space, 'coordinator', { since: 0 });
   assert.equal(page.messages.length, 1);
-  assert.equal(page.messages[0].text.length, 65536);
-  assert.equal(page.messages[0].text, text);
+  assert.equal(page.messages[0].text.length, LIMITS.readBoardMessageTextChars + 1);
+  assert.equal(page.messages[0].text, `${'a'.repeat(LIMITS.readBoardMessageTextChars)}…`);
+  assert.equal(page.messages[0].textTruncated, true);
   assert.notEqual(page.truncated, true);
 
   const capped = await setup(t, { limits: { readBoardMaxBytes: 300 } });
@@ -422,4 +424,136 @@ test('configuredMaxAddBatchHonoredAndDefaultRejects17', async (t) => {
   );
   assert.equal(zero.records.prepare.length, 0);
   assert.equal(zero.backend.roster(zero.space).get('nobody'), null);
+});
+
+
+test('readBoardDefaultCapKeeps20x1KBUnder64KiB', async (t) => {
+  const { backend, service, space } = await setup(t);
+  backend.transaction(() => {
+    for (let i = 0; i < 20; i += 1) {
+      backend.log(space).append({
+        kind: 'POST',
+        from: 'coordinator',
+        text: `${String(i).padStart(2, '0')}-${'x'.repeat(996)}`,
+        channel: 'main',
+        time: 1000 + i,
+      });
+    }
+  });
+  const result = await service.readBoard(space, 'coordinator', {});
+  assert.equal(result.messages.length, 20);
+  assert.notEqual(result.truncated, true);
+  const bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+  assert.ok(bytes <= LIMITS.readBoardMaxBytes, `default read ${bytes} exceeds cap`);
+  assert.equal(result.messages.some((message) => message.textTruncated === true), false);
+});
+
+test('readBoardLargeBoardLimit500IsCappedAndFast', async (t) => {
+  const { backend, service, space } = await setup(t);
+  const text = 'y'.repeat(1200);
+  backend.transaction(() => {
+    for (let i = 0; i < 3500; i += 1) {
+      backend.log(space).append({
+        kind: 'POST',
+        from: 'coordinator',
+        text,
+        channel: 'main',
+        time: 1000 + i,
+      });
+    }
+  });
+  const started = Date.now();
+  const result = await service.readBoard(space, 'coordinator', { limit: 500 });
+  const elapsed = Date.now() - started;
+  const bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+  t.diagnostic(`read_board large bytes=${bytes} elapsed=${elapsed}ms kept=${result.messages.length}`);
+  assert.equal(result.truncated, true);
+  assert.equal(typeof result.nextSince, 'number');
+  assert.ok(bytes <= 66 * 1024, `large read ${bytes} bytes exceeds ~66KB`);
+  assert.ok(elapsed < 500, `large read took ${elapsed}ms`);
+  assert.ok(result.messages.length < 100);
+});
+
+test('readBoardTruncatedBranchMentionScanIsBoundedTo100', async (t) => {
+  const { backend, service, space } = await setup(t, {
+    limits: { readBoardMaxBytes: 700 },
+  });
+  backend.transaction(() => {
+    for (let i = 0; i < 12; i += 1) {
+      backend.log(space).append({
+        kind: 'POST',
+        from: 'coordinator',
+        text: `${i}-${'z'.repeat(400)}`,
+        channel: 'main',
+        time: 1000 + i,
+      });
+    }
+  });
+  const seenFilters = [];
+  const originalLog = backend.log.bind(backend);
+  backend.log = (targetSpace) => {
+    const store = originalLog(targetSpace);
+    const originalReadFiltered = store.readFiltered.bind(store);
+    store.readFiltered = (filter = {}) => {
+      seenFilters.push({ ...filter });
+      return originalReadFiltered(filter);
+    };
+    return store;
+  };
+  const result = await service.readBoard(space, 'coordinator', { since: 0 });
+  assert.equal(result.truncated, true);
+  const truncatedBranch = seenFilters.find((filter) => (
+    filter.since === result.nextSince && filter.limit !== undefined && filter.limit !== 1
+  ));
+  assert.ok(truncatedBranch, 'truncated branch ran a bounded readFiltered');
+  assert.equal(truncatedBranch.limit, 100);
+});
+
+test('truncateMessagesIsSinglePassAndMatchesLegacySemantics', () => {
+  const legacy = (messages, maxBytes) => {
+    const list = Array.isArray(messages) ? messages : [];
+    if (list.length === 0) return { messages: [], truncated: false };
+    const kept = [list[0]];
+    for (let i = 1; i < list.length; i += 1) {
+      const candidate = [...kept, list[i]];
+      if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= maxBytes) kept.push(list[i]);
+      else return { messages: kept, truncated: true };
+    }
+    return { messages: kept, truncated: false };
+  };
+  const samples = [
+    [],
+    [{ seq: 1, text: 'a' }],
+    Array.from({ length: 12 }, (_, i) => ({ seq: i + 1, text: 'x'.repeat(50 + i) })),
+    Array.from({ length: 6 }, (_, i) => ({ seq: i + 1, text: `${i}` })),
+  ];
+  for (const list of samples) {
+    for (const cap of [10, 80, 120, 300, 1000, 4096]) {
+      assert.deepEqual(truncateMessages(list, cap), legacy(list, cap), `cap ${cap}`);
+    }
+  }
+  const big = Array.from({ length: 500 }, (_, i) => ({
+    seq: i + 1,
+    from: 'coordinator',
+    kind: 'POST',
+    channel: 'main',
+    time: 1000 + i,
+    text: 'q'.repeat(1200),
+  }));
+  const started = Date.now();
+  const result = truncateMessages(big, LIMITS.readBoardMaxBytes);
+  const elapsed = Date.now() - started;
+  assert.equal(result.truncated, true);
+  assert.equal(truncateMessages(big, 10_000_000).truncated, false);
+  assert.ok(elapsed < 100, `single-pass truncate took ${elapsed}ms`);
+});
+
+test('readBoardTextPreviewIsConfigurable', async (t) => {
+  const { service, space } = await setup(t, {
+    limits: { readBoardMessageTextChars: 10 },
+  });
+  await service.postMessage(space, 'coordinator', { text: 'abcdefghijklmnop' });
+  const page = await service.readBoard(space, 'coordinator', { since: 0 });
+  assert.equal(page.messages[0].text, 'abcdefghij…');
+  assert.equal(page.messages[0].textTruncated, true);
 });

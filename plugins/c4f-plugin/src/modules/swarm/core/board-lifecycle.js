@@ -3,7 +3,7 @@ import { MEMBER_STATE, SPACE_STATE } from '../contract/constants.js';
 import { ensureCoordinatorSpace } from './spaces.js';
 import { findLatestUndeliveredCandidate, isOwner, resolveCaller } from './board-support.js';
 
-export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue, instructions }) {
+export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue, instructions, sessionHooks }) {
   async function putRole(sessionID, role) {
     if (!instructions || typeof instructions.putRole !== 'function') return;
     try {
@@ -29,9 +29,24 @@ export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue, 
       ensureCoordinatorSpace(backend, { sessionID, rootDir: dir, clock: now }));
     if (Array.isArray(result.pruned) && result.pruned.length > 0) {
       wakeEngine.invalidateSpaces(result.pruned);
+      for (const prunedSpace of result.pruned) {
+        try {
+          sessionHooks?.onSpaceClosed?.(prunedSpace);
+        } catch {
+          // Activation callbacks are best effort.
+        }
+      }
     }
     wakeEngine.noteMember(result.member);
     wakeEngine.resolveSession(sessionID);
+    try {
+      sessionHooks?.onMemberAdded?.(
+        result.space && typeof result.space === 'object' ? result.space.id : result.space,
+        result.member,
+      );
+    } catch {
+      // Activation callbacks are best effort.
+    }
     await putRole(sessionID, 'owner');
     return {
       space: result.space,
@@ -222,6 +237,11 @@ export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue, 
         return backend.spaces.close(space, { closedAt: now() });
       });
       wakeEngine.invalidateSpace(space);
+      try {
+        sessionHooks?.onSpaceClosed?.(space);
+      } catch {
+        // Activation callbacks are best effort.
+      }
       for (const sessionID of sessionIDs) {
         await removeRole(sessionID);
       }

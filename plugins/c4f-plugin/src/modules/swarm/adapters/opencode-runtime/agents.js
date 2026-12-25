@@ -1,4 +1,4 @@
-import fs from 'node:fs';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 
@@ -183,19 +183,25 @@ export function parseFrontmatter(src) {
   return fm;
 }
 
-function isDir(p) {
+async function isDir(p) {
   try {
-    return fs.statSync(p).isDirectory();
+    return (await fs.stat(p)).isDirectory();
   } catch {
     return false;
   }
 }
 
-function walk(dir) {
+async function walk(dir) {
   const out = [];
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+  let entries;
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...walk(full));
+    if (entry.isDirectory()) out.push(...await walk(full));
     else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) out.push(full);
   }
   return out;
@@ -205,12 +211,18 @@ function toAgentId(dir, file) {
   return path.relative(dir, file).replace(/\.md$/i, '').split(path.sep).join('/');
 }
 
-function scanDirs(dirs, scope) {
+async function scanDirs(dirs, scope) {
   const rows = [];
   for (const dir of dirs) {
-    if (!isDir(dir)) continue;
-    for (const file of walk(dir)) {
-      const fm = parseFrontmatter(fs.readFileSync(file, 'utf8'));
+    if (!(await isDir(dir))) continue;
+    for (const file of await walk(dir)) {
+      let content;
+      try {
+        content = await fs.readFile(file, 'utf8');
+      } catch {
+        continue;
+      }
+      const fm = parseFrontmatter(content);
       rows.push({
         id: toAgentId(dir, file),
         mode: fm.mode,
@@ -223,8 +235,35 @@ function scanDirs(dirs, scope) {
   return rows;
 }
 
-export function discoverAgents(options = {}) {
+const DISCOVERY_CACHE = new Map();
+const DISCOVERY_TTL_MS = 60000;
+const DISCOVERY_CACHE_MAX = 8;
+
+function cacheKey(options) {
   const opts = options && typeof options === 'object' ? options : {};
+  return JSON.stringify({
+    filter: opts.filter === 'all' ? 'all' : 'primary',
+    projectOnly: Boolean(opts.projectOnly),
+    globalOnly: Boolean(opts.globalOnly),
+    platform: opts.platform ?? process.platform,
+    globalDirs: opts.globalDirs ?? opts.global ?? null,
+    projectDir: opts.projectDir ?? opts.cwd ?? process.cwd(),
+  });
+}
+
+export function clearDiscoveryCache() {
+  DISCOVERY_CACHE.clear();
+}
+
+export async function discoverAgents(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const now = typeof opts.now === 'function' ? opts.now() : Date.now();
+  const key = cacheKey(opts);
+  const cached = DISCOVERY_CACHE.get(key);
+  if (cached && now - cached.at < (Number(opts.ttlMs) > 0 ? Number(opts.ttlMs) : DISCOVERY_TTL_MS)) {
+    return cached.result;
+  }
+
   const filter = opts.filter === 'all' ? 'all' : 'primary';
   const projectOnly = Boolean(opts.projectOnly);
   const globalOnly = Boolean(opts.globalOnly);
@@ -246,49 +285,46 @@ export function discoverAgents(options = {}) {
 
   const projectDir = path.resolve(opts.projectDir ?? opts.cwd ?? process.cwd());
 
-  // --- Global agents ---
   const globalRows = projectOnly
     ? []
-    : scanDirs(
+    : await scanDirs(
         globalDirs.flatMap((d) => AGENT_SUBDIRS.map((s) => path.join(d, s))),
         'global',
       );
 
-  // --- Project agents: walk up from projectDir, nearest first ---
   const projectAgentDirs = [];
   if (!globalOnly) {
     let dir = projectDir;
     for (;;) {
       for (const sub of AGENT_SUBDIRS) {
         const agentDir = path.join(dir, '.opencode', sub);
-        if (isDir(agentDir)) projectAgentDirs.push(agentDir);
+        if (await isDir(agentDir)) projectAgentDirs.push(agentDir);
       }
       const parent = path.dirname(dir);
-      if (parent === dir) break; // filesystem root (POSIX "/" or Windows "C:\\")
+      if (parent === dir) break;
       dir = parent;
     }
   }
-  const projectRows = scanDirs(projectAgentDirs, 'project');
+  const projectRows = await scanDirs(projectAgentDirs, 'project');
 
-  // --- Merge: project > global; nearest project > farther project; first global wins ---
   const merged = new Map();
   const shadowed = [];
   for (const r of projectRows) {
     const existing = merged.get(r.id);
-    if (existing && existing.scope === 'project') continue; // nearest project dir wins
+    if (existing && existing.scope === 'project') continue;
     if (existing && existing.scope === 'global') shadowed.push(existing);
     merged.set(r.id, r);
   }
   for (const r of globalRows) {
-    if (!merged.has(r.id)) merged.set(r.id, r); // project already wins if present
-    else shadowed.push(r); // project override or earlier global candidate wins
+    if (!merged.has(r.id)) merged.set(r.id, r);
+    else shadowed.push(r);
   }
 
   const agents = [...merged.values()]
     .filter((a) => filter === 'all' || a.mode === 'primary' || a.mode === 'all')
     .sort((a, b) => a.id.localeCompare(b.id) || a.scope.localeCompare(b.scope));
 
-  return {
+  const result = {
     platform,
     filter,
     globalDirs,
@@ -297,8 +333,17 @@ export function discoverAgents(options = {}) {
     agents,
     shadowed,
   };
+  DISCOVERY_CACHE.delete(key);
+  DISCOVERY_CACHE.set(key, { at: now, result });
+  while (DISCOVERY_CACHE.size > DISCOVERY_CACHE_MAX) {
+    const oldest = DISCOVERY_CACHE.keys().next().value;
+    if (oldest === undefined) break;
+    DISCOVERY_CACHE.delete(oldest);
+  }
+  return result;
 }
 
-export function listAgents(options = {}) {
-  return discoverAgents(options).agents;
+export async function listAgents(options = {}) {
+  const result = await discoverAgents(options);
+  return result.agents;
 }

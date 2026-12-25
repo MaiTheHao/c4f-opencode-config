@@ -13,6 +13,7 @@ import { listAgents as discoverAgentRows } from './agents.js';
 
 const CHAT_MODEL_TYPES = ['chat'];
 const PRIMARY_MODES = new Set(['primary', 'all']);
+export const AGENT_CACHE_TTL_MS = 60000;
 
 function deterministicMessageId(kind, parts) {
   const hash = createHash('sha256')
@@ -56,8 +57,13 @@ function mapNativeRow(row, { includeLocation = false } = {}) {
   return mapped;
 }
 
-export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry } = {}) {
+export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry, now: nowOption, agentCacheTtlMs } = {}) {
   let primaryAgentsCache = [];
+  let primaryAgentsAt = null;
+  const now = typeof nowOption === 'function' ? nowOption : Date.now;
+  const cacheTtlMs = Number.isFinite(agentCacheTtlMs) && agentCacheTtlMs >= 0
+    ? agentCacheTtlMs
+    : AGENT_CACHE_TTL_MS;
 
   async function loadChatModels() {
     try {
@@ -409,7 +415,7 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry } = {}) 
 
   async function listAgents(options = {}) {
     try {
-      return discoverAgentRows(scanOptions(options));
+      return await discoverAgentRows(scanOptions(options));
     } catch {
       return [];
     }
@@ -468,7 +474,7 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry } = {}) 
     } else {
       let scanned = [];
       try {
-        scanned = discoverAgentRows(scanOptions(options));
+        scanned = await discoverAgentRows(scanOptions(options));
       } catch {
         scanned = [];
       }
@@ -478,6 +484,7 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry } = {}) 
     }
     const merged = mergeAgentRows(nativeRows);
     primaryAgentsCache = merged.map((row) => ({ ...row }));
+    primaryAgentsAt = now();
     return merged.map((row) => ({ ...row }));
   }
 
@@ -485,12 +492,20 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry } = {}) 
     return primaryAgentsCache.map((row) => ({ ...row }));
   }
 
+  function hasFreshPrimaryAgents() {
+    if (primaryAgentsCache.length === 0) return false;
+    if (primaryAgentsAt === null) return true;
+    return now() - primaryAgentsAt < cacheTtlMs;
+  }
+
   async function resolveAgentId(requested) {
     const raw = typeof requested === 'string' ? requested.trim() : '';
     if (raw.length === 0) {
       throw new BusError('INVALID_ACTION', { field: 'agent' });
     }
-    const agents = await listPrimaryAgents();
+    const agents = hasFreshPrimaryAgents()
+      ? peekPrimaryAgents()
+      : await listPrimaryAgents();
     const match = agents.find(
       (row) => row.id === raw && isPrimaryMode(row.mode) && row.hidden !== true,
     );
@@ -512,6 +527,10 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry } = {}) 
     listAgents,
     listPrimaryAgents,
     peekPrimaryAgents,
+    hasFreshPrimaryAgents,
     resolveAgentId,
+    get primaryAgentsAt() {
+      return primaryAgentsAt;
+    },
   };
 }

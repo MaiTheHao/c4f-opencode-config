@@ -14,6 +14,7 @@
 
 import { BusError } from '../../contract/domain-errors.js';
 import { disposeAll } from '../../../../shared/index.js';
+import { withBusyRetry } from '../../core/helpers.js';
 import { SWARM_TOOL_REFERENCE, WORKSPACE_LANDING_TEXT } from './prompts.js';
 
 const SWARM_DESCRIPTION =
@@ -151,7 +152,7 @@ function needsWorkspaceLanding(input, result) {
     && result.peers.some((peer) => peer?.workspace === 'share');
 }
 
-export function registerTools(ctx, { boardService, runtime } = {}) {
+export function registerTools(ctx, { boardService, runtime, ensureReady } = {}) {
   const registrations = [];
 
   function addTool(toolInfo) {
@@ -163,6 +164,7 @@ export function registerTools(ctx, { boardService, runtime } = {}) {
   }
 
   async function guardedExecute(toolName, sessionID, run) {
+    if (typeof ensureReady === 'function') await ensureReady();
     const resolved = boardService.resolveSession(sessionID);
     if (resolved) {
       await ctx.permission.assert({
@@ -191,7 +193,7 @@ export function registerTools(ctx, { boardService, runtime } = {}) {
       }
       const sessionID = context?.sessionID;
       const result = await guardedExecute('swarm', sessionID, (resolved) =>
-        boardService.swarm(resolved.space, resolved.member, input ?? {}));
+        withBusyRetry(() => boardService.swarm(resolved.space, resolved.member, input ?? {})));
       const payload = input?.action === 'add' && needsWorkspaceLanding(input, result)
         ? { ...result, workspaceLanding: WORKSPACE_LANDING_TEXT }
         : result;
@@ -207,7 +209,7 @@ export function registerTools(ctx, { boardService, runtime } = {}) {
     async execute(input, context) {
       const sessionID = context?.sessionID;
       const result = await guardedExecute('post_message', sessionID, (resolved) =>
-        boardService.postMessage(resolved.space, resolved.member, input ?? {}));
+        withBusyRetry(() => boardService.postMessage(resolved.space, resolved.member, input ?? {})));
       return serializeResult(result);
     },
   });
@@ -220,7 +222,7 @@ export function registerTools(ctx, { boardService, runtime } = {}) {
     async execute(input, context) {
       const sessionID = context?.sessionID;
       const result = await guardedExecute('read_board', sessionID, (resolved) =>
-        boardService.readBoard(resolved.space, resolved.member, input ?? {}));
+        withBusyRetry(() => boardService.readBoard(resolved.space, resolved.member, input ?? {})));
       return serializeResult(result);
     },
   });
@@ -233,9 +235,16 @@ export function registerTools(ctx, { boardService, runtime } = {}) {
     async execute(input, context) {
       const sessionID = context?.sessionID;
       const result = await guardedExecute('swarm_wait', sessionID, (resolved) =>
-        boardService.swarmWait(resolved.space, resolved.member, input ?? {}));
+        withBusyRetry(() => boardService.swarmWait(resolved.space, resolved.member, input ?? {})));
       if (result?.parked === true) {
-        await runtime.interruptTurn(sessionID);
+        try {
+          await runtime.interruptTurn(sessionID);
+        } catch (err) {
+          return serializeResult({
+            ...result,
+            interruptWarning: err && typeof err.message === 'string' ? err.message : String(err),
+          });
+        }
       }
       return serializeResult(result);
     },

@@ -103,7 +103,7 @@ test('hooksUnshiftSwarmPromptForLivePeer', async () => {
   }
 });
 
-test('hooksPushHeadNoticeIntoSystemWhenNoMessages', async () => {
+test('hooksSkipHeadNoticeWhenNoUserTailAndNeverMutateSystem', async () => {
   const { ctx, hooks } = makeHookCtx();
   const resolved = {
     'ses-peer': {
@@ -121,11 +121,34 @@ test('hooksPushHeadNoticeIntoSystemWhenNoMessages', async () => {
     system: [{ type: 'text', text: 'AGENT SYSTEM' }],
   };
   hooks.context(event);
-  assert.equal(event.system.length, 3);
+  assert.equal(event.system.length, 2);
   assert.equal(event.system[0].text, 'AGENT SYSTEM');
   assert.equal(event.system[1].text, prompts.swarmSystemPrompt({ role: 'peer' }));
-  assert.match(event.system[2].text, /^\[board\]/);
-  assert.equal(event.system[2].text, prompts.formatHeadNotice({ headSeq: 5, seenSeq: 2 }));
+  assert.equal(event.system.some((part) => /^\[board\]/.test(part.text)), false);
+
+  // Tail must be a user message with array content; assistant/string forms skip.
+  for (const messages of [
+    [{ role: 'assistant', content: [{ type: 'text', text: 'hi' }] }],
+    [{ role: 'user', content: 'plain string' }],
+    [{ role: 'user', content: [{ type: 'text', text: 'earlier' }] }, { role: 'assistant', content: [] }],
+  ]) {
+    const withMessages = {
+      sessionID: 'ses-peer',
+      system: [{ type: 'text', text: 'AGENT SYSTEM' }],
+      messages,
+    };
+    hooks.context(withMessages);
+    assert.equal(
+      withMessages.system.some((part) => /^\[board\]/.test(part.text)),
+      false,
+      'notice must never be pushed into event.system',
+    );
+    assert.equal(
+      messages.some((message) => Array.isArray(message.content)
+        && message.content.some((part) => /^\[board\]/.test(part.text))),
+      false,
+    );
+  }
 });
 
 test('hooksSkipClosedKilledAndNonSwarm', async () => {
@@ -463,7 +486,7 @@ test('rolePromptsEmbedSwarmToolReferenceWithoutPointerPhrases', () => {
   const task = prompts.swarmTaskPrompt({ task: 'ship it', space: 'sw-1' });
   assert.equal(owner.includes(reference), true);
   assert.equal(peer.includes(reference), true);
-  assert.equal(task.includes(reference), true);
+  assert.equal(task.includes(reference), false);
   for (const action of ['status', 'models', 'title', 'add', 'kill', 'model', 'channel']) {
     assert.match(reference, new RegExp(`\\b${action}\\b`));
   }
@@ -636,6 +659,7 @@ function createPluginCtx(root, events) {
   const updates = [];
   const ctx = {
     location: { directory: root },
+    permission: { assert: async () => {} },
     agent: {
       transform: async (callback) => {
         events.push('agent.transform');
@@ -695,7 +719,7 @@ function createPluginCtx(root, events) {
   return { ctx, hooks, tools, commands, updates };
 }
 
-test('pluginSetupRegistersAgentsThenWarmsAndTools', async (t) => {
+test('pluginSetupIsLazyThenActivatesAgentsAndTools', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'c4f-swarm-plugin-'));
   t.after(() => rm(root, { recursive: true, force: true }));
 
@@ -708,11 +732,11 @@ test('pluginSetupRegistersAgentsThenWarmsAndTools', async (t) => {
   const cleanup = await plugin.setup(ctx);
   t.after(() => cleanup());
 
-  assert.equal(events.indexOf('agent.transform') >= 0, true);
-  assert.equal(events.indexOf('agent.list') >= 0, true);
-  assert.equal(events.indexOf('agent.transform') < events.indexOf('agent.list'), true);
-  assert.equal(events.indexOf('agent.transform') < events.indexOf('tool.transform'), true);
-  assert.equal(updates.some((agent) => agent.id === 'swarm/probe' && agent.name === 'Probe'), true);
+  // Setup is RAM-only: no agent transform/list, no git/SQLite work.
+  assert.equal(events.includes('agent.transform'), false);
+  assert.equal(events.includes('agent.list'), false);
+  assert.equal(events.includes('tool.transform'), true);
+  assert.equal(events.includes('command.transform'), true);
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [
     'post_message',
     'read_board',
@@ -723,6 +747,24 @@ test('pluginSetupRegistersAgentsThenWarmsAndTools', async (t) => {
   assert.equal(typeof hooks.context, 'function');
   assert.equal(typeof hooks.compaction, 'function');
   assert.equal(typeof hooks['experimental.idle'], 'function');
+
+  // `/swarm` activates lazily: resolves shared root, registers swarm agents
+  // (when definitions exist) and creates the owner space without agent scan.
+  const startCommand = commands.find((command) => command.name === 'swarm');
+  await startCommand.execute({
+    sessionID: 'ses-owner',
+    prompt: { text: 'coordinate the work' },
+    delivery: 'steer',
+  });
+  assert.equal(events.includes('agent.transform'), true);
+  assert.equal(events.includes('agent.list'), false);
+  assert.equal(events.indexOf('agent.transform') > events.indexOf('tool.transform'), true);
+  assert.equal(updates.some((agent) => agent.id === 'swarm/probe' && agent.name === 'Probe'), true);
+
+  // A swarm action triggers the lazy primary-agent cache refresh.
+  const swarmTool = tools.find((tool) => tool.name === 'swarm');
+  await swarmTool.execute({ action: 'status' }, { sessionID: 'ses-owner' });
+  assert.equal(events.includes('agent.list'), true);
 
   const root2 = await mkdtemp(join(tmpdir(), 'c4f-swarm-plugin-min-'));
   t.after(() => rm(root2, { recursive: true, force: true }));
@@ -750,6 +792,7 @@ test('pluginSetupDisposesEveryRegistrationHandle', async (t) => {
   let toolCalls = 0;
   const ctx = {
     location: { directory: root },
+    permission: { assert: async () => {} },
     agent: {
       transform: async (callback) => {
         callback({ update() {} });
@@ -781,7 +824,6 @@ test('pluginSetupDisposesEveryRegistrationHandle', async (t) => {
   const cleanup = await plugin.setup(ctx);
   await cleanup();
   assert.deepEqual(disposed.sort(), [
-    'agent',
     'command',
     'hook:compaction',
     'hook:context',

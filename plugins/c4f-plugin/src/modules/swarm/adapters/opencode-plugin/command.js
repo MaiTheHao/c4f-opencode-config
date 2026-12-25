@@ -23,7 +23,7 @@ function taskTextOf(raw) {
   return typeof raw === 'string' ? raw.trim() : '';
 }
 
-export function registerCommand(ctx, { boardService, runtime, prompts } = {}) {
+export function registerCommand(ctx, { boardService, runtime, prompts, ensureReady, ensureReadyIfStateExists } = {}) {
   const texts = prompts ?? defaultPrompts;
 
   function senderFor(invocation) {
@@ -39,6 +39,7 @@ export function registerCommand(ctx, { boardService, runtime, prompts } = {}) {
       await send(texts.swarmUsageText);
       return;
     }
+    if (typeof ensureReady === 'function') await ensureReady();
     const result = await boardService.ensureCoordinator({ sessionID: invocation.sessionID });
     const space = spaceIdOf(result?.space);
     await send(texts.swarmTaskPrompt({ task, space }));
@@ -46,6 +47,13 @@ export function registerCommand(ctx, { boardService, runtime, prompts } = {}) {
 
   async function executeStatus(invocation = {}) {
     const send = senderFor(invocation);
+    if (typeof ensureReadyIfStateExists === 'function') {
+      const exists = await ensureReadyIfStateExists();
+      if (!exists) {
+        await send(texts.noSwarmText);
+        return;
+      }
+    }
     const resolved = boardService.resolveSession(invocation.sessionID);
     if (!resolved) {
       await send(texts.noSwarmText);
@@ -61,6 +69,13 @@ export function registerCommand(ctx, { boardService, runtime, prompts } = {}) {
 
   async function executeClose(invocation = {}) {
     const send = senderFor(invocation);
+    if (typeof ensureReadyIfStateExists === 'function') {
+      const exists = await ensureReadyIfStateExists();
+      if (!exists) {
+        await send(texts.noSwarmText);
+        return;
+      }
+    }
     const resolved = boardService.resolveSession(invocation.sessionID);
     if (!resolved) {
       await send(texts.noSwarmText);

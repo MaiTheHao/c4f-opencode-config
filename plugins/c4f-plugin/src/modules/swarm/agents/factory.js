@@ -1,7 +1,12 @@
-import _ from 'lodash';
 import { configError } from './config-error.js';
 
 export const SWARM_AGENT_PREFIX = 'swarm/';
+
+export function isPlainObject(value) {
+  if (!value || typeof value !== 'object') return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
 
 const ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const MODES = new Set(['primary', 'all', 'subagent']);
@@ -29,7 +34,7 @@ function assertKnownFields(value, allowed, label) {
 }
 
 function normalizeRule(rule, { label = 'permission rule' } = {}) {
-  if (!_.isPlainObject(rule)) {
+  if (!isPlainObject(rule)) {
     throw configError(`${label} must be an object`);
   }
   assertKnownFields(rule, RULE_FIELDS, label);
@@ -67,7 +72,7 @@ export function mergePermissionRules(...ruleLists) {
 }
 
 function normalizeModel(model) {
-  if (!_.isPlainObject(model)) {
+  if (!isPlainObject(model)) {
     throw configError('model must be an object');
   }
   assertKnownFields(model, MODEL_FIELDS, 'model');
@@ -96,7 +101,7 @@ function normalizePermissions(permissions) {
 }
 
 export function defineSwarmAgent(spec) {
-  if (!_.isPlainObject(spec)) {
+  if (!isPlainObject(spec)) {
     throw configError('swarm agent definition must be an object');
   }
   assertKnownFields(spec, ALLOWED_FIELDS, 'definition');

@@ -8,6 +8,8 @@ import { createWakeEngine } from '../../src/modules/swarm/core/wake-engine.js';
 import { createBoardService } from '../../src/modules/swarm/core/board-service.js';
 import { deliverWakeWithRetry } from '../../src/modules/swarm/core/wake-dispatch.js';
 import { createSwarmPlugin } from '../../src/modules/swarm/bootstrap/plugin.js';
+import { registerTools } from '../../src/modules/swarm/adapters/opencode-plugin/tools.js';
+import { createDiagnostics } from '../../src/shared/diagnostics.js';
 import { StoreError } from '../../src/modules/swarm/contract/domain-errors.js';
 import { MEMBER_STATE } from '../../src/modules/swarm/contract/constants.js';
 
@@ -102,7 +104,7 @@ async function setup(t, options = {}) {
     backend,
     wakeEngine,
     peerRuntime: runtime,
-    workspaceManager: createFakeWorkspace(records),
+    workspaceManager: options.workspaceManager ?? createFakeWorkspace(records),
     rateLimiter,
     clock,
     rootDir: root,
@@ -400,6 +402,7 @@ test('reconcileBootSkipsMissingSpaceAndPluginSetupSurvivesFailure', async (t) =>
   const root = await mkdtemp(join(tmpdir(), 'c4f-swarm-plugin-reconcile-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const tools = [];
+  let backendListCalls = 0;
   const ctx = {
     location: { directory: root },
     tool: {
@@ -422,12 +425,14 @@ test('reconcileBootSkipsMissingSpaceAndPluginSetupSurvivesFailure', async (t) =>
       hook: async () => ({ dispose: async () => {} }),
     },
   };
+  const diagnostics = createDiagnostics();
   const plugin = createSwarmPlugin({
     rootDir: root,
     definitions: [],
     backend: {
       spaces: {
         list: () => {
+          backendListCalls += 1;
           throw new Error('reconcile boom');
         },
       },
@@ -445,13 +450,115 @@ test('reconcileBootSkipsMissingSpaceAndPluginSetupSurvivesFailure', async (t) =>
       },
     },
     workspaceManager: {},
-  });
+  }, { diagnostics });
   const cleanup = await plugin.setup(ctx);
   t.after(() => cleanup());
+  // Lazy setup does not touch the backend or reconcile boot.
+  assert.equal(backendListCalls, 0);
+  assert.equal(diagnostics.list({ code: 'reconcile-failed' }).length, 0);
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [
     'post_message',
     'read_board',
     'swarm',
     'swarm_wait',
   ]);
+  // Activation performs reconcileBoot; failure is recorded, not fatal.
+  await cleanup.ensureReady();
+  assert.ok(backendListCalls > 0);
+  assert.equal(diagnostics.list({ code: 'reconcile-failed' }).length, 1);
+});
+
+test('wakeDispatchOrderIsPreservedWhenFirstDeliveryIsSlow', async (t) => {
+  const order = [];
+  let releaseFirst;
+  let firstStartedResolve;
+  const firstStarted = new Promise((resolve) => { firstStartedResolve = resolve; });
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  const { backend, service, space } = await setup(t, {
+    runtimeOverrides: {
+      async wakeMember(target) {
+        order.push(target.seq);
+        if (target.seq === 1) {
+          firstStartedResolve();
+          await firstGate;
+        }
+      },
+    },
+  });
+  seedPeer(backend, space, 'peer1', { sessionID: 'ses-peer1' });
+
+  const first = service.postMessage(space, 'coordinator', { text: '@peer1 first' });
+  await firstStarted;
+  const second = service.postMessage(space, 'coordinator', { text: '@peer1 second' });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(order, [1], 'second wake must wait behind first dispatch');
+  releaseFirst();
+  const [firstResult, secondResult] = await Promise.all([first, second]);
+  assert.equal(firstResult.seq, 1);
+  assert.equal(secondResult.seq, 2);
+  assert.deepEqual(order, [1, 2]);
+});
+
+test('slow workspace prepare does not block status or post_message', async (t) => {
+  let releasePrepare;
+  let prepareStartedResolve;
+  const prepareStarted = new Promise((resolve) => { prepareStartedResolve = resolve; });
+  const held = new Promise((resolve) => { releasePrepare = resolve; });
+  const workspaceManager = {
+    async prepare(input) {
+      prepareStartedResolve();
+      await held;
+      return {
+        mode: input.mode,
+        path: `/tmp/ws/${input.name}`,
+        branch: input.mode === 'inherit' ? null : `swarm/${input.space}/${input.name}`,
+        rootDir: input.rootDir,
+      };
+    },
+    async inspect() { return { dirty: false, unmerged: false, head: null }; },
+    async cleanup() { return { removed: true }; },
+  };
+  const { service, space } = await setup(t, { workspaceManager });
+  const addPromise = service.swarm(space, 'coordinator', {
+    action: 'add',
+    name: 'slowpeer',
+    brief: 'slow work',
+    workspace: 'share',
+  });
+  await prepareStarted;
+  const status = await service.swarm(space, 'coordinator', { action: 'status' });
+  assert.equal(status.members.length, 1);
+  const posted = await service.postMessage(space, 'coordinator', { text: 'still responsive' });
+  assert.equal(typeof posted.seq, 'number');
+  const read = await service.readBoard(space, 'coordinator', {});
+  assert.equal(read.messages.some((message) => message.text === 'still responsive'), true);
+  releasePrepare();
+  const added = await addPromise;
+  assert.equal(added.peers[0].name, 'slowpeer');
+});
+
+test('swarmWait returns interruptWarning when interruptTurn fails after park', async () => {
+  const tools = [];
+  const ctx = {
+    tool: {
+      transform: (callback) => {
+        callback({ add(tool) { tools.push(tool); } });
+      },
+    },
+    permission: { assert: async () => {} },
+  };
+  const boardService = {
+    resolveSession: () => ({ space: 'sw-1', member: { name: 'builder', addedBy: 'coordinator' } }),
+    swarmWait: async () => ({ parked: true }),
+  };
+  const runtime = {
+    interruptTurn: async () => { throw new Error('interrupt unavailable'); },
+  };
+  registerTools(ctx, { boardService, runtime });
+  const waitTool = tools.find((tool) => tool.name === 'swarm_wait');
+  assert.ok(waitTool);
+  const result = await waitTool.execute({ since: 0 }, { sessionID: 'ses-peer' });
+  const parsed = JSON.parse(result.content);
+  assert.equal(parsed.parked, true);
+  assert.match(parsed.interruptWarning, /interrupt unavailable/);
 });

@@ -1,5 +1,4 @@
-import _ from 'lodash';
-import { SWARM_AGENT_PREFIX } from './factory.js';
+import { SWARM_AGENT_PREFIX, isPlainObject } from './factory.js';
 import { configError } from './config-error.js';
 
 export function createSwarmAgentRegistry(definitions = []) {
@@ -9,7 +8,7 @@ export function createSwarmAgentRegistry(definitions = []) {
   const order = [];
   const byId = new Map();
   for (const definition of definitions) {
-    if (!_.isPlainObject(definition) || typeof definition.id !== 'string') {
+    if (!isPlainObject(definition) || typeof definition.id !== 'string') {
       throw configError('definition must be a normalized swarm agent');
     }
     if (byId.has(definition.id)) {

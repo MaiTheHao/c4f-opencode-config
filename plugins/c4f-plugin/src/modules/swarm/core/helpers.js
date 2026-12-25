@@ -83,15 +83,42 @@ export function toWorkspaceTarget({ space, mode, path, name, branch, rootDir }) 
 export function truncateMessages(messages, maxBytes) {
   const list = Array.isArray(messages) ? messages : [];
   if (list.length === 0) return { messages: [], truncated: false };
+  const limit = Number.isFinite(maxBytes) ? Math.max(0, maxBytes) : 0;
   const kept = [list[0]];
+  let bytes = 2 + Buffer.byteLength(JSON.stringify(list[0]), 'utf8');
   for (let i = 1; i < list.length; i += 1) {
-    const candidate = [...kept, list[i]];
-    const bytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8');
-    if (bytes <= maxBytes) {
-      kept.push(list[i]);
-    } else {
+    const item = list[i];
+    const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8');
+    // Array serialization adds one comma between items.
+    if (bytes + 1 + itemBytes > limit) {
       return { messages: kept, truncated: true };
     }
+    kept.push(item);
+    bytes += 1 + itemBytes;
   }
   return { messages: kept, truncated: false };
+}
+
+export function isBusyError(err) {
+  if (!err) return false;
+  const cause = String(err.details?.cause ?? err.cause ?? err.message ?? '');
+  if (!/SQLITE_BUSY|database is locked|SQLITE_LOCKED/i.test(cause)) return false;
+  return err.code === 'PERSIST_FAILED' || err.code === 'SQLITE_BUSY';
+}
+
+/** Retry an async write once after a short delay when SQLite reports BUSY. */
+export async function withBusyRetry(fn, { retries = 1, delayMs = 50 } = {}) {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= retries || !isBusyError(err)) throw err;
+      attempt += 1;
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, delayMs);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+      });
+    }
+  }
 }

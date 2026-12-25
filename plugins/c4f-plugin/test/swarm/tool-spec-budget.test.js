@@ -274,7 +274,7 @@ test('swarmToolReferenceIsExportedEmbeddedInRolePromptsAndCoversAllEnums', () =>
   const owner = prompts.swarmSystemPrompt({ role: 'owner' });
   const peer = prompts.swarmSystemPrompt({ role: 'peer' });
   const task = prompts.swarmTaskPrompt({ task: 'ship it', space: 'sw-1' });
-  for (const [label, text] of [['owner', owner], ['peer', peer], ['task', task]]) {
+  for (const [label, text] of [['owner', owner], ['peer', peer]]) {
     assert.equal(text.includes(reference), true, `${label} prompt omits SWARM_TOOL_REFERENCE`);
     assert.equal(
       text.split(reference).length - 1,
@@ -282,6 +282,7 @@ test('swarmToolReferenceIsExportedEmbeddedInRolePromptsAndCoversAllEnums', () =>
       `${label} prompt must include SWARM_TOOL_REFERENCE exactly once`,
     );
   }
+  assert.equal(task.includes(reference), false, 'task prompt must not re-embed the reference');
 
   const { tools } = collectRegisteredTools();
   const swarm = tools.find((tool) => tool.name === 'swarm');
@@ -296,126 +297,113 @@ test('swarmToolReferenceIsExportedEmbeddedInRolePromptsAndCoversAllEnums', () =>
   }
 });
 
-test('swarmToolReferencePreservesAllLegacyDescriptionAndPropertyInformation', () => {
+test('swarmToolReferencePreservesCriticalBehavioralFacts', () => {
   const corpus = [
     prompts.SWARM_TOOL_REFERENCE,
     prompts.swarmSystemPrompt({ role: 'owner' }),
     prompts.swarmSystemPrompt({ role: 'peer' }),
   ].join('\n');
 
-  // Every substantive fact carried by the pre-slimming tool descriptions and
-  // property descriptions (a6a7be1) must remain in the reference or role prompts.
-  const legacyFacts = [
-    ['roster and channels', /roster and channels/i],
-    ['same tools', /same tools/i],
-    ['owner anchors lifecycle', /owner \(member coordinator\) anchors lifecycle/i],
-    ['parent manages direct children', /parent manages its direct children/i],
+  const criticalFacts = [
+    ['same tools for all peers', /same all peers/i],
+    ['owner anchors lifecycle', /owner=member coordinator/i],
+    ['parent manages children', /parent manages children/i],
+    ['owner-only title/close/archive', /owner-only title\/close\/archive/i],
+    ['peers may add and @all', /peers may add\/@all/i],
     ['all swarm actions', /\bstatus\b[\s\S]*\bmodels\b[\s\S]*\btitle\b[\s\S]*\badd\b[\s\S]*\bkill\b[\s\S]*\bmodel\b[\s\S]*\bchannel\b/],
-    ['any live peer may add and send @all', /Any live peer may add and send @all/i],
-    ['owner-only title/close/archive', /only the owner may set title, close, or archive any channel/i],
-    ['kill is permanent', /kill is permanent/i],
-    ['owner may kill non-owner peers', /only the owner may kill non-owner peers/i],
-    ['parent may kill direct children', /parent may kill direct children/i],
-    ['never kill yourself or owner', /never kill yourself or the owner/i],
-    ['do not kill finished peers by default', /Do not kill peers by default after they finish/i],
-    ['keep finished peers parked to resume', /keep them parked so they can resume/i],
-    ['kill only on explicit cleanup or close', /kill only when the user explicitly requests cleanup or close/i],
-    ['brief posted publicly', /posts the brief publicly on the board/i],
-    ['brief is entire starting context', /the brief is the new peer's entire starting context/i],
-    ['roster name or base name', /name is the roster name, or base name with n\/tasks/i],
-    ['numbered copies pattern', /n identical copies <name>-1\.\.<name>-<n>/i],
-    ['task slices pattern', /tasks are per-peer task slices for <name>-1\.\.<name>-<len\(tasks\)>/i],
-    ['tasks combined with shared brief', /combined with the shared brief/i],
-    ['model provider/id#variant syntax', /provider\/id or provider\/id#variant/i],
-    ['model id alone accepted', /id alone is also accepted/i],
-    ['model omitted uses host default', /omit on add to use the host default model/i],
-    ['model action signature', /model\{name, model, variant\?, all\?\}/i],
-    ['variant optional and non-empty', /optional non-empty model variant for add or model/i],
+    ['brief is public and entire context', /brief is public, peer's entire context/i],
+    ['grouped n/tasks names', /base\+n\/tasks -> <name>-1\.\.<name>-k/],
+    ['model syntax provider/id#variant', /provider\/id or provider\/id#variant/],
+    ['model omitted uses host default', /omit -> host default/i],
+    ['variant optional non-empty', /optional non-empty model variant for add\/model/i],
     ['variant requires model on add', /requires model on add/i],
-    ['variant rejected for other actions', /rejected for other actions/i],
-    ['agent swarm definition', /swarm\/<id> definition/i],
-    ['agent native primary/all id', /native OpenCode primary\/all agent id/i],
-    ['agent example', /slaves\/builder/i],
-    ['agent omitted uses host default', /omit agent for the host default/i],
-    ['primaryAgents in responses', /primaryAgents/i],
-    ['primaryAgents source native or swarm', /source native or swarm/i],
-    ['primaryAgents fields', /\(id, name, mode, description, source\)/i],
-    ['use listed agent id on add', /use a listed id as agent on add/i],
-    ['workspace enum', /workspace: inherit\|share\./i],
-    ['inherit shares caller workspace', /inherit shares the caller workspace/i],
-    ['share isolated worktree path', /share is an isolated git worktree at local\/agents\/worktrees\/<space>\/<name> on branch swarm\/<space>\/<name>/i],
-    ['non-git root falls back to inherit', /non-git root falls back to inherit/i],
-    ['adds return workspace landing instructions', /Adds with share return workspace landing instructions in workspaceLanding/i],
+    ['variant rejected otherwise', /rejected otherwise/i],
+    ['agent swarm or native', /agent: swarm\/<id> or native primary\/all id/],
+    ['primaryAgents in responses', /primaryAgents/],
+    ['workspace enum inherit/share', /workspace: inherit\|share/i],
+    ['workspaceLanding returned', /workspaceLanding/],
+    ['share worktree path and branch', /git worktree local\/agents\/worktrees\/<space>\/<name> branch swarm\/<space>\/<name>/],
+    ['non-git falls back to inherit', /non-git -> inherit/i],
     ['kill deletes share workspaces', /kill deletes share workspaces/i],
-    ['make commits in own workspace', /Make commits in your own workspace/i],
-    ['landing merge rule', /merging the branch into the root workspace \(fast-forward or --no-ff, never cherry-pick\)/i],
-    ['channels for added peer', /channels for an added peer/i],
-    ['everyone always in main', /everyone is always in main/i],
-    ['first entry is home channel', /first entry is the home channel/i],
-    ['channels must exist', /channels must exist/i],
-    ['channel defaults per role', /default main for owner adds, caller channels for peer adds/i],
-    ['kill discard_changes signature', /kill\{name, discard_changes\?\}/i],
-    ['discard_changes true flag', /pass discard_changes:true/i],
-    ['discard only unlanded share work', /only to intentionally cancel unlanded share work/i],
-    ['discard dirty or unmerged changes', /discarding dirty or unmerged changes/i],
-    ['WORKSPACE_DIRTY refusal', /WORKSPACE_DIRTY/i],
-    ['all model semantics', /all operates on all live peers the caller may manage/i],
-    ['all role scopes', /owner: all non-owner peers; peer: self plus descendants/i],
-    ['channel ops', /op create\|archive\|subscribe\|unsubscribe\|list/i],
-    ['channel name member for subscribe', /name is the member for subscribe\/unsubscribe \(default: you\)/i],
-    ['channel naming rules', /Channel names are lowercase, start with a letter, up to 24 of a-z, 0-9, -; not main, all, here/i],
-    ['topic for channel create', /topic is for channel create/i],
-    ['title owner only', /title: short swarm title \(owner only\)/i],
-    ['post_message signature', /post_message\{text, channel\?\}/i],
-    ['post_message readable by every peer', /every peer can read it/i],
-    ['messages tagged with agent id', /tagged with your agent id/i],
-    ['post default home channel', /Default: your home channel/i],
-    ['post channel main reaches everyone', /channel:"main" addresses everyone/i],
-    ['post wake syntax', /@name, @group, @#channel, or @all to wake peers/i],
-    ['posting does not subscribe', /Posting to a channel does not subscribe you to it/i],
-    ['read_board signature', /read_board\{since\?, seqs\?, limit\?, status\?, channel\?\}/i],
-    ['read messages oldest first', /read messages oldest first/i],
-    ['message fields', /each has #seq, author, time, channel, kind/i],
-    ['read since pages after seq', /since to page messages after that seq/i],
-    ['read seqs exact ignoring since/limit', /seqs for exact messages \(ignoring since and limit\)/i],
-    ['read without since gets most recent', /without since you get the most recent/i],
-    ['read limit default 20', /limit default 20/i],
-    ['status includes roster snapshot', /status includes the roster snapshot/i],
-    ['read channel including archived', /channel reads a specific channel \(including archived\)/i],
-    ['read wildcard all channels', /"\*" for every channel/i],
-    ['read channel default', /default: subscribed channels plus main/i],
-    ['swarm_wait signature', /swarm_wait\{since, mentions_only\?\}/i],
-    ['wait sleeps until member posts', /sleep until another member posts/i],
-    ['waiting costs no tokens', /waiting costs no tokens/i],
-    ['wait wakes on concerning message', /wakes you as soon as a message that concerns you arrives/i],
-    ['wait ends turn immediately', /Ends your turn immediately/i],
-    ['wait put post_message in same response', /put any post_message in the same response/i],
-    ['wait since required highest read not head', /since is required: the highest seq you actually read \(not the board head\)/i],
-    ['wait zero waits for whole board', /zero waits for the whole board/i],
-    ['mentions_only default true', /mentions_only \(default true\) wakes only for @you\/@group\/@all\/@#channel/i],
-    ['mentions_only false wakes on channels', /set false to wake for anything posted in your channels/i],
-    ['group prefix semantics from core prompt', /@<group> wakes <group>-1\.\.k/i],
-    ['owner talks to user', /The user talks to you/i],
-    ['owner manages non-owner peers', /kill\/model\/manage any non-owner peer/i],
-    ['owner sets title archives closes', /set title, archive channels, close the space/i],
-    ['owner keeps finished peers alive', /Keep \[done\] peers alive/i],
-    ['owner lands work first', /land work first/i],
-    ['owner does not call swarm_wait', /You do not call swarm_wait/i],
-    ['owner synthesis cites board seq', /synthesis citing board #seq/i],
-    ['peer assignment is first message', /Your assignment is your first message/i],
-    ['peer starts immediately without ack', /Start immediately, no acknowledgement/i],
-    ['peer may add helpers', /You may add helpers/i],
-    ['peer manages only direct children', /kill\/model only your direct children/i],
-    ['peer escalates to coordinator', /escalate to @coordinator/i],
-    ['peer commits in own workspace', /Commit in your own workspace/i],
+    ['commit in own workspace', /commit in own workspace/i],
+    ['land only by merging, never cherry-pick', /land only by merging to root \(never cherry-pick\)/i],
+    ['kill permanent', /permanent/i],
+    ['owner kills non-owner peers and parent children', /owner kills non-owner peers, parent children/i],
+    ['never self or owner', /never self\/owner/i],
+    ['keep finished peers parked', /keep finished peers parked/i],
+    ['kill only on cleanup', /kill only on cleanup/i],
+    ['discard_changes semantics', /discard_changes:true cancels unlanded share work or WORKSPACE_DIRTY refuses/i],
+    ['model all semantics', /model\{name, model, variant\?, all\?\}: all=live peers caller manages \(owner: non-owner peers; peer: self\+descendants\)/i],
+    ['channel ops', /create\|archive\|subscribe\|unsubscribe\|list/],
+    ['channel subscribe name member', /name=member/],
+    ['channel naming rules', /names a-z0-9- ≤24, not main\/all\/here/i],
+    ['post_message signature', /post_message\{text, channel\?\}/],
+    ['post all peers read', /all read/],
+    ['tagged with agent id', /tagged with your agent id/],
+    ['default home channel', /default home/i],
+    ['channel main reaches all', /channel:"main" reaches all/],
+    ['post wake syntax', /@name\/@group\/@#channel\/@all wake/],
+    ['posting does not subscribe', /posting doesn't subscribe/i],
+    ['read_board signature', /read_board\{since\?, seqs\?, limit\?, status\?, channel\?\}/],
+    ['read oldest first and fields', /oldest first \(#seq,author,time,channel,kind\)/],
+    ['read since pages after seq', /since pages after seq/],
+    ['read seqs exact', /seqs exact/],
+    ['read without since most recent', /without since most recent \(limit default 20\)/],
+    ['read status adds roster', /status adds roster/],
+    ['read channel wildcard', /channel or "\*" \(default subscribed\+main\)/],
+    ['swarm_wait signature', /swarm_wait\{since, mentions_only\?\}/],
+    ['wait sleeps until another posts', /sleeps until another posts/],
+    ['wait ends turn', /ends turn/],
+    ['wait put post_message same response', /put post_message in same response/],
+    ['wait since highest seq read not head', /since=highest seq read \(not head\)/],
+    ['mentions_only default true', /mentions_only default true \(@you\/@group\/@all\/@#channel\), false=anything/],
+    ['core group prefix semantics', /@<group> wakes <group>-1\.\.k/],
+    ['core sleeps unless named', /Everyone sleeps unless named/],
+    ['core mentions in code ignored', /mentions in code are ignored/i],
+    ['core channel visibility', /You see #main and subscribed channels/],
+    ['core never post unknown/archived', /never post to unknown\/archived channels/],
+    ['core post concrete results', /Post concrete results, blockers, questions/],
+    ['core board notice means unread', /\[board\] means unread: read_board first/],
+    ['owner talks to user', /The user talks to you/],
+    ['owner keeps finished peers alive', /Keep \[done\] peers alive/],
+    ['owner does not call swarm_wait', /You do not call swarm_wait/],
+    ['owner synthesis cites board seq', /synthesis citing board #seq/],
+    ['peer assignment first message', /Your assignment is your first message/],
+    ['peer starts immediately without ack', /Start immediately, no acknowledgement/],
+    ['peer may add helpers', /You may add helpers/],
+    ['peer manages only direct children', /kill\/model only your direct children/],
+    ['peer escalates to coordinator', /escalate to @coordinator/],
+    ['peer commits in own workspace', /Commit in your own workspace/],
+    ['rules never sleep or poll', /Never sleep or poll \(no shell sleep, no read_board loops\)/],
+    ['rules since highest seq never head', /since = the highest seq you actually read, never the board head/],
+    ['rules peer done format', /post "@<assigner> \[done\] <summary>"/],
+    ['rules no swarm tools for user', /Do not use swarm tools to talk to the user/],
   ];
 
-  for (const [label, pattern] of legacyFacts) {
-    assert.match(corpus, pattern, `lost legacy tool information: ${label}`);
+  for (const [label, pattern] of criticalFacts) {
+    assert.match(corpus, pattern, `lost critical swarm information: ${label}`);
   }
-  assert.doesNotMatch(corpus, /workspace: inherit\|share\|branch/i);
-  assert.doesNotMatch(corpus, /branch is an isolated clone/i);
   assert.doesNotMatch(corpus, /refs\/swarm/i);
+  assert.doesNotMatch(corpus, /branch is an isolated clone/i);
+});
+
+test('promptBudgetsAreSlimmedAndCriticalRulesRemain', () => {
+  const reference = prompts.SWARM_TOOL_REFERENCE;
+  const owner = prompts.swarmSystemPrompt({ role: 'owner' });
+  const peer = prompts.swarmSystemPrompt({ role: 'peer' });
+  const task = prompts.swarmTaskPrompt({ task: 'ship it', space: 'sw-1' });
+  assert.ok(reference.length <= 1600, `SWARM_TOOL_REFERENCE ${reference.length} > 1600`);
+  assert.ok(owner.length <= 3200, `owner prompt ${owner.length} > 3200`);
+  assert.ok(peer.length <= 3200, `peer prompt ${peer.length} > 3200`);
+  assert.ok(task.length <= 700, `task prompt ${task.length} > 700`);
+  assert.equal(task.includes(reference), false);
+  assert.equal(owner.includes(reference), true);
+  assert.equal(peer.includes(reference), true);
+  assert.equal(peer.split('[done]').length - 1, 1);
+  for (const prompt of [reference, owner, peer]) {
+    assert.doesNotMatch(prompt, /\bhelp\b/i);
+    assert.doesNotMatch(prompt, /workspace: inherit\|share\|branch/i);
+  }
 });
 
 test('hiddenSwarmHelpReturnsReferenceWithoutBoardOrPermissionWork', async () => {

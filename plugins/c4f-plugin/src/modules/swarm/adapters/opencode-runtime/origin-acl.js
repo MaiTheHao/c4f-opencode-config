@@ -1,4 +1,4 @@
-import { SCHEMA_VERSION } from '../../contract/version.js';
+import { PROMPT_METADATA_VERSION } from '../../contract/version.js';
 
 /**
  * @typedef {Object} SwarmPromptMeta
@@ -23,7 +23,7 @@ export function buildPromptMetadata({ sessionID, space, seq, channel, from, kind
   return {
     sessionOrigin: { sessionID },
     swarm: {
-      schema: SCHEMA_VERSION,
+      schema: PROMPT_METADATA_VERSION,
       space,
       seq,
       channel,

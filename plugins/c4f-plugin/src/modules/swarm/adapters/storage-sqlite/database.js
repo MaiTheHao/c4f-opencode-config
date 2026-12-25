@@ -2,8 +2,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { StoreError } from '../../contract/domain-errors.js';
+import { BOARD_SCHEMA_VERSION } from '../../contract/version.js';
+import { positiveFinite } from '../../../../shared/index.js';
 
-export const BOARD_SCHEMA = 3;
+export const BOARD_SCHEMA = BOARD_SCHEMA_VERSION;
+export const DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 1000;
 
 const SCHEMA_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -158,32 +161,74 @@ function ensureSchema(db) {
 }
 
 export function resolveStateDir(root) {
+  return path.join(root, 'local', 'agents', 'swarm');
+}
+
+export function resolveLegacyStateDir(root) {
   return path.join(root, 'local', 'agents', 'swarm_state');
 }
 
-export function openBoardDatabase({ root, limits = {} } = {}) {
+export function canonicalBoardFile(root) {
+  return path.join(resolveStateDir(root), 'board.db');
+}
+
+export function legacyBoardFile(root) {
+  return path.join(resolveLegacyStateDir(root), 'bus.db');
+}
+
+export function resolveBoardFile(root) {
+  const canonical = canonicalBoardFile(root);
+  if (existsSync(canonical)) return { file: canonical, stateDir: resolveStateDir(root), legacy: false };
+  const legacy = legacyBoardFile(root);
+  if (existsSync(legacy)) {
+    return { file: legacy, stateDir: resolveLegacyStateDir(root), legacy: true };
+  }
+  return { file: canonical, stateDir: resolveStateDir(root), legacy: false };
+}
+
+export function openBoardDatabase({ root, limits = {}, diagnostics } = {}) {
   if (!root || typeof root !== 'string') {
     throw new StoreError('PERSIST_FAILED', { cause: 'openBoardDatabase requires {root}' });
   }
   const stateDir = resolveStateDir(root);
+  const legacyDir = resolveLegacyStateDir(root);
   const legacyChecks = [
     path.join(root, 'state.json'),
     path.join(root, 'state', 'state.json'),
     path.join(stateDir, 'state.json'),
+    path.join(legacyDir, 'state.json'),
   ];
   for (const legacyPath of legacyChecks) {
     if (existsSync(legacyPath)) {
       throw new StoreError('LEGACY_STATE', { path: legacyPath });
     }
   }
-  mkdirSync(stateDir, { recursive: true });
-  const file = path.join(stateDir, 'bus.db');
+  const resolved = resolveBoardFile(root);
+  if (!resolved.legacy) {
+    mkdirSync(resolved.stateDir, { recursive: true });
+  } else {
+    try {
+      diagnostics?.record?.({
+        module: 'swarm',
+        phase: 'database',
+        code: 'legacy-db-fallback',
+        message: `using legacy board database ${resolved.file}`,
+      });
+    } catch {
+      // Diagnostics must never break database opening.
+    }
+  }
+  const file = resolved.file;
+  const busyTimeoutMs = Math.floor(
+    positiveFinite(Number(limits?.sqliteBusyTimeoutMs), DEFAULT_SQLITE_BUSY_TIMEOUT_MS),
+  );
   const db = new DatabaseSync(file);
   try {
+    // `busy_timeout` must be applied before any locking PRAGMA or schema work.
+    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
     db.exec('PRAGMA journal_mode = WAL');
     db.exec(`PRAGMA synchronous = ${synchronousMode(limits)}`);
     db.exec('PRAGMA foreign_keys = ON');
-    db.exec('PRAGMA busy_timeout = 5000');
     db.exec('PRAGMA temp_store = MEMORY');
     ensureSchema(db);
   } catch (err) {
@@ -195,5 +240,5 @@ export function openBoardDatabase({ root, limits = {} } = {}) {
     if (err instanceof StoreError) throw err;
     throw failPersist(err, { file });
   }
-  return { db, file, stateDir };
+  return { db, file, stateDir: resolved.stateDir };
 }
