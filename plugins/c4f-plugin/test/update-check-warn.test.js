@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ADVISORY_KEY, advisorySignature, buildInstruction, MARKER } from '../src/modules/check-for-update/warn.js';
+import { ADVISORY_KEY, advisorySignature, buildInstruction, MARKER } from '../src/modules/update-check/warn.js';
 
 const behind = {
   version: 1,
