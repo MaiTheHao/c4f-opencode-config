@@ -176,14 +176,33 @@ export function createContextStore(options = {}, deps = {}) {
    * first run / explicit force). ENOENT paths stay negative-cached until their
    * directory mtime changes. Returns `{ text, changed, diagnostics }`.
    */
-  function refreshIfChanged(refreshOptions = {}) {
-    const force = refreshOptions?.force === true;
-    if (inflight) return inflight;
+  function startRefresh(force) {
     const promise = doRefreshIfChanged(force).finally(() => {
       if (inflight === promise) inflight = null;
     });
     inflight = promise;
     return promise;
+  }
+
+  let forcedAfterInflight = null;
+
+  function refreshIfChanged(refreshOptions = {}) {
+    const force = refreshOptions?.force === true;
+    if (inflight) {
+      if (!force) return inflight;
+      // A forced refresh must not coalesce onto a non-forced mtime check that
+      // is already running; schedule one explicit forced re-parse after it.
+      if (forcedAfterInflight) return forcedAfterInflight;
+      const current = inflight;
+      forcedAfterInflight = current
+        .catch(() => {})
+        .then(() => {
+          forcedAfterInflight = null;
+          return startRefresh(true);
+        });
+      return forcedAfterInflight;
+    }
+    return startRefresh(force);
   }
 
   function refresh() {

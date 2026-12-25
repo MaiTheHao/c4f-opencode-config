@@ -1151,6 +1151,26 @@ test('missing session.get defaults to eligible and records a diagnostic once', a
   assert.equal(diagnostics.length, 1);
 });
 
+test('transient session.get failure is not cached as permanently eligible', async (t) => {
+  let calls = 0;
+  const sessions = () => {
+    calls += 1;
+    if (calls === 1) throw new Error('transient session lookup failure');
+    return { agent: 'slaves/builder/worker' };
+  };
+  const { hooks, entryCalls, check } = await setupNative(t, { ctxOptions: { sessions } });
+  const prompt = { sessionID: 'leaf-transient', prompt: { text: 'hello' } };
+  await hooks.prompt(prompt);
+  assert.equal(calls, 1);
+  const step = { sessionID: 'leaf-transient', first: true, messages: [] };
+  await hooks['experimental.step'](step);
+  assert.equal(calls, 2, 'eligibility must be re-resolved after a transient failure');
+  assert.equal(step.messages.length, 0, 'leaf session is gated once session.get recovers');
+  const diagnostics = check.diagnostics().filter((entry) => entry.code === 'session-get-failed');
+  assert.equal(diagnostics.length, 1, 'transient failure diagnostic is recorded once');
+  assert.ok(entryCalls.length >= 1);
+});
+
 test('eligibility options includeSubagents/agents/excludeAgents and not-installed gating', async (t) => {
   const sessions = {
     main: { agent: 'build' },

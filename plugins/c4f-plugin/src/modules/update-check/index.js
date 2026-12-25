@@ -211,7 +211,9 @@ export async function run(ctx, input = {}, deps = {}) {
         eligibilityErrorDiagnosticRecorded = true;
         record('eligibility', 'session-get-failed', errorMessage(error));
       }
-      eligibilityCache.set(sessionID, true);
+      // Never cache a transient session.get failure: retry eligibility on the
+      // next hook so a temporary API error cannot exempt a leaf/child session
+      // from gating for the rest of the process lifetime.
       return true;
     }
 

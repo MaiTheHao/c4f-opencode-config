@@ -394,6 +394,66 @@ test('existing board database is rehydrated on activation', async (t) => {
   }
 });
 
+test('existing board database auto-rehydrates on setup without /swarm-status', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'c4f-lazy-auto-rehydrate-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const seededBackend = createSqliteBoardBackend({ root });
+  seededBackend.spaces.create('sw-auto');
+  seededBackend.channels('sw-auto').ensureMain();
+  seededBackend.roster('sw-auto').put({
+    name: 'coordinator',
+    sessionID: 'ses-auto-old',
+    state: MEMBER_STATE.WORKING,
+    addedBy: null,
+    wakeMode: 'mentions',
+  });
+  seededBackend.channels('sw-auto').subscribe('main', 'coordinator', 0, { home: true });
+  seededBackend.close();
+
+  const mocks = makePluginCtx(root);
+  const cleanup = await pluginSetup(mocks.ctx, { swarm: swarmModule });
+  t.after(() => cleanup());
+
+  // No /swarm-status call: the first context request waits for background
+  // hydration, then keeps the four tools visible for the existing member.
+  const event = { sessionID: 'ses-auto-old', agent: 'primary', system: [], tools: allTools(), messages: [] };
+  await mocks.hooks.context(event);
+  for (const name of SWARM_TOOL_NAMES) {
+    assert.equal(name in event.tools, true, `auto-rehydrated member keeps ${name}`);
+  }
+  assert.equal(mocks.sent.length, 0, 'rehydration does not send prompts');
+});
+
+test('/swarm-status finds board state from a linked worktree outside the main repo', async (t) => {
+  const repo = await initRepo(t);
+  const wtRoot = await mkdtemp(join(tmpdir(), 'c4f-lazy-worktree-parent-'));
+  t.after(() => rm(wtRoot, { recursive: true, force: true }));
+  const worktree = join(wtRoot, 'linked');
+  await execFileAsync('git', ['worktree', 'add', '-b', 'wt-link', worktree], { cwd: repo });
+
+  const seededBackend = createSqliteBoardBackend({ root: repo });
+  seededBackend.spaces.create('sw-linked');
+  seededBackend.channels('sw-linked').ensureMain();
+  seededBackend.roster('sw-linked').put({
+    name: 'coordinator',
+    sessionID: 'ses-linked',
+    state: MEMBER_STATE.WORKING,
+    addedBy: null,
+    wakeMode: 'mentions',
+  });
+  seededBackend.channels('sw-linked').subscribe('main', 'coordinator', 0, { home: true });
+  seededBackend.close();
+
+  const mocks = makePluginCtx(worktree);
+  const cleanup = await pluginSetup(mocks.ctx, { swarm: swarmModule });
+  t.after(() => cleanup());
+  const status = mocks.commands.find((command) => command.name === 'swarm-status');
+  await status.execute({ sessionID: 'ses-linked', prompt: { text: '' }, delivery: 'steer' });
+  assert.ok(mocks.sent.length >= 1);
+  assert.match(mocks.sent.at(-1).text, /Swarm status/);
+  assert.match(mocks.sent.at(-1).text, /sw-linked/);
+});
+
 test('plugin setup diagnostics are recorded structurally and dispose is idempotent', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'c4f-lazy-diag-'));
   t.after(() => rm(root, { recursive: true, force: true }));

@@ -177,7 +177,7 @@ export async function run(ctx, input = {}, deps = {}) {
         diagnostics.record?.(errorEntry('cleanup', 'tool-policy-dispose-failed', error));
       }
       try {
-        contextStore.stop();
+        contextStore.dispose();
       } catch (error) {
         diagnostics.record?.(errorEntry('cleanup', 'store-dispose-failed', error));
       }

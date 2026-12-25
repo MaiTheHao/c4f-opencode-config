@@ -72,6 +72,7 @@ export function createSwarmPlugin(opts = {}, deps = {}) {
       const openSpaces = createBoundedLru({ max: 256 });
 
       let readyPromise = null;
+      let startupHydration = null;
       let container = null;
       let hooksRegistration = null;
       let eventRecoveryCleanup = null;
@@ -170,6 +171,37 @@ export function createSwarmPlugin(opts = {}, deps = {}) {
         }
       }
 
+      function hasGitMetadata(start) {
+        let dir;
+        try {
+          dir = path.resolve(start);
+        } catch {
+          return false;
+        }
+        for (;;) {
+          if (existsSync(path.join(dir, '.git'))) return true;
+          const parent = path.dirname(dir);
+          if (parent === dir) return false;
+          dir = parent;
+        }
+      }
+
+      /**
+       * Rehydrate active sessions from an existing board after a process
+       * restart or plugin hot-reload. Only runs when a state database already
+       * exists on disk (filesystem checks, no DB open/git spawn at setup).
+       */
+      function scheduleStartupHydration() {
+        if (startupHydration || disposed) return startupHydration;
+        const localRoot = findExistingStateRoot(rootDir);
+        if (!localRoot) return null;
+        if (!options.sharedRoot && !sharedRootCache) sharedRootCache = localRoot;
+        startupHydration = ensureReady().catch((error) => {
+          record('hydrate', 'startup-hydrate-failed', error);
+        });
+        return startupHydration;
+      }
+
       async function init() {
         const sharedRoot = await resolveSharedRootOnce();
         if (disposed) throw new Error('swarm disposed before initialization');
@@ -263,7 +295,18 @@ export function createSwarmPlugin(opts = {}, deps = {}) {
        * false without creating the database/directories when no state exists.
        */
       async function ensureReadyIfStateExists() {
-        if (container) return true;
+        if (container) {
+          // Auto-hydration may have created the container but not finished
+          // rehydrating membership yet; wait for the shared ready promise.
+          if (readyPromise) {
+            try {
+              await readyPromise;
+            } catch {
+              return false;
+            }
+          }
+          return true;
+        }
         const localRoot = findExistingStateRoot(rootDir);
         if (localRoot) {
           if (!options.sharedRoot && !sharedRootCache) sharedRootCache = localRoot;
@@ -273,6 +316,20 @@ export function createSwarmPlugin(opts = {}, deps = {}) {
         if (options.sharedRoot && dbExistsInRoot(options.sharedRoot)) {
           await ensureReady();
           return true;
+        }
+        // Linked git worktrees may keep the board in the main repo outside the
+        // ancestor chain; resolve the shared root before declaring no state.
+        if (hasGitMetadata(rootDir)) {
+          try {
+            const sharedRoot = await resolveSharedRootOnce();
+            if (sharedRoot && dbExistsInRoot(sharedRoot)) {
+              if (!options.sharedRoot && !sharedRootCache) sharedRootCache = sharedRoot;
+              await ensureReady();
+              return true;
+            }
+          } catch (error) {
+            record('ready', 'shared-root-resolve-failed', error);
+          }
         }
         return false;
       }
@@ -424,10 +481,23 @@ export function createSwarmPlugin(opts = {}, deps = {}) {
         const policyRegistration = deps.context.addToolPolicy({
           id: 'swarm-tools',
           priority: 90,
-          apply: (event, helpers) => applySwarmToolPolicy(event, helpers),
+          apply: async (event, helpers) => {
+            if (startupHydration) {
+              try {
+                await startupHydration;
+              } catch {
+                // Hydration failure is recorded; tool gating falls back to RAM state.
+              }
+            }
+            return applySwarmToolPolicy(event, helpers);
+          },
         });
         registrations.push(policyRegistration);
       }
+
+      // Start background rehydration only when an existing state DB is found;
+      // fresh repos remain completely lazy (no git, no SQLite, no files).
+      scheduleStartupHydration();
 
       async function cleanup() {
         if (disposePromise) return disposePromise;

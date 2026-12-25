@@ -288,3 +288,35 @@ test('config errors keep the last good text and record diagnostics', async () =>
     assert.deepEqual(store.getDiagnostics(), []);
   });
 });
+
+test('forced refresh during an inflight non-forced check still re-parses', async () => {
+  await withTempDir(async (dir) => {
+    const baseFile = join(dir, 'base.json');
+    await writeFile(baseFile, JSON.stringify(v2Config([
+      { providerID: 'provider-a', id: 'model-a', triggers: ['tests'] },
+    ])));
+
+    let loadCalls = 0;
+    let releaseFirst;
+    const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+    const store = createContextStore({
+      file: baseFile,
+      overrideFile: join(dir, 'missing-override.json'),
+    }, {
+      loadConfig: async (options) => {
+        loadCalls += 1;
+        if (loadCalls === 1) await firstGate;
+        return loadConfig(options);
+      },
+    });
+
+    const first = store.refreshIfChanged();
+    while (loadCalls === 0) await new Promise((resolve) => setImmediate(resolve));
+    const forced = store.refreshIfChanged({ force: true });
+    releaseFirst();
+    const [firstResult, forcedResult] = await Promise.all([first, forced]);
+    assert.equal(firstResult.changed, true);
+    assert.equal(forcedResult.changed, true);
+    assert.equal(loadCalls, 2, 'forced request must run its own parse after the inflight check');
+  });
+});

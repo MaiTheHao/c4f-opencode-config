@@ -386,10 +386,10 @@ test('cleanup disposes tool -> contributor -> store, idempotently, tolerating er
     };
     const handle = await modelInsightsModule.run(ctx, { configFile }, { diagnostics, context: pipeline });
     await handle.ready;
-    const originalStop = handle.contextStore.stop.bind(handle.contextStore);
-    handle.contextStore.stop = () => {
+    const originalDispose = handle.contextStore.dispose.bind(handle.contextStore);
+    handle.contextStore.dispose = () => {
       order.push('store');
-      return originalStop();
+      return originalDispose();
     };
     await assert.doesNotReject(async () => { await handle.dispose(); });
     assert.equal(order[0], 'tool');

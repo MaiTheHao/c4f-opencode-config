@@ -398,6 +398,12 @@ Setup is **RAM-only and lazy** so non-swarm sessions pay no startup tax:
   resolves the shared root with a per-call git timeout (default 5000 ms, `timeoutMs` option),
   creates the container/DB lazily, hydrates RAM membership from existing open spaces, and subscribes
   to execution failure/interruption recovery events.
+- **Restart / hot-reload continuity:** when an existing state database is already on disk (filesystem
+  check only, no git spawn and no SQLite work in fresh repos), setup starts background hydration so
+  existing open-space members get their swarm tools back without manual `/swarm-status`; the first
+  context request waits for that hydration before tool gating. `/swarm-status` and `/swarm-close`
+  also fall back to resolving the shared git root, so they find state from linked worktrees outside
+  the main repo.
 - **Hook hot path:** `context`, `compaction`, `experimental.step`, `experimental.idle`, and event
   recovery return immediately for non-members (RAM membership check) with **0 SQLite queries**. A
   bounded negative cache keeps closed/killed sessions at 0 SQL after the first check, and
