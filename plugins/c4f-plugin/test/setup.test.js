@@ -263,12 +263,14 @@ test('registry order, canonical ids and compatibility fallback are deterministic
     'codeRetrieval',
     'updateCheck',
     'modelInsights',
+    'contextMetrics',
     'swarm',
   ]);
   assert.equal(registry.decision.id, 'decision');
   assert.equal(registry.codeRetrieval.id, 'code-retrieval');
   assert.equal(registry.updateCheck.id, 'update-check');
   assert.equal(registry.modelInsights.id, 'model-insights');
+  assert.equal(registry.contextMetrics.id, 'context-metrics');
   assert.equal(registry.swarm.id, 'swarm');
   for (const [key, module] of Object.entries(registry)) {
     assert.equal(typeof module.run, 'function', `${key} must export run`);

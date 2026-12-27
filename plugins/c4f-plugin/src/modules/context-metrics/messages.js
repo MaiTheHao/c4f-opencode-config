@@ -33,6 +33,37 @@ export function normalizeMessage(sessionId, raw) {
   return message;
 }
 
+export function messageTimestamp(message) {
+  return message?.completed
+    ?? message?.streamed
+    ?? message?.firstToken
+    ?? message?.created
+    ?? 0;
+}
+
+/**
+ * Latest completed assistant message carrying token usage. Message lists can
+ * arrive newest-first (quick status) or oldest-first (full aggregation).
+ */
+export function latestCompletedMessage(messages) {
+  let best = null;
+  let bestAt = -1;
+  for (const message of messages ?? []) {
+    if (!message?.hasTokens) continue;
+    const at = messageTimestamp(message);
+    if (at >= bestAt) {
+      best = message;
+      bestAt = at;
+    }
+  }
+  return best;
+}
+
+export function promptTokensOf(message) {
+  if (!message) return null;
+  return message.input + message.cacheRead + message.cacheWrite;
+}
+
 export async function collectMessages(api, entries) {
   const perSession = await Promise.all(entries.map(async (entry) => {
     const messages = await api.listMessages(entry.sessionId, { type: 'assistant' });

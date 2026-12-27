@@ -4,9 +4,10 @@
 [![Node.js ESM](https://img.shields.io/badge/Node.js-ESM-339933?style=for-the-badge)](https://nodejs.org)
 [![Python 3](https://img.shields.io/badge/Python-3-3776AB?style=for-the-badge)](https://www.python.org)
 
-OpenCode plugin for C4F repository hygiene. One plugin registers five modules behind a single
-ordered registry (`decision`, `codeRetrieval`, `updateCheck`, `modelInsights`, `swarm`) and a single
-context pipeline, so multi-agent work stays coordinated, project code/docs stay searchable, the
+OpenCode plugin for C4F repository hygiene. One plugin registers six modules behind a single
+ordered registry (`decision`, `codeRetrieval`, `updateCheck`, `modelInsights`, `contextMetrics`,
+`swarm`) and a single context pipeline, so multi-agent work stays coordinated, project code/docs
+stay searchable, the
 configuration stays up to date, and model recommendations reach orchestrators without taxing leaf
 subagents.
 
@@ -29,6 +30,10 @@ subagents.
 - **Decision Port API** (`decision`) - a code-only API for decision models with provider routing,
   fallback chains, and cooldowns; it adds no tools, commands, or servers. See
   [Decision module](src/modules/decision/README.md).
+- **Context metrics** (`context-metrics`) - read-only `context_status` and `context_metric` tools
+  derived from stable OpenCode session/message/model data (no experimental API). `context_status`
+  reports context usage percent; `context_metric` aggregates tokens, throughput, latency, and
+  context percent for the current session or explicit primary/subagent session IDs.
 
 ## Setup and reference
 

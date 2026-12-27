@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 
 import * as decision from './decision/index.js';
 import * as codeRetrieval from './code-retrieval/index.js';
+import * as contextMetrics from './context-metrics/index.js';
 import * as swarm from './swarm/index.js';
 
 const UPDATE_CHECK_CANONICAL_URL = new URL('./update-check/index.js', import.meta.url);
@@ -128,5 +129,6 @@ export const registry = {
   codeRetrieval: ensureModule('code-retrieval', codeRetrieval),
   updateCheck: updateCheckModule,
   modelInsights: modelInsightsModule,
+  contextMetrics: ensureModule('context-metrics', contextMetrics),
   swarm: ensureModule('swarm', swarm),
 };

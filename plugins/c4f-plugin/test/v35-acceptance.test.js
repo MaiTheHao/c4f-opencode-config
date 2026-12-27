@@ -575,7 +575,7 @@ test('AC4: model_insights TTL, timeout, stale rows, compact output; read_board c
 
 // AC5: registry/ids, aliases/env, LIFO idempotent dispose, timer unref/cleanup.
 test('AC5: canonical registry/ids, aliases/env, LIFO idempotent dispose, timer unref cleanup', async (t) => {
-  assert.deepEqual(Object.keys(registry), ['decision', 'codeRetrieval', 'updateCheck', 'modelInsights', 'swarm']);
+  assert.deepEqual(Object.keys(registry), ['decision', 'codeRetrieval', 'updateCheck', 'modelInsights', 'contextMetrics', 'swarm']);
   assert.deepEqual(
     Object.fromEntries(Object.entries(registry).map(([key, mod]) => [key, mod.id])),
     {
@@ -583,6 +583,7 @@ test('AC5: canonical registry/ids, aliases/env, LIFO idempotent dispose, timer u
       codeRetrieval: 'code-retrieval',
       updateCheck: 'update-check',
       modelInsights: 'model-insights',
+      contextMetrics: 'context-metrics',
       swarm: 'swarm',
     },
   );

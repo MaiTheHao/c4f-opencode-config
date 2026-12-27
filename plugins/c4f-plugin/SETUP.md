@@ -21,7 +21,7 @@ startup.
 through a fixed shell contract:
 
 - Registry order (fixed, tested): `decision`, `codeRetrieval`, `updateCheck`, `modelInsights`,
-  `swarm`.
+  `contextMetrics`, `swarm`.
 - Every module folder is `src/modules/<kebab>/`, exports `id` (matching `<kebab>`), and
   `run(ctx, options, deps) -> { id, dispose(), diagnostics?, ... }`.
 - `setup(ctx)` performs only pure in-memory registration: hook handles, tool/command transforms,
@@ -36,7 +36,7 @@ through a fixed shell contract:
 - Only `shared/context-pipeline.js` calls `ctx.session.hook('context', ...)`. Contributors run
   sequentially by fixed slot (`session-gate` 10, `swarm` 20, `model-insights` 30, reserved
   `update-check` 40) and tool policies by priority (`swarm` membership 90, `model-insights` leaf
-  gate 100). There is exactly one `context` registration with all five modules enabled.
+  gate 100). There is exactly one `context` registration with all six modules enabled.
 - `src/modules/registry.js` uses a compatibility loader for transitions: canonical module paths are
   imported first; it falls back to legacy `check-for-update/index.js` and the old standalone
   `plugins/model-insights/src/setup.js` only if the canonical files are absent.
@@ -49,6 +49,7 @@ through a fixed shell contract:
 | code-retrieval | `code-retrieval` | `codeRetrieval` (legacy `retrieval`) | `C4F_CODE_RETRIEVAL_TOOL` / `_SCRIPTS` / `_ROOT` / `_DB` / `_CODEMODE`; legacy `C4F_RETRIEVAL_*` | tool `code_retrieval` | DB `<root>/local/agents/code-retrieval/code_bm25.db`; legacy read fallback `<root>/local/agents/retrieval/code_bm25.db` | `test/code-retrieval*.test.js`, `test/test_indexer.py` |
 | update-check | `update-check` | `updateCheck` (legacy `update-check`) | `C4F_UPDATE_CHECK` | instruction entry key / hidden metadata `c4f.update-check`; no model tool | `$XDG_CACHE_HOME/opencode/c4f-update-check-state.json` (default `~/.cache/opencode/...`); legacy read fallback `c4f-update-state.json` in the same dir; writes canonical; `STATE_VERSION=1` | `test/update-check*.test.js` |
 | model-insights | `model-insights` | `modelInsights` (legacy top-level `configFile` / `overrideFile`) | `C4F_MODEL_INSIGHTS` (`0`, `false`, `off`, `no` disable) | tool `model_insights`; marker `<model_recommendations advisory, priority order>`; entry `c4f.model-insights` | base `src/modules/model-insights/model_insights.json`; override `.../model_insights.override.json` (gitignored); example `.../model_insights.override.example.json`; legacy override fallback `plugins/model-insights/model_insights.override.json` via install root | `test/model-insights/**` |
+| context-metrics | `context-metrics` | `contextMetrics` | `C4F_CONTEXT_METRICS` (`0`, `false`, `off`, `no` disable); `OPENCODE_BIN`; options `opencodeBin`, `maxSessions` | tools `context_status`, `context_metric` | none persisted; model catalog cached in RAM (TTL 30 s) | `test/context-metrics/**` |
 | swarm | `swarm` | `swarm` | `C4F_SWARM` | tools `swarm`, `post_message`, `read_board`, `swarm_wait`; commands `/swarm`, `/swarm-status`, `/swarm-close`; keys `c4f.swarm`, `c4f.swarm.role`, `c4f.swarm.head-notice` | DB `<root>/local/agents/swarm/board.db`; legacy read/use fallback `<root>/local/agents/swarm_state/bus.db` when canonical absent; dirs created only on activation | `test/swarm/**` |
 
 Notes:
@@ -381,6 +382,30 @@ and cleared on dispose.
 | `ttlMs` | `30000` | Model registry snapshot TTL |
 | `timeoutMs` | `3000` | `ctx.model.list()` timeout race |
 | `refreshMs` | `0` | Optional config refresh timer (off by default; unref'd when set) |
+
+## Module: context-metrics
+
+Registers two read-only first-class tools backed by stable OpenCode session/message/model data
+(no `/api/experimental/.../context/usage` call):
+
+| Tool | Default target | Output |
+| --- | --- | --- |
+| `context_status` | current session (`session` optional for a specific id) | derived context percent from the latest completed assistant message: `session=<id> context=<pct>% (<used>/<limit> tokens, derived)` |
+| `context_metric` | current session (`sessions` optional array of ids, max 32) | per-session + TOTAL tokens, throughput, latency, and context percent; supports primary/subagent ids and optional `format: "json"` |
+
+Context percent is derived as `(input + cache.read + cache.write) / model.limit.context` from the
+latest completed assistant message; it intentionally lags one in-flight step and does not expose
+compaction trigger/reserve/buckets. Session messages use paginated `GET /api/session/:id/message`
+through `opencode api get`; model limits come from `ctx.model.list()` with `/api/model` fallback and
+a 30 s RAM cache. The module spawns no process at setup and persists no state.
+
+| Option (`ctx.options.contextMetrics`) | Env | Default | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | `C4F_CONTEXT_METRICS` | `true` | Disable the module |
+| `opencodeBin` | `OPENCODE_BIN` | `opencode` | CLI binary used for `opencode api get` |
+| `maxSessions` | - | `32` | Max explicit sessions accepted by `context_metric` |
+
+Tests: `test/context-metrics/**`.
 
 ## Module: swarm
 

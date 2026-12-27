@@ -10,7 +10,7 @@ function emptyTokens() {
   };
 }
 
-function percentile(sortedValues, p) {
+export function percentile(sortedValues, p) {
   if (sortedValues.length === 0) return null;
   if (sortedValues.length === 1) return sortedValues[0];
   const index = (sortedValues.length - 1) * p;
@@ -53,7 +53,7 @@ export function tokenDeltaData(entries, messages) {
 
   const sessions = entries.map((entry) => ({
     session_id: entry.sessionId,
-    label: entry.label,
+    label: entry.label ?? null,
     ...bySession.get(entry.sessionId),
   }));
   const total = emptyTokens();
@@ -114,7 +114,7 @@ export function throughputData(entries, messages) {
   const samples = throughputSamples(messages);
   const sessions = entries.map((entry) => ({
     session_id: entry.sessionId,
-    label: entry.label,
+    label: entry.label ?? null,
     ...aggregateThroughput(samples.filter((sample) => sample.session_id === entry.sessionId)),
   }));
   return { sessions, total: aggregateThroughput(samples) };
@@ -155,7 +155,7 @@ export function latencyData(entries, messages) {
   const samples = latencySamples(messages);
   const sessions = entries.map((entry) => ({
     session_id: entry.sessionId,
-    label: entry.label,
+    label: entry.label ?? null,
     ...aggregateLatency(samples.filter((sample) => sample.session_id === entry.sessionId)),
   }));
   return { sessions, total: aggregateLatency(samples) };
