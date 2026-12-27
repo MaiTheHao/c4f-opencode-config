@@ -10,3 +10,4 @@ __pycache__/
 plugins/c4f-plugin/src/modules/model-insights/model_insights.override.json
 # Keep legacy override path ignored during transition
 plugins/model-insights/model_insights.override.json
+graphify-out/
