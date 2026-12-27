@@ -6,6 +6,44 @@ export function resolveClock(clock, fallback = () => Date.now()) {
   return fallback;
 }
 
+/**
+ * Run an async mapper over items with bounded concurrency, preserving input
+ * order in the returned results. On the first failure, no new items are
+ * started and the first error is rethrown after in-flight items settle.
+ */
+export async function mapConcurrent(items, concurrency, fn) {
+  const list = Array.isArray(items) ? items : [];
+  const rawLimit = Number(concurrency);
+  const limit = Math.max(1, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 1);
+  const results = new Array(list.length);
+  let nextIndex = 0;
+  let failed = false;
+  let firstError;
+
+  async function worker() {
+    for (;;) {
+      if (failed) return;
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= list.length) return;
+      try {
+        results[index] = await fn(list[index], index);
+      } catch (err) {
+        if (!failed) {
+          failed = true;
+          firstError = err;
+        }
+        return;
+      }
+    }
+  }
+
+  const workerCount = Math.min(limit, list.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  if (failed) throw firstError;
+  return results;
+}
+
 export function matchesMemberName(memberName, mentionName) {
   if (memberName === mentionName) return true;
   if (!memberName.startsWith(`${mentionName}-`)) return false;

@@ -89,6 +89,76 @@ export function canManageTarget(caller, target) {
   return isDirectChild(caller, target);
 }
 
+function scanAscendingPages(log, base, matches, pageSize) {
+  let since = base.since;
+  let latest = null;
+  for (;;) {
+    const page = log.readFiltered({
+      since,
+      channels: base.channels,
+      channelMinSeq: base.channelMinSeq,
+      limit: pageSize,
+    });
+    if (!Array.isArray(page) || page.length === 0) return latest;
+    for (const message of page) {
+      const seq = Number(message?.seq);
+      if (!Number.isFinite(seq) || seq <= since) continue;
+      if (matches(message)) {
+        if (!latest || seq > Number(latest.seq)) latest = message;
+      }
+    }
+    const lastSeq = Number(page[page.length - 1]?.seq);
+    if (page.length < pageSize || !Number.isFinite(lastSeq) || lastSeq <= since) return latest;
+    since = lastSeq;
+  }
+}
+
+/**
+ * Find the newest message matching `matches` with seq > since, using bounded
+ * reverse pages (beforeSeq) so the whole history is never materialized.
+ */
+export function findLatestMatchingMessage(
+  log,
+  { since = 0, channels, channelMinSeq, matches, pageSize = 50 } = {},
+) {
+  if (!log || typeof log.readFiltered !== 'function' || typeof matches !== 'function') {
+    return null;
+  }
+  const sinceRaw = Number(since);
+  const baseSince = Number.isFinite(sinceRaw) ? Math.max(0, sinceRaw) : 0;
+  const sizeRaw = Number(pageSize);
+  const size = Number.isFinite(sizeRaw) && sizeRaw > 0 ? Math.floor(sizeRaw) : 50;
+  const filterBase = { channels, channelMinSeq };
+  let beforeSeq;
+  for (;;) {
+    const requestedBefore = beforeSeq;
+    const filter = { limit: size, ...filterBase };
+    if (requestedBefore !== undefined) filter.beforeSeq = requestedBefore;
+    const page = log.readFiltered(filter);
+    if (!Array.isArray(page) || page.length === 0) return null;
+    const oldest = Number(page[0]?.seq);
+    const newest = Number(page[page.length - 1]?.seq);
+    // A store that ignores `beforeSeq` returns the same page again (or a page
+    // at/after the cursor). Fall back to bounded ascending pages instead of
+    // looping or trusting the wrong page.
+    if (requestedBefore !== undefined && (
+      (Number.isFinite(oldest) && oldest >= requestedBefore)
+      || (Number.isFinite(newest) && newest >= requestedBefore)
+    )) {
+      return scanAscendingPages(log, { since: baseSince, ...filterBase }, matches, size);
+    }
+    for (let i = page.length - 1; i >= 0; i -= 1) {
+      const message = page[i];
+      const seq = Number(message?.seq);
+      if (!Number.isFinite(seq) || seq <= baseSince) continue;
+      if (matches(message)) return message;
+    }
+    if (page.length < size || !Number.isFinite(oldest) || oldest <= baseSince) return null;
+    if (oldest <= baseSince + 1) return null;
+    beforeSeq = oldest;
+  }
+}
+
 export function findLatestUndeliveredCandidate(
   backend,
   space,
@@ -99,24 +169,24 @@ export function findLatestUndeliveredCandidate(
   const channelStore = backend.channels(space);
   const subs = normalizeSubscriptions(channelStore.listForMember(member.name));
   const channels = subs.map((sub) => sub.channel);
-  const messages = backend.log(space).readFiltered({
-    since: baseSeen,
-    channels,
-    channelMinSeq: channelMinSeqFor(subs),
-  });
   const membersByName = new Map(backend.roster(space).list().map((m) => [m.name, m]));
   const subscriptionChannels = new Set(channels);
-  let latest = null;
-  for (const message of messages) {
-    if (message.from === member.name) continue;
-    if (Number(message.seq) <= baseSeen) continue;
-    if (mentionsOnly
-      && !messageMentionsMember(message, member, membersByName, subscriptionChannels)) {
-      continue;
-    }
-    if (!latest || Number(message.seq) > Number(latest.seq)) latest = message;
-  }
-  return latest;
+  const sinceRaw = Number(baseSeen);
+  const since = Number.isFinite(sinceRaw) ? sinceRaw : 0;
+  return findLatestMatchingMessage(backend.log(space), {
+    since,
+    channels,
+    channelMinSeq: channelMinSeqFor(subs),
+    matches: (message) => {
+      if (!message || message.from === member.name) return false;
+      if (Number(message.seq) <= since) return false;
+      if (mentionsOnly
+        && !messageMentionsMember(message, member, membersByName, subscriptionChannels)) {
+        return false;
+      }
+      return true;
+    },
+  });
 }
 
 export function findLatestUndeliveredMention(backend, space, member, baseSeen) {

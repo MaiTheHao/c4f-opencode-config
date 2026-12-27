@@ -246,6 +246,137 @@ test('clockPortObjectWorksInBackendAndRateLimiter', async (t) => {
   assert.equal(limiter.check('peer'), true);
 });
 
+test('rateLimiterBoundsKeysAndSweepsExpired', () => {
+  let now = 0;
+  const limiter = createRateLimiter({
+    limit: 1,
+    windowMs: 100,
+    maxKeys: 2,
+    clock: { now: () => now },
+  });
+  assert.equal(limiter.check('a'), true);
+  assert.equal(limiter.check('b'), true);
+  assert.throws(() => limiter.check('a'), (err) => err.code === 'RATE_LIMITED');
+
+  // Touching 'a' via the rejected check makes 'b' the oldest LRU entry.
+  assert.equal(limiter.check('c'), true);
+  assert.throws(() => limiter.check('a'), (err) => err.code === 'RATE_LIMITED');
+  assert.equal(limiter.check('b'), true, 'oldest key was evicted to honor maxKeys');
+
+  // Expired keys are swept instead of accumulating against the bound.
+  now = 1000;
+  assert.equal(limiter.check('d'), true);
+  assert.equal(limiter.check('e'), true);
+  assert.throws(() => limiter.check('d'), (err) => err.code === 'RATE_LIMITED');
+  assert.equal(limiter.check('f'), true);
+  const reset = limiter.reset;
+  reset();
+  assert.equal(limiter.check('a'), true);
+});
+
+test('channelHeadsFiltersByKinds', async (t) => {
+  const root = await tempRoot(t);
+  const backend = createSqliteBoardBackend({ root, clock: () => 1000 });
+  t.after(() => backend.close());
+  backend.spaces.create('sw-kinds');
+  const log = backend.log('sw-kinds');
+  log.append({ from: 'owner', text: 'post-1', kind: 'POST' });
+  log.append({ from: 'owner', text: 'control-1', kind: 'CONTROL' });
+  log.append({ from: 'owner', text: 'brief-1', kind: 'BRIEF' });
+  log.append({ from: 'owner', text: 'post-2', kind: 'POST', channel: 'ops' });
+
+  assert.deepEqual(log.channelHeads(), { main: 3, ops: 4 });
+  assert.deepEqual(log.channelHeads({ kinds: ['POST'] }), { main: 1, ops: 4 });
+  assert.deepEqual(log.channelHeads({ kinds: [] }), { main: 3, ops: 4 });
+});
+
+test('readFilteredSupportsBeforeSeqReversePagination', async (t) => {
+  const root = await tempRoot(t);
+  const backend = createSqliteBoardBackend({ root, clock: () => 1000 });
+  t.after(() => backend.close());
+  backend.spaces.create('sw-page');
+  const log = backend.log('sw-page');
+  for (let i = 1; i <= 5; i += 1) {
+    log.append({ from: 'owner', text: `m${i}` });
+  }
+
+  assert.deepEqual(
+    log.readFiltered({ beforeSeq: 5, limit: 2 }).map((m) => m.seq),
+    [3, 4],
+  );
+  assert.deepEqual(
+    log.readFiltered({ beforeSeq: 3, limit: 2 }).map((m) => m.seq),
+    [1, 2],
+  );
+  assert.deepEqual(
+    log.readFiltered({ beforeSeq: 4, limit: 10 }).map((m) => m.seq),
+    [1, 2, 3],
+  );
+  // Since remains the primary lower-bound cursor when provided.
+  assert.deepEqual(
+    log.readFiltered({ since: 3, beforeSeq: 5, limit: 10 }).map((m) => m.seq),
+    [4, 5],
+  );
+});
+
+test('listAllSubscriptionsReturnsAllMemberSubscriptionsInOneCall', async (t) => {
+  const root = await tempRoot(t);
+  const backend = createSqliteBoardBackend({ root, clock: () => 1000 });
+  t.after(() => backend.close());
+  backend.spaces.create('sw-subs');
+  const channels = backend.channels('sw-subs');
+  channels.ensureMain();
+  channels.create('dev');
+  channels.create('ops');
+  channels.subscribe('main', 'alice', 0, { home: true });
+  channels.subscribe('dev', 'alice', 2);
+  channels.subscribe('ops', 'bob', 3, { home: true });
+
+  assert.deepEqual(channels.listAllSubscriptions(), [
+    { member: 'alice', channel: 'dev', subscribedAtSeq: 2 },
+    { member: 'alice', channel: 'main', subscribedAtSeq: 0 },
+    { member: 'bob', channel: 'ops', subscribedAtSeq: 3 },
+  ]);
+});
+
+test('spaceStatsStayAccurateAcrossAppendRollbackAndPrune', async (t) => {
+  const root = await tempRoot(t);
+  const backend = createSqliteBoardBackend({
+    root,
+    limits: { maxMessagesPerSpace: 2, maxSpaces: 1 },
+    clock: () => 1000,
+  });
+  t.after(() => backend.close());
+
+  backend.spaces.create('sw-stats');
+  const log = backend.log('sw-stats');
+  log.append({ from: 'owner', text: 'one' });
+  assert.throws(
+    () => backend.transaction(() => {
+      log.append({ from: 'owner', text: 'rolled-back' });
+      throw new Error('rollback');
+    }),
+    (err) => err.code === 'PERSIST_FAILED',
+  );
+
+  // The rolled-back append must not count against the cached message total.
+  log.append({ from: 'owner', text: 'two' });
+  assert.throws(
+    () => log.append({ from: 'owner', text: 'three' }),
+    (err) => err.code === 'SPACE_FULL' && err.details?.limit === 'messages',
+  );
+
+  // Pruning deletes the cache entry for the evicted space, so a re-created
+  // space with the same id starts from zero again.
+  const created = backend.spaces.create('sw-other');
+  assert.deepEqual(created.pruned, ['sw-stats']);
+  const recreated = backend.spaces.create('sw-stats');
+  assert.deepEqual(recreated.pruned, ['sw-other']);
+  const freshLog = backend.log('sw-stats');
+  const record = freshLog.append({ from: 'owner', text: 'fresh' });
+  assert.equal(record.seq, 1);
+});
+
 test('contractRenames', () => {
   assert.equal(ERROR_CODES.includes('PEER_CAP'), true);
   assert.equal(ERROR_CODES.includes('WORKER_CAP'), false);

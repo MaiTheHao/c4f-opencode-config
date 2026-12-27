@@ -14,6 +14,7 @@ import { listAgents as discoverAgentRows } from './agents.js';
 const CHAT_MODEL_TYPES = ['chat'];
 const PRIMARY_MODES = new Set(['primary', 'all']);
 export const AGENT_CACHE_TTL_MS = 60000;
+export const MODEL_CACHE_TTL_MS = 60000;
 
 function deterministicMessageId(kind, parts) {
   const hash = createHash('sha256')
@@ -64,15 +65,39 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry, now: no
   const cacheTtlMs = Number.isFinite(agentCacheTtlMs) && agentCacheTtlMs >= 0
     ? agentCacheTtlMs
     : AGENT_CACHE_TTL_MS;
+  let chatModelsCache = null;
+  let chatModelsAt = null;
+  let chatModelsInFlight = null;
 
-  async function loadChatModels() {
-    try {
-      if (!ctx?.model || typeof ctx.model.list !== 'function') return [];
-      const result = await ctx.model.list({ types: CHAT_MODEL_TYPES });
-      return Array.isArray(result?.data) ? result.data : [];
-    } catch {
-      return [];
+  async function loadChatModels({ refresh = false } = {}) {
+    if (
+      !refresh
+      && Array.isArray(chatModelsCache)
+      && chatModelsAt !== null
+      && now() - chatModelsAt < MODEL_CACHE_TTL_MS
+    ) {
+      return chatModelsCache;
     }
+    if (!refresh && chatModelsInFlight) return chatModelsInFlight;
+    const promise = (async () => {
+      try {
+        if (!ctx?.model || typeof ctx.model.list !== 'function') return [];
+        const result = await ctx.model.list({ types: CHAT_MODEL_TYPES });
+        return Array.isArray(result?.data) ? result.data : [];
+      } catch {
+        return [];
+      }
+    })();
+    if (!refresh) chatModelsInFlight = promise;
+    let rows;
+    try {
+      rows = await promise;
+    } finally {
+      if (!refresh && chatModelsInFlight === promise) chatModelsInFlight = null;
+    }
+    chatModelsCache = rows;
+    chatModelsAt = now();
+    return rows;
   }
 
   function modelValidationError(reason) {
@@ -273,6 +298,10 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry, now: no
     }
   }
 
+  async function resolveInheritedModel(parentSessionID) {
+    return inheritedModelFor(parentSessionID);
+  }
+
   async function createPeerSession(input = {}) {
     const {
       name,
@@ -282,12 +311,14 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry, now: no
       workspacePath,
       rootDir: sessionRootDir,
       parentSessionID,
+      skipParentModelLookup = false,
     } = input;
     const explicitModel = await resolveModelRef(
       model,
       variant !== undefined ? { variant } : undefined,
     );
-    const resolvedModel = explicitModel ?? await inheritedModelFor(parentSessionID);
+    const resolvedModel = explicitModel
+      ?? (skipParentModelLookup ? undefined : await inheritedModelFor(parentSessionID));
     const directory = workspacePath ?? sessionRootDir;
 
     const createArgs = {
@@ -402,7 +433,7 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry, now: no
   }
 
   async function listModels() {
-    const rows = await loadChatModels();
+    const rows = await loadChatModels({ refresh: true });
     return rows.map(enrichModelRow);
   }
 
@@ -517,6 +548,7 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry, now: no
 
   return {
     createPeerSession,
+    resolveInheritedModel,
     briefPeer,
     wakeMember,
     sendPrompt,

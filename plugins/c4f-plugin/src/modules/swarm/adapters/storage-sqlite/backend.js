@@ -11,6 +11,8 @@ import { SqliteMessageLogStore } from './message-log.js';
 
 export { BOARD_SCHEMA };
 
+const MAX_CACHED_STATEMENTS = 128;
+
 function mapError(err) {
   if (err instanceof BusError || err instanceof StoreError) return err;
   return new StoreError('PERSIST_FAILED', {
@@ -50,9 +52,22 @@ export function createSqliteBoardBackend({ root, limits = {}, clock, diagnostics
 
   let closed = false;
   let txDepth = 0;
+  const statementCache = new Map();
+  const spaceStats = new Map();
 
   function assertOpen() {
     if (closed) throw new StoreError('PERSIST_FAILED', { cause: 'CLOSED' });
+  }
+
+  function stmt(sql) {
+    assertOpen();
+    const cached = statementCache.get(sql);
+    if (cached) return cached;
+    const prepared = db.prepare(sql);
+    if (statementCache.size < MAX_CACHED_STATEMENTS) {
+      statementCache.set(sql, prepared);
+    }
+    return prepared;
   }
 
   function guard(fn) {
@@ -90,6 +105,8 @@ export function createSqliteBoardBackend({ root, limits = {}, clock, diagnostics
         } catch {
           // best effort
         }
+        // Rolled back writes may have advanced cached space statistics.
+        spaceStats.clear();
       }
       txDepth = 0;
       throw mapError(err);
@@ -99,9 +116,7 @@ export function createSqliteBoardBackend({ root, limits = {}, clock, diagnostics
   function requireSpace(space) {
     assertOpen();
     try {
-      const row = db
-        .prepare('SELECT id, state, next_seq FROM spaces WHERE id = ?')
-        .get(space);
+      const row = stmt('SELECT id, state, next_seq FROM spaces WHERE id = ?').get(space);
       if (!row) throw new StoreError('UNKNOWN_SPACE', { space });
       return row;
     } catch (err) {
@@ -125,6 +140,8 @@ export function createSqliteBoardBackend({ root, limits = {}, clock, diagnostics
     requireSpace,
     requireOpenSpace,
     mapError,
+    stmt,
+    spaceStats,
   };
 
   const spaceStore = new SqliteSpaceStore(ctx);
@@ -151,9 +168,7 @@ export function createSqliteBoardBackend({ root, limits = {}, clock, diagnostics
   function resolveSession(sessionID) {
     if (sessionID === null || sessionID === undefined) return null;
     return guard(() => {
-      const row = db
-        .prepare(`SELECT * FROM agents WHERE session_id = ? LIMIT 1`)
-        .get(sessionID);
+      const row = stmt(`SELECT * FROM agents WHERE session_id = ? LIMIT 1`).get(sessionID);
       if (!row) return null;
       return { space: row.space, member: rowToMember(row) };
     });
@@ -161,12 +176,10 @@ export function createSqliteBoardBackend({ root, limits = {}, clock, diagnostics
 
   function meta() {
     return guard(() => {
-      const rows = db.prepare('SELECT key, value FROM meta').all();
+      const rows = stmt('SELECT key, value FROM meta').all();
       const map = {};
       for (const row of rows) map[row.key] = row.value;
-      const spaceRows = db
-        .prepare('SELECT id FROM spaces ORDER BY id ASC')
-        .all();
+      const spaceRows = stmt('SELECT id FROM spaces ORDER BY id ASC').all();
       return {
         schema: Number(map.schema ?? BOARD_SCHEMA),
         serverId: map.serverId,
@@ -180,6 +193,8 @@ export function createSqliteBoardBackend({ root, limits = {}, clock, diagnostics
   function close() {
     if (closed) return;
     closed = true;
+    statementCache.clear();
+    spaceStats.clear();
     try {
       db.close();
     } catch {

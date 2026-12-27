@@ -1,13 +1,16 @@
 import { BusError } from '../contract/domain-errors.js';
-import { MEMBER_STATE, SPACE_STATE } from '../contract/constants.js';
+import { MEMBER_STATE, MESSAGE_KIND, SPACE_STATE } from '../contract/constants.js';
+import { LIMITS } from '../contract/board-schemas.js';
 import { createBoundedLru } from '../../../shared/index.js';
-import { parseCodeMentions, parseMentions } from './mentions.js';
+import { parseAllMentions } from './mentions.js';
+import { findLatestMatchingMessage } from './board-support.js';
 import {
   resolveClock,
   matchesMemberName,
   normalizeSubscriptions,
   messageMentionsMember,
   channelMinSeqFor,
+  truncateMessages,
 } from './helpers.js';
 
 /**
@@ -22,6 +25,8 @@ export function createWakeEngine({ backend, clock } = {}) {
 
   /** @type {import('../../../shared/lru.js')....} */
   const headStates = createBoundedLru({ max: 64 });
+  /** Bounded RAM cache of open space status, cleared by invalidations. */
+  const openSpaces = createBoundedLru({ max: 256 });
   /** @type bounded LRU of cached member sessions */
   const sessions = createBoundedLru({ max: 2000 });
   // Negative cache for closed/killed/non-member sessions (bounded TTL).
@@ -46,7 +51,7 @@ export function createWakeEngine({ backend, clock } = {}) {
   function ensureHeadsLoaded(space) {
     const state = getHeadState(space);
     if (!state.loaded) {
-      const raw = backend.log(space).channelHeads();
+      const raw = backend.log(space).channelHeads({ kinds: ['POST'] });
       for (const [channel, rawHead] of Object.entries(raw ?? {})) {
         const head = Number(rawHead);
         if (!Number.isFinite(head)) continue;
@@ -78,6 +83,7 @@ export function createWakeEngine({ backend, clock } = {}) {
       markNegative(sessionID);
       return null;
     }
+    openSpaces.set(resolved.space, true);
     if (resolved.member?.killed || resolved.member?.state === MEMBER_STATE.KILLED) {
       markNegative(sessionID);
       return null;
@@ -149,8 +155,10 @@ export function createWakeEngine({ backend, clock } = {}) {
 
   function noteAppend(space, message) {
     if (!space || !message) return;
+    if (message.kind && message.kind !== MESSAGE_KIND.POST) return;
     const seq = Number(message.seq);
     if (!Number.isFinite(seq)) return;
+    openSpaces.set(space, true);
     const channel = message.channel ?? 'main';
     const state = getHeadState(space);
     const previous = state.heads.get(channel) ?? 0;
@@ -159,6 +167,7 @@ export function createWakeEngine({ backend, clock } = {}) {
 
   function noteMember(member) {
     if (!member || !member.space || !member.name) return;
+    openSpaces.set(member.space, true);
     const cached = findCachedBySpaceName(member.space, member.name);
     if (!cached) return;
     const oldSessionID = cached.sessionID;
@@ -194,6 +203,7 @@ export function createWakeEngine({ backend, clock } = {}) {
 
   function invalidateSpace(space) {
     headStates.delete(space);
+    openSpaces.delete(space);
     for (const [sessionID, entry] of sessions.entries()) {
       if (entry.space === space) sessions.delete(sessionID);
     }
@@ -215,19 +225,22 @@ export function createWakeEngine({ backend, clock } = {}) {
       entry = sessions.get(sessionID) ?? fresh;
     }
 
-    let spaceRecord;
-    try {
-      spaceRecord = backend.spaces.get(entry.space);
-    } catch (err) {
-      if (err && err.code === 'UNKNOWN_SPACE') {
+    if (openSpaces.get(entry.space) === undefined) {
+      let spaceRecord;
+      try {
+        spaceRecord = backend.spaces.get(entry.space);
+      } catch (err) {
+        if (err && err.code === 'UNKNOWN_SPACE') {
+          invalidateSpace(entry.space);
+          return null;
+        }
+        throw err;
+      }
+      if (!spaceRecord || spaceRecord.state !== SPACE_STATE.OPEN) {
         invalidateSpace(entry.space);
         return null;
       }
-      throw err;
-    }
-    if (!spaceRecord || spaceRecord.state !== SPACE_STATE.OPEN) {
-      invalidateSpace(entry.space);
-      return null;
+      openSpaces.set(entry.space, true);
     }
 
     const member = entry.member;
@@ -256,15 +269,16 @@ export function createWakeEngine({ backend, clock } = {}) {
     return null;
   }
 
-  function onPost(space, message) {
+  function onPost(space, message, opts = {}) {
     const changedMembers = [];
     const result = backend.transaction(() => {
       const seq = Number(message?.seq);
       const channel = message?.channel ?? 'main';
       const from = message?.from ?? null;
       const text = typeof message?.text === 'string' ? message.text : '';
-      const parsed = parseMentions(text);
-      const codeMentions = parseCodeMentions(text);
+      const parsedMentions = opts?.parsedMentions ?? parseAllMentions(text);
+      const parsed = parsedMentions.outside;
+      const codeMentions = parsedMentions.code;
 
       const roster = backend.roster(space);
       const channelStore = backend.channels(space);
@@ -272,6 +286,34 @@ export function createWakeEngine({ backend, clock } = {}) {
       const memberMap = new Map(members.map((member) => [member.name, member]));
       const channelSet = new Set(channelStore.list().map((record) => record.name));
       const nowTs = now();
+      const subscriptionsByMember = new Map();
+      const useAllSubscriptions = typeof channelStore.listAllSubscriptions === 'function';
+      if (useAllSubscriptions) {
+        const allSubscriptions = channelStore.listAllSubscriptions();
+        if (Array.isArray(allSubscriptions)) {
+          for (const sub of allSubscriptions) {
+            const memberName = sub?.memberId ?? sub?.member_id ?? sub?.memberName
+              ?? sub?.member ?? sub?.name;
+            if (typeof memberName !== 'string') continue;
+            let list = subscriptionsByMember.get(memberName);
+            if (!list) {
+              list = [];
+              subscriptionsByMember.set(memberName, list);
+            }
+            list.push(sub);
+          }
+        } else if (allSubscriptions instanceof Map) {
+          for (const [memberName, subs] of allSubscriptions.entries()) {
+            if (typeof memberName === 'string' && Array.isArray(subs)) {
+              subscriptionsByMember.set(memberName, subs);
+            }
+          }
+        } else if (allSubscriptions && typeof allSubscriptions === 'object') {
+          for (const [memberName, subs] of Object.entries(allSubscriptions)) {
+            if (Array.isArray(subs)) subscriptionsByMember.set(memberName, subs);
+          }
+        }
+      }
 
       const author = from ? memberMap.get(from) : null;
       let escalationMention = null;
@@ -340,9 +382,10 @@ export function createWakeEngine({ backend, clock } = {}) {
         if (member.name === from) continue;
         if (member.killed || member.state === MEMBER_STATE.KILLED) continue;
 
-        const subscriptions = normalizeSubscriptions(
-          channelStore.listForMember(member.name),
-        );
+        const rawSubscriptions = useAllSubscriptions
+          ? (subscriptionsByMember.get(member.name) ?? [])
+          : channelStore.listForMember(member.name);
+        const subscriptions = normalizeSubscriptions(rawSubscriptions);
         syncCachedSubscriptions(space, member.name, subscriptions);
         const subscriptionChannels = new Set(subscriptions.map((sub) => sub.channel));
         const directByName = parsed.names.some((mention) =>
@@ -412,11 +455,33 @@ export function createWakeEngine({ backend, clock } = {}) {
     return result;
   }
 
-  function readVisibleCandidates(space, subscriptions, since) {
+  function readVisibleCandidates(space, subscriptions, since, limit) {
     if (subscriptions.length === 0) return [];
     const channels = subscriptions.map((sub) => sub.channel);
     const channelMinSeq = channelMinSeqFor(subscriptions);
-    return backend.log(space).readFiltered({ since, channels, channelMinSeq });
+    return backend.log(space).readFiltered({
+      since,
+      channels,
+      channelMinSeq,
+      ...(limit !== undefined ? { limit } : {}),
+    });
+  }
+
+  function positiveInt(value, fallback) {
+    const raw = Number(value);
+    if (!Number.isFinite(raw) || raw <= 0) return fallback;
+    return Math.floor(raw);
+  }
+
+  function previewMessage(message, previewChars) {
+    if (!message || typeof message.text !== 'string' || message.text.length <= previewChars) {
+      return message;
+    }
+    return {
+      ...message,
+      text: `${message.text.slice(0, previewChars)}…`,
+      textTruncated: true,
+    };
   }
 
   function park(space, name, opts = {}) {
@@ -442,24 +507,58 @@ export function createWakeEngine({ backend, clock } = {}) {
       const since = Number.isFinite(rawSince) ? rawSince : 0;
       const effectiveSince = Math.min(Math.max(0, since), headSeq);
       const mentionsOnly = opts?.mentionsOnly !== false;
+      const limit = opts?.limit === undefined
+        ? LIMITS.defaultReadLimit
+        : positiveInt(opts.limit, LIMITS.defaultReadLimit);
+      const previewChars = opts?.previewChars === undefined
+        ? LIMITS.readBoardMessageTextChars
+        : positiveInt(opts.previewChars, LIMITS.readBoardMessageTextChars);
+      const maxBytesRaw = Number(opts?.maxBytes);
+      const maxBytes = Number.isFinite(maxBytesRaw) && maxBytesRaw >= 0
+        ? maxBytesRaw
+        : LIMITS.readBoardMaxBytes;
+      const pageSize = Math.max(limit * 2, 50);
       const nowTs = now();
 
-      const candidates = readVisibleCandidates(space, subscriptions, effectiveSince)
-        .filter((candidate) => candidate.from !== name)
-        .filter((candidate) => !mentionsOnly
-          || messageMentionsMember(candidate, name, null, subscriptionChannels));
+      const matching = [];
+      let cursor = effectiveSince;
+      for (;;) {
+        const page = readVisibleCandidates(space, subscriptions, cursor, pageSize);
+        if (!Array.isArray(page) || page.length === 0) break;
+        for (const candidate of page) {
+          if (candidate.from === name) continue;
+          if (mentionsOnly
+            && !messageMentionsMember(candidate, name, null, subscriptionChannels)) {
+            continue;
+          }
+          matching.push(candidate);
+          if (matching.length >= limit + 1) break;
+        }
+        if (matching.length >= limit + 1) break;
+        const lastSeq = Number(page[page.length - 1]?.seq);
+        if (!Number.isFinite(lastSeq) || lastSeq <= cursor) break;
+        cursor = lastSeq;
+        if (page.length < pageSize) break;
+      }
 
-      if (candidates.length > 0) {
-        const maxSeq = candidates.reduce(
-          (max, candidate) => Math.max(max, Number(candidate.seq) || 0),
-          0,
-        );
-        nextReadSeq = Math.max(Number(member.lastReadSeq) || 0, effectiveSince, maxSeq);
+      if (matching.length > 0) {
+        const hasMoreByLimit = matching.length > limit;
+        const eligible = matching.slice(0, limit);
+        const previews = eligible.map((message) => previewMessage(message, previewChars));
+        const truncatedResult = truncateMessages(previews, maxBytes);
+        const kept = truncatedResult.messages;
+        const truncated = Boolean(hasMoreByLimit || truncatedResult.truncated);
+        const lastKeptSeq = kept.length > 0 ? Number(kept[kept.length - 1].seq) || 0 : effectiveSince;
+        nextReadSeq = Math.max(Number(member.lastReadSeq) || 0, lastKeptSeq);
         updatedMember = roster.update(name, {
           lastReadSeq: nextReadSeq,
           updatedAt: nowTs,
         });
-        return { parked: false, messages: candidates };
+        return {
+          parked: false,
+          messages: kept,
+          ...(truncated ? { truncated: true, nextSince: lastKeptSeq } : {}),
+        };
       }
 
       nextReadSeq = Math.max(Number(member.lastReadSeq) || 0, effectiveSince);
@@ -500,16 +599,17 @@ export function createWakeEngine({ backend, clock } = {}) {
       const subscriptionChannels = new Set(subscriptions.map((sub) => sub.channel));
       const nowTs = now();
 
-      const candidates = readVisibleCandidates(space, subscriptions, seenSeq)
-        .filter((candidate) => candidate.from !== name)
-        .filter((candidate) =>
-          messageMentionsMember(candidate, name, null, subscriptionChannels));
+      const latest = findLatestMatchingMessage(backend.log(space), {
+        since: seenSeq,
+        channels: subscriptions.map((sub) => sub.channel),
+        channelMinSeq: channelMinSeqFor(subscriptions),
+        matches: (candidate) => (
+          candidate.from !== name
+          && messageMentionsMember(candidate, name, null, subscriptionChannels)
+        ),
+      });
 
-      if (candidates.length > 0) {
-        let latest = candidates[0];
-        for (const candidate of candidates) {
-          if (Number(candidate.seq) > Number(latest.seq)) latest = candidate;
-        }
+      if (latest) {
         const maxSeq = Number(latest.seq) || 0;
         const fallback = {
           state: MEMBER_STATE.WAITING,
@@ -535,7 +635,7 @@ export function createWakeEngine({ backend, clock } = {}) {
           delivery: 'steer',
           previous: { ...member },
         };
-        return { parked: false, target, messages: candidates, fallback };
+        return { parked: false, target, fallback };
       }
 
       updatedMember = roster.update(name, {

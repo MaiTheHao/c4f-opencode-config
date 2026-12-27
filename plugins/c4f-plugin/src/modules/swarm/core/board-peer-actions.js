@@ -2,6 +2,7 @@ import { BusError, StoreError } from '../contract/domain-errors.js';
 import { MEMBER_STATE, MESSAGE_KIND } from '../contract/constants.js';
 import { validateMemberName } from '../contract/board-schemas.js';
 import {
+  mapConcurrent,
   matchesMemberName,
   normalizeSubscriptions,
   toWorkspaceTarget,
@@ -189,14 +190,16 @@ export function createPeerActions({
   }
 
   async function interruptSessionsBestEffort(sessionIDs) {
-    for (const sessionID of sessionIDs) {
-      if (typeof sessionID !== 'string' || sessionID.length === 0) continue;
+    const valid = (sessionIDs ?? []).filter(
+      (sessionID) => typeof sessionID === 'string' && sessionID.length > 0,
+    );
+    await mapConcurrent(valid, 4, async (sessionID) => {
       try {
         await peerRuntime.interruptTurn(sessionID);
       } catch {
         // best effort interrupt
       }
-    }
+    });
   }
 
   async function handleAdd(space, caller, action) {
@@ -235,7 +238,13 @@ export function createPeerActions({
       ? await peerRuntime.resolveAgentId(action.agent)
       : undefined;
 
-    const resolvedModel = await resolveAddedModel(caller, action);
+    let resolvedModel = await resolveAddedModel(caller, action);
+    let skipParentModelLookup = false;
+    if (resolvedModel === undefined && typeof peerRuntime.resolveInheritedModel === 'function') {
+      skipParentModelLookup = true;
+      const inherited = await peerRuntime.resolveInheritedModel(caller.sessionID);
+      if (inherited !== undefined) resolvedModel = inherited;
+    }
     const rosterModel = canonicalModelString(resolvedModel);
 
     // Phase 1: prepare workspaces outside the space mutation queue.
@@ -268,10 +277,9 @@ export function createPeerActions({
     }
 
     // Phase 2: create peer sessions outside the space mutation queue.
-    const created = [];
+    const createdByIndex = new Array(prepared.length);
     try {
-      for (let i = 0; i < prepared.length; i += 1) {
-        const entry = prepared[i];
+      await mapConcurrent(prepared, 4, async (entry, i) => {
         const peer = peers[i];
         let result;
         try {
@@ -283,20 +291,23 @@ export function createPeerActions({
             workspacePath: entry.path,
             rootDir: entry.rootDir,
             parentSessionID: caller.sessionID,
+            ...(skipParentModelLookup ? { skipParentModelLookup: true } : {}),
           });
         } catch (err) {
           throw toDeliveryError(err, { phase: 'create', name: entry.name });
         }
-        created.push({
+        createdByIndex[i] = {
           entry: { ...entry, ...peer, workspacePath: result?.workspacePath ?? entry.path },
           sessionID: result?.sessionID,
-        });
-      }
+        };
+      });
     } catch (err) {
-      await interruptSessionsBestEffort(created.map((item) => item.sessionID));
+      const createdSoFar = createdByIndex.filter(Boolean);
+      await interruptSessionsBestEffort(createdSoFar.map((item) => item.sessionID));
       await cleanupPrepared(prepared);
       throw toDeliveryError(err, { phase: 'create' });
     }
+    const created = createdByIndex;
 
     // Phase 3: one short enqueue + transaction for BRIEF + roster + subscriptions,
     // re-validating space/caller/names/caps/channels inside the transaction.
@@ -399,7 +410,7 @@ export function createPeerActions({
 
     // Phase 4: attach the role instruction and brief each peer outside the lock.
     try {
-      for (const item of committedItems) {
+      await mapConcurrent(committedItems, 4, async (item) => {
         await putRoleInstruction(item.sessionID, 'peer');
         try {
           await peerRuntime.briefPeer({
@@ -418,7 +429,7 @@ export function createPeerActions({
         } catch (err) {
           throw toDeliveryError(err, { phase: 'brief', name: item.entry.name });
         }
-      }
+      });
     } catch (err) {
       await interruptSessionsBestEffort(committedItems.map((item) => item.sessionID));
       await removeRoleInstructions(committedItems.map((item) => item.sessionID));
@@ -505,9 +516,11 @@ export function createPeerActions({
     // Workspace inspection / cleanup and session interruption happen outside
     // the short DB mutation queue.
     let discarded = false;
-    for (const target of targets) {
-      if (target.killed || target.state === MEMBER_STATE.KILLED) continue;
-      if (target.workspace !== 'share') continue;
+    const inspectTargets = targets.filter(
+      (target) => !(target.killed || target.state === MEMBER_STATE.KILLED)
+        && target.workspace === 'share',
+    );
+    await mapConcurrent(inspectTargets, 4, async (target) => {
       let info;
       try {
         info = await workspaceManager.inspect(toWorkspaceTarget({
@@ -533,7 +546,7 @@ export function createPeerActions({
         }
         discarded = true;
       }
-    }
+    });
 
     await interruptSessionsBestEffort(
       targets
@@ -685,7 +698,7 @@ export function createPeerActions({
     const snapshot = new Map(targets.map((target) => [target.name, target.sessionID]));
 
     // Session switching happens outside the short DB mutation queue.
-    for (const target of targets) {
+    await mapConcurrent(targets, 4, async (target) => {
       try {
         await peerRuntime.switchModel({
           sessionID: target.sessionID,
@@ -694,7 +707,7 @@ export function createPeerActions({
       } catch (err) {
         throw toDeliveryError(err, { phase: 'switchModel', name: target.name });
       }
-    }
+    });
 
     let updated;
     try {

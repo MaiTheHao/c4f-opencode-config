@@ -15,21 +15,25 @@
  * @returns {string}
  */
 function maskEscapes(text) {
+  if (!text.includes('\\')) return text;
   let out = '';
+  let chunkStart = 0;
   let i = 0;
   while (i < text.length) {
-    const ch = text[i];
-    if (ch === '\\' && i + 1 < text.length) {
+    if (text[i] === '\\' && i + 1 < text.length) {
       const next = text[i + 1];
       if (next !== '\n' && next !== '\r') {
+        if (i > chunkStart) out += text.slice(chunkStart, i);
         out += '  ';
         i += 2;
+        chunkStart = i;
         continue;
       }
     }
-    out += ch;
     i += 1;
   }
+  if (chunkStart === 0) return text;
+  if (chunkStart < text.length) out += text.slice(chunkStart);
   return out;
 }
 
@@ -81,17 +85,27 @@ function splitFencedBlocks(text) {
  * @param {string} text
  * @returns {{ outside: string, code: string }}
  */
+function blankNonNewlines(value) {
+  return value.replace(/[^\n]/g, ' ');
+}
+
 function splitInlineCode(text) {
-  let outside = '';
-  let code = '';
+  if (!text.includes('`')) {
+    return { outside: text, code: blankNonNewlines(text) };
+  }
+  const outsideParts = [];
+  const codeParts = [];
+  let plainStart = 0;
   let i = 0;
   while (i < text.length) {
     if (text[i] !== '`') {
-      const ch = text[i];
-      outside += ch;
-      code += ch === '\n' ? '\n' : ' ';
       i += 1;
       continue;
+    }
+    if (i > plainStart) {
+      const chunk = text.slice(plainStart, i);
+      outsideParts.push(chunk);
+      codeParts.push(blankNonNewlines(chunk));
     }
     let runEnd = i;
     while (runEnd < text.length && text[runEnd] === '`') runEnd += 1;
@@ -113,17 +127,24 @@ function splitInlineCode(text) {
     }
     if (closeStart === -1) {
       const literal = text.slice(i, runEnd);
-      outside += literal;
-      code += literal.replace(/[^\n]/g, ' ');
+      outsideParts.push(literal);
+      codeParts.push(blankNonNewlines(literal));
       i = runEnd;
+      plainStart = i;
       continue;
     }
     const span = text.slice(i, closeStart + runLength);
-    outside += span.replace(/[^\n]/g, ' ');
-    code += span;
+    outsideParts.push(blankNonNewlines(span));
+    codeParts.push(span);
     i = closeStart + runLength;
+    plainStart = i;
   }
-  return { outside, code };
+  if (plainStart < text.length) {
+    const chunk = text.slice(plainStart);
+    outsideParts.push(chunk);
+    codeParts.push(blankNonNewlines(chunk));
+  }
+  return { outside: outsideParts.join(''), code: codeParts.join('') };
 }
 
 /**
@@ -175,15 +196,50 @@ function mergeParsed(a, b) {
  * @param {string} text
  * @returns {ParsedMentions}
  */
-export function parseMentions(text) {
-  if (typeof text !== 'string' || text.length === 0) {
-    return { names: [], channels: [], all: false };
+function emptyParsed() {
+  return { names: [], channels: [], all: false };
+}
+
+/**
+ * Parse both outside-code and inside-code mentions in one pass.
+ *
+ * @param {string} text
+ * @returns {{ outside: ParsedMentions, code: ParsedMentions }}
+ */
+export function parseAllMentions(text) {
+  if (typeof text !== 'string' || text.length === 0 || !text.includes('@')) {
+    return { outside: emptyParsed(), code: emptyParsed() };
   }
 
   const masked = maskEscapes(text);
+  if (!masked.includes('@')) {
+    return { outside: emptyParsed(), code: emptyParsed() };
+  }
+  if (!masked.includes('`') && !masked.includes('~')) {
+    return { outside: scanMentions(masked), code: emptyParsed() };
+  }
+
   const fenced = splitFencedBlocks(masked);
   const inline = splitInlineCode(fenced.outside);
-  return scanMentions(inline.outside);
+  return {
+    outside: scanMentions(inline.outside),
+    code: mergeParsed(scanMentions(fenced.code), scanMentions(inline.code)),
+  };
+}
+
+/**
+ * Parse mentions from post/message text.
+ *
+ * Ignores fenced code blocks and inline backtick spans, honors backslash escapes
+ * (`\@name` and escaped backticks are literal), matches `@` only at a word
+ * start, is case-insensitive, and preserves full member names (so `@dev` and
+ * `@dev-1` stay distinct). `@all` sets `all`; `@#channel` ignores `main`.
+ *
+ * @param {string} text
+ * @returns {ParsedMentions}
+ */
+export function parseMentions(text) {
+  return parseAllMentions(text).outside;
 }
 
 /**
@@ -195,12 +251,5 @@ export function parseMentions(text) {
  * @returns {ParsedMentions}
  */
 export function parseCodeMentions(text) {
-  if (typeof text !== 'string' || text.length === 0) {
-    return { names: [], channels: [], all: false };
-  }
-
-  const masked = maskEscapes(text);
-  const fenced = splitFencedBlocks(masked);
-  const inline = splitInlineCode(fenced.outside);
-  return mergeParsed(scanMentions(fenced.code), scanMentions(inline.code));
+  return parseAllMentions(text).code;
 }

@@ -269,11 +269,7 @@ export function createBoardService({
         || action.action === 'model'
         ? await handleSwarmAction(space, caller, action)
         : await enqueue(space, async () => handleSwarmAction(space, caller, action));
-      const primaryAgents = await fetchPrimaryAgents();
-      if (result && typeof result === 'object' && !Array.isArray(result)) {
-        return { ...result, primaryAgents };
-      }
-      return { result, primaryAgents };
+      return result;
     } catch (err) {
       throw addActionableHint(err, 'swarm');
     }

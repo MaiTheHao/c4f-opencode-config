@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseMentions, parseCodeMentions } from '../../src/modules/swarm/core/mentions.js';
+import {
+  parseMentions,
+  parseCodeMentions,
+  parseAllMentions,
+} from '../../src/modules/swarm/core/mentions.js';
 
 test('parses plain mentions, channels, all, and word boundaries', () => {
   const parsed = parseMentions('Hi @Be-Facility and @dev-1, cc @#Review, @#main, @all; foo@bar');
@@ -65,4 +69,33 @@ test('parseCodeMentions finds mentions hidden in code formatting', () => {
     channels: [],
     all: false,
   });
+});
+
+test('parseAllMentions matches parseMentions and parseCodeMentions with fast paths', () => {
+  const samples = [
+    '',
+    'plain text with no mentions',
+    'Hi @Be-Facility and @dev-1, cc @#Review, @#main, @all; foo@bar',
+    'Check @be-facility and `@planner-critique`',
+    '`oops @peer1',
+    '```\n@be-facility\n```\nafter @peer1',
+    '~~~js\n@be-facility\n@#ops\n~~~\n@peer2',
+    '```\n@be-facility\n@peer1',
+    '\\@be-facility \\@all \\`not code @peer1 \\\\@peer2',
+    '``@be-facility`` and `@#ops` plus @all',
+  ];
+  for (const sample of samples) {
+    const all = parseAllMentions(sample);
+    assert.deepEqual(all.outside, parseMentions(sample), `outside: ${JSON.stringify(sample)}`);
+    assert.deepEqual(all.code, parseCodeMentions(sample), `code: ${JSON.stringify(sample)}`);
+  }
+
+  const noAt = parseAllMentions('no at sign or `code` here');
+  assert.deepEqual(noAt.outside, { names: [], channels: [], all: false });
+  assert.deepEqual(noAt.code, { names: [], channels: [], all: false });
+  assert.notEqual(noAt.outside, noAt.code);
+
+  const plainMention = parseAllMentions('hello @peer1');
+  assert.deepEqual(plainMention.outside.names, ['peer1']);
+  assert.deepEqual(plainMention.code, { names: [], channels: [], all: false });
 });
