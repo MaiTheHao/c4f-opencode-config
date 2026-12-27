@@ -345,6 +345,174 @@ test('runtimeModelResolutionSelectsRequestedVariantAndDropsExtras', async () => 
   });
 });
 
+test('loadChatModelsTtlCacheAvoidsRepeatedModelListCalls', async () => {
+  let listCalls = 0;
+  let now = 1000;
+  const rows = [{
+    providerID: 'openai',
+    id: 'gpt-5',
+    variants: ['high', 'low'],
+  }, {
+    providerID: 'openai',
+    id: 'gpt-4.1',
+    variants: ['high', 'medium'],
+  }];
+  const ctx = {
+    model: {
+      list: async () => {
+        listCalls += 1;
+        return { data: rows };
+      },
+    },
+    session: {
+      create: async () => ({ id: 'ses-new' }),
+      switchModel: async () => {},
+    },
+  };
+  const runtime = createOpenCodeRuntime({
+    ctx,
+    prompts,
+    rootDir: '/tmp',
+    registry: makeRegistry(),
+    now: () => now,
+  });
+
+  await runtime.resolveModel('openai/gpt-5#high');
+  await runtime.resolveModel('openai/gpt-5');
+  await runtime.createPeerSession({
+    name: 'p1',
+    model: { providerID: 'openai', id: 'gpt-5', variant: 'high' },
+    workspacePath: '/tmp/ws',
+  });
+  await runtime.switchModel({
+    sessionID: 'ses-1',
+    model: { providerID: 'openai', id: 'gpt-5', variant: 'low' },
+  });
+  assert.equal(listCalls, 1);
+
+  now += 60001;
+  await runtime.resolveModel('openai/gpt-4.1#medium');
+  assert.equal(listCalls, 2);
+
+  await runtime.listModels();
+  assert.equal(listCalls, 3, 'listModels explicitly refreshes the catalog');
+  const refreshed = await runtime.listModels();
+  assert.equal(Array.isArray(refreshed), true);
+  assert.equal(refreshed.length, 2);
+  assert.equal(listCalls, 4);
+});
+
+test('boardService batch add and model reuse chat model cache', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'c4f-swarm-model-cache-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let modelListCalls = 0;
+  const sessionCalls = { create: [], switchModel: [] };
+  const ctx = {
+    agent: { list: async () => ({ data: [] }) },
+    model: {
+      list: async () => {
+        modelListCalls += 1;
+        return {
+          data: [
+            { providerID: 'openai', id: 'gpt-5', variants: ['high', 'low'] },
+            { providerID: 'openai', id: 'gpt-4.1', variants: ['high', 'medium'] },
+          ],
+        };
+      },
+    },
+    session: {
+      create: async (args) => {
+        sessionCalls.create.push(args);
+        return { id: `ses-${args.title}` };
+      },
+      prompt: async () => {},
+      interrupt: async () => {},
+      switchModel: async (args) => {
+        sessionCalls.switchModel.push(args);
+      },
+    },
+  };
+  const runtime = createOpenCodeRuntime({ ctx, prompts, rootDir: root, registry: makeRegistry() });
+  const backend = createSqliteBoardBackend({ root });
+  t.after(() => backend.close());
+  const wakeEngine = createWakeEngine({ backend });
+  const service = createBoardService({
+    backend,
+    wakeEngine,
+    peerRuntime: runtime,
+    workspaceManager: {
+      async prepare(input) { return { mode: input.mode ?? 'inherit', path: `/tmp/${input.name}`, branch: null, rootDir: root }; },
+      async inspect() { return { dirty: false, unmerged: false, head: null }; },
+      async cleanup() { return { removed: false }; },
+    },
+    rateLimiter: { check() { return true; } },
+    rootDir: root,
+  });
+  const started = await service.ensureCoordinator({ sessionID: 'ses-owner' });
+  const space = started.space.id;
+
+  const added = await service.swarm(space, 'coordinator', {
+    action: 'add',
+    name: 'grp',
+    n: 4,
+    brief: 'batch with variant',
+    model: 'openai/gpt-5#high',
+  });
+  assert.equal(added.peers.length, 4);
+  assert.equal(sessionCalls.create.length, 4);
+  assert.equal(modelListCalls, 1);
+
+  const modeled = await service.swarm(space, 'coordinator', {
+    action: 'model',
+    all: true,
+    model: 'openai/gpt-4.1#medium',
+  });
+  assert.deepEqual([...modeled.updated].sort(), ['grp-1', 'grp-2', 'grp-3', 'grp-4']);
+  assert.equal(sessionCalls.switchModel.length, 4);
+  assert.equal(modelListCalls, 1, 'batch add/model reuse cached model list');
+
+  const models = await service.swarm(space, 'coordinator', { action: 'models' });
+  assert.equal(modelListCalls, 2, 'models action refreshes model list');
+  assert.equal(Array.isArray(models.primaryAgents), true);
+});
+
+test('resolveInheritedModelAndSkipParentLookup', async () => {
+  let sessionGetCalls = 0;
+  const created = [];
+  const ctx = {
+    model: {
+      list: async () => ({
+        data: [{ providerID: 'openai', id: 'gpt-5', variants: ['persistent'] }],
+      }),
+    },
+    session: {
+      get: async ({ sessionID }) => {
+        sessionGetCalls += 1;
+        assert.equal(sessionID, 'ses-parent');
+        return { id: sessionID, model: 'openai/gpt-5#persistent' };
+      },
+      create: async (args) => {
+        created.push(args);
+        return { id: 'ses-child' };
+      },
+    },
+  };
+  const runtime = createOpenCodeRuntime({ ctx, prompts, rootDir: '/tmp', registry: makeRegistry() });
+  const inherited = await runtime.resolveInheritedModel('ses-parent');
+  assert.deepEqual(inherited, { providerID: 'openai', id: 'gpt-5' });
+  assert.equal(sessionGetCalls, 1);
+
+  await runtime.createPeerSession({
+    name: 'child',
+    model: inherited,
+    parentSessionID: 'ses-parent',
+    skipParentModelLookup: true,
+    workspacePath: '/tmp/ws',
+  });
+  assert.equal(sessionGetCalls, 1, 'skipParentModelLookup avoids per-peer session.get');
+  assert.deepEqual(created[0].model, { providerID: 'openai', id: 'gpt-5' });
+});
+
 test('listModelsPreservesVariantFields', async () => {
   const rows = [{
     providerID: 'openai',
@@ -878,7 +1046,7 @@ test('runtimePrimaryAgentsCacheTtlAndResolveAgentIdUsesCache', async () => {
   assert.equal(runtime.primaryAgentsAt, now);
 });
 
-test('boardService status uses peek with zero scans and models refreshes', async (t) => {
+test('boardService status omits primaryAgents and models refreshes', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'c4f-swarm-agents-status-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const ctx = nativeCtx([
@@ -909,7 +1077,7 @@ test('boardService status uses peek with zero scans and models refreshes', async
 
   const status = await service.swarm(space, 'coordinator', { action: 'status' });
   assert.equal(ctx.listCalls, 1, 'status action must not trigger a new scan');
-  assert.equal(status.primaryAgents.some((agent) => agent.id === 'primary-one'), true);
+  assert.equal('primaryAgents' in status, false, 'status must not include primaryAgents');
 
   const models2 = await service.swarm(space, 'coordinator', { action: 'models' });
   assert.equal(ctx.listCalls, 2, 'models action refreshes the agent cache');

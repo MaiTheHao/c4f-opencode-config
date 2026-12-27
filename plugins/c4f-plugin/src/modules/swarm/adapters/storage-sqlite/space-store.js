@@ -22,22 +22,23 @@ function spaceRow(row) {
   };
 }
 
-function pruneOldestTo(db, keepAtMost) {
-  const totalRow = db.prepare('SELECT COUNT(*) AS n FROM spaces').get();
+function pruneOldestTo(ctx, keepAtMost) {
+  const totalRow = ctx.stmt('SELECT COUNT(*) AS n FROM spaces').get();
   let total = Number(totalRow.n) || 0;
   if (total <= keepAtMost) return [];
-  const rows = db
-    .prepare(
+  const rows = ctx
+    .stmt(
       `SELECT id FROM spaces
         ORDER BY created_at ASC, id ASC`,
     )
     .all();
   const pruned = [];
-  const deleteSpace = db.prepare('DELETE FROM spaces WHERE id = ?');
+  const deleteSpace = ctx.stmt('DELETE FROM spaces WHERE id = ?');
   let idx = 0;
   while (total > keepAtMost && idx < rows.length) {
     const id = rows[idx].id;
     deleteSpace.run(id);
+    ctx.spaceStats.delete(id);
     pruned.push(id);
     total -= 1;
     idx += 1;
@@ -45,23 +46,24 @@ function pruneOldestTo(db, keepAtMost) {
   return pruned;
 }
 
-function pruneClosedTo(db, keepAtMost) {
-  const totalRow = db.prepare('SELECT COUNT(*) AS n FROM spaces').get();
+function pruneClosedTo(ctx, keepAtMost) {
+  const totalRow = ctx.stmt('SELECT COUNT(*) AS n FROM spaces').get();
   let total = Number(totalRow.n) || 0;
   if (total <= keepAtMost) return [];
-  const closedRows = db
-    .prepare(
+  const closedRows = ctx
+    .stmt(
       `SELECT id FROM spaces
         WHERE state = 'closed'
         ORDER BY COALESCE(closed_at, 0) ASC, created_at ASC, id ASC`,
     )
     .all();
   const pruned = [];
-  const deleteSpace = db.prepare('DELETE FROM spaces WHERE id = ?');
+  const deleteSpace = ctx.stmt('DELETE FROM spaces WHERE id = ?');
   let idx = 0;
   while (total > keepAtMost && idx < closedRows.length) {
     const id = closedRows[idx].id;
     deleteSpace.run(id);
+    ctx.spaceStats.delete(id);
     pruned.push(id);
     total -= 1;
     idx += 1;
@@ -82,26 +84,27 @@ export class SqliteSpaceStore {
     if (attrs.title !== undefined && attrs.title !== null) validateTitle(attrs.title);
     const ctx = this.ctx;
     return ctx.transaction(() => {
-      const db = ctx.db;
-      const existing = db
-        .prepare(`SELECT ${SPACE_COLS} FROM spaces WHERE id = ?`)
+      const existing = ctx
+        .stmt(`SELECT ${SPACE_COLS} FROM spaces WHERE id = ?`)
         .get(space);
       if (existing) {
         return { created: false, space: spaceRow(existing), pruned: [] };
       }
 
       const maxSpaces = ctx.limits.maxSpaces ?? LIMITS.maxSpaces;
-      const pruned = pruneOldestTo(db, Math.max(0, maxSpaces - 1));
+      const pruned = pruneOldestTo(ctx, Math.max(0, maxSpaces - 1));
 
       const createdAt = attrs.createdAt !== undefined ? attrs.createdAt : ctx.clock();
       const description = attrs.description ?? '';
       const title = attrs.title ?? null;
-      db.prepare(
-        `INSERT INTO spaces(id, state, description, title, created_at, closed_at, next_seq)
-         VALUES (?, 'open', ?, ?, ?, NULL, 1)`,
-      ).run(space, description, title, createdAt);
-      const created = db
-        .prepare(`SELECT ${SPACE_COLS} FROM spaces WHERE id = ?`)
+      ctx
+        .stmt(
+          `INSERT INTO spaces(id, state, description, title, created_at, closed_at, next_seq)
+           VALUES (?, 'open', ?, ?, ?, NULL, 1)`,
+        )
+        .run(space, description, title, createdAt);
+      const created = ctx
+        .stmt(`SELECT ${SPACE_COLS} FROM spaces WHERE id = ?`)
         .get(space);
       return { created: true, space: spaceRow(created), pruned };
     });
@@ -111,8 +114,8 @@ export class SqliteSpaceStore {
     validateSpaceId(space);
     const ctx = this.ctx;
     return ctx.guard(() => {
-      const row = ctx.db
-        .prepare(`SELECT ${SPACE_COLS} FROM spaces WHERE id = ?`)
+      const row = ctx
+        .stmt(`SELECT ${SPACE_COLS} FROM spaces WHERE id = ?`)
         .get(space);
       if (!row) throw new StoreError('UNKNOWN_SPACE', { space });
       return spaceRow(row);
@@ -122,8 +125,8 @@ export class SqliteSpaceStore {
   list() {
     const ctx = this.ctx;
     return ctx.guard(() => {
-      const rows = ctx.db
-        .prepare(`SELECT ${SPACE_COLS} FROM spaces ORDER BY id ASC`)
+      const rows = ctx
+        .stmt(`SELECT ${SPACE_COLS} FROM spaces ORDER BY id ASC`)
         .all();
       return rows.map(spaceRow);
     });
@@ -132,8 +135,8 @@ export class SqliteSpaceStore {
   countOpen() {
     const ctx = this.ctx;
     return ctx.guard(() => {
-      const row = ctx.db
-        .prepare("SELECT COUNT(*) AS n FROM spaces WHERE state = 'open'")
+      const row = ctx
+        .stmt("SELECT COUNT(*) AS n FROM spaces WHERE state = 'open'")
         .get();
       return Number(row.n) || 0;
     });
@@ -145,9 +148,9 @@ export class SqliteSpaceStore {
     const ctx = this.ctx;
     return ctx.transaction(() => {
       ctx.requireOpenSpace(space);
-      ctx.db.prepare('UPDATE spaces SET title = ? WHERE id = ?').run(title, space);
-      const row = ctx.db
-        .prepare(`SELECT ${SPACE_COLS} FROM spaces WHERE id = ?`)
+      ctx.stmt('UPDATE spaces SET title = ? WHERE id = ?').run(title, space);
+      const row = ctx
+        .stmt(`SELECT ${SPACE_COLS} FROM spaces WHERE id = ?`)
         .get(space);
       return spaceRow(row);
     });
@@ -157,17 +160,17 @@ export class SqliteSpaceStore {
     validateSpaceId(space);
     const ctx = this.ctx;
     return ctx.transaction(() => {
-      const db = ctx.db;
-      const row = db
-        .prepare(`SELECT ${SPACE_COLS} FROM spaces WHERE id = ?`)
+      const row = ctx
+        .stmt(`SELECT ${SPACE_COLS} FROM spaces WHERE id = ?`)
         .get(space);
       if (!row) throw new StoreError('UNKNOWN_SPACE', { space });
       if (row.state === SPACE_STATE.CLOSED) return spaceRow(row);
       const closedAt = attrs.closedAt !== undefined ? attrs.closedAt : ctx.clock();
-      db.prepare("UPDATE spaces SET state = 'closed', closed_at = ? WHERE id = ?")
+      ctx
+        .stmt("UPDATE spaces SET state = 'closed', closed_at = ? WHERE id = ?")
         .run(closedAt, space);
-      const updated = db
-        .prepare(`SELECT ${SPACE_COLS} FROM spaces WHERE id = ?`)
+      const updated = ctx
+        .stmt(`SELECT ${SPACE_COLS} FROM spaces WHERE id = ?`)
         .get(space);
       return spaceRow(updated);
     });
@@ -177,9 +180,10 @@ export class SqliteSpaceStore {
     validateSpaceId(space);
     const ctx = this.ctx;
     return ctx.transaction(() => {
-      const row = ctx.db.prepare('SELECT id FROM spaces WHERE id = ?').get(space);
+      const row = ctx.stmt('SELECT id FROM spaces WHERE id = ?').get(space);
       if (!row) throw new StoreError('UNKNOWN_SPACE', { space });
-      ctx.db.prepare('DELETE FROM spaces WHERE id = ?').run(space);
+      ctx.stmt('DELETE FROM spaces WHERE id = ?').run(space);
+      ctx.spaceStats.delete(space);
     });
   }
 
@@ -187,7 +191,7 @@ export class SqliteSpaceStore {
     const ctx = this.ctx;
     return ctx.transaction(() => {
       const maxSpaces = ctx.limits.maxSpaces ?? LIMITS.maxSpaces;
-      return pruneClosedTo(ctx.db, maxSpaces);
+      return pruneClosedTo(ctx, maxSpaces);
     });
   }
 
@@ -195,13 +199,13 @@ export class SqliteSpaceStore {
     validateSpaceId(space);
     const ctx = this.ctx;
     return ctx.transaction(() => {
-      const row = ctx.db
-        .prepare('SELECT state, next_seq FROM spaces WHERE id = ?')
+      const row = ctx
+        .stmt('SELECT state, next_seq FROM spaces WHERE id = ?')
         .get(space);
       if (!row) throw new StoreError('UNKNOWN_SPACE', { space });
       if (row.state !== SPACE_STATE.OPEN) throw new StoreError('SPACE_CLOSED', { space });
       const seq = Number(row.next_seq);
-      ctx.db.prepare('UPDATE spaces SET next_seq = ? WHERE id = ?').run(seq + 1, space);
+      ctx.stmt('UPDATE spaces SET next_seq = ? WHERE id = ?').run(seq + 1, space);
       return seq;
     });
   }

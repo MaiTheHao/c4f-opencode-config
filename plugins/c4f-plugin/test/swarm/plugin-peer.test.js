@@ -761,10 +761,18 @@ test('pluginSetupIsLazyThenActivatesAgentsAndTools', async (t) => {
   assert.equal(events.indexOf('agent.transform') > events.indexOf('tool.transform'), true);
   assert.equal(updates.some((agent) => agent.id === 'swarm/probe' && agent.name === 'Probe'), true);
 
-  // A swarm action triggers the lazy primary-agent cache refresh.
+  // The models action triggers the lazy primary-agent cache refresh; status
+  // does not attach primaryAgents and must not rescan agents.
   const swarmTool = tools.find((tool) => tool.name === 'swarm');
-  await swarmTool.execute({ action: 'status' }, { sessionID: 'ses-owner' });
-  assert.equal(events.includes('agent.list'), true);
+  const modelsResult = await swarmTool.execute({ action: 'models' }, { sessionID: 'ses-owner' });
+  const modelsParsed = JSON.parse(modelsResult.content);
+  assert.equal(Array.isArray(modelsParsed.primaryAgents), true);
+  const listCallsAfterModels = events.filter((event) => event === 'agent.list').length;
+  assert.equal(listCallsAfterModels >= 1, true);
+  const statusResult = await swarmTool.execute({ action: 'status' }, { sessionID: 'ses-owner' });
+  const statusParsed = JSON.parse(statusResult.content);
+  assert.equal('primaryAgents' in statusParsed, false);
+  assert.equal(events.filter((event) => event === 'agent.list').length, listCallsAfterModels);
 
   const root2 = await mkdtemp(join(tmpdir(), 'c4f-swarm-plugin-min-'));
   t.after(() => rm(root2, { recursive: true, force: true }));
@@ -864,6 +872,8 @@ test('containerWiresRegistryAndPeerRuntime', async (t) => {
   assert.equal(container.runtime.peekPrimaryAgents().length, agents.length);
 
   const started = await container.boardService.ensureCoordinator({ sessionID: 'ses-container' });
-  const result = await container.boardService.swarm(started.space.id, started.member, { action: 'status' });
-  assert.equal(result.primaryAgents.some((agent) => agent.source === 'swarm'), true);
+  const status = await container.boardService.swarm(started.space.id, started.member, { action: 'status' });
+  assert.equal('primaryAgents' in status, false);
+  const models = await container.boardService.swarm(started.space.id, started.member, { action: 'models' });
+  assert.equal(models.primaryAgents.some((agent) => agent.source === 'swarm'), true);
 });

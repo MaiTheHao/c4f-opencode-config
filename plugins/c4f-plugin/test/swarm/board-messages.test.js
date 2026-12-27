@@ -557,3 +557,75 @@ test('readBoardTextPreviewIsConfigurable', async (t) => {
   assert.equal(page.messages[0].text, 'abcdefghij…');
   assert.equal(page.messages[0].textTruncated, true);
 });
+
+test('swarmWait parked false is bounded by limit and advances cursor only to kept', async (t) => {
+  const { backend, service, space } = await setup(t, {
+    limits: { defaultReadLimit: 3 },
+  });
+  seedPeer(backend, space, 'peer1');
+  for (let i = 1; i <= 8; i += 1) {
+    await service.postMessage(space, 'coordinator', { text: `msg ${i}` });
+  }
+
+  const first = await service.swarmWait(space, 'peer1', { since: 0, mentions_only: false });
+  assert.equal(first.parked, false);
+  assert.deepEqual(first.messages.map((message) => message.seq), [1, 2, 3]);
+  assert.equal(first.truncated, true);
+  assert.equal(first.nextSince, 3);
+  assert.equal(backend.roster(space).get('peer1').lastReadSeq, 3);
+
+  const second = await service.swarmWait(space, 'peer1', { since: first.nextSince, mentions_only: false });
+  assert.deepEqual(second.messages.map((message) => message.seq), [4, 5, 6]);
+  assert.equal(second.truncated, true);
+  assert.equal(second.nextSince, 6);
+  assert.equal(backend.roster(space).get('peer1').lastReadSeq, 6);
+
+  const third = await service.swarmWait(space, 'peer1', { since: second.nextSince, mentions_only: false });
+  assert.deepEqual(third.messages.map((message) => message.seq), [7, 8]);
+  assert.equal(third.truncated, undefined);
+  assert.equal(backend.roster(space).get('peer1').lastReadSeq, 8);
+});
+
+test('swarmWait parked false clips previews and bounds bytes before cursor advance', async (t) => {
+  const previewSetup = await setup(t, {
+    limits: { readBoardMessageTextChars: 20 },
+  });
+  seedPeer(previewSetup.backend, previewSetup.space, 'peer1');
+  await previewSetup.service.postMessage(previewSetup.space, 'coordinator', { text: 'a'.repeat(100) });
+  await previewSetup.service.postMessage(previewSetup.space, 'coordinator', { text: 'b'.repeat(100) });
+  const previewed = await previewSetup.service.swarmWait(previewSetup.space, 'peer1', {
+    since: 0,
+    mentions_only: false,
+  });
+  assert.equal(previewed.parked, false);
+  assert.equal(previewed.messages.length, 2);
+  assert.equal(previewed.messages[0].text, `${'a'.repeat(20)}…`);
+  assert.equal(previewed.messages[0].textTruncated, true);
+  assert.equal(previewed.messages[1].textTruncated, true);
+  assert.equal(previewSetup.backend.roster(previewSetup.space).get('peer1').lastReadSeq, 2);
+
+  const byteSetup = await setup(t, {
+    limits: { readBoardMaxBytes: 400 },
+  });
+  seedPeer(byteSetup.backend, byteSetup.space, 'peer1');
+  await byteSetup.service.postMessage(byteSetup.space, 'coordinator', { text: 'x'.repeat(200) });
+  await byteSetup.service.postMessage(byteSetup.space, 'coordinator', { text: 'y'.repeat(200) });
+  const first = await byteSetup.service.swarmWait(byteSetup.space, 'peer1', {
+    since: 0,
+    mentions_only: false,
+  });
+  assert.equal(first.parked, false);
+  assert.equal(first.messages.length, 1);
+  assert.equal(first.messages[0].seq, 1);
+  assert.equal(first.truncated, true);
+  assert.equal(first.nextSince, 1);
+  assert.ok(Buffer.byteLength(JSON.stringify(first.messages), 'utf8') <= 400);
+  assert.equal(byteSetup.backend.roster(byteSetup.space).get('peer1').lastReadSeq, 1);
+
+  const second = await byteSetup.service.swarmWait(byteSetup.space, 'peer1', {
+    since: first.nextSince,
+    mentions_only: false,
+  });
+  assert.deepEqual(second.messages.map((message) => message.seq), [2]);
+  assert.equal(byteSetup.backend.roster(byteSetup.space).get('peer1').lastReadSeq, 2);
+});

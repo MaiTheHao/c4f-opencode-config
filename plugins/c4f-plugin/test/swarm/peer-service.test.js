@@ -8,6 +8,7 @@ import { createWakeEngine } from '../../src/modules/swarm/core/wake-engine.js';
 import { createBoardService } from '../../src/modules/swarm/core/board-service.js';
 import { BusError } from '../../src/modules/swarm/contract/domain-errors.js';
 import { MEMBER_STATE } from '../../src/modules/swarm/contract/constants.js';
+import { mapConcurrent } from '../../src/modules/swarm/core/helpers.js';
 
 function createSpyLimiter({ limited = [] } = {}) {
   const calls = [];
@@ -600,15 +601,41 @@ test('isSpaceOpenReflectsState', async (t) => {
   assert.equal(service.isSpaceOpen(space), false);
 });
 
-test('swarmPrimaryAgentsIncludesSource', async (t) => {
-  const { service, space } = await setup(t);
+test('swarmPrimaryAgentsOnlyOnModels', async (t) => {
+  let agentListCalls = 0;
+  const { service, space } = await setup(t, {
+    runtimeOverrides: {
+      async listPrimaryAgents() {
+        agentListCalls += 1;
+        return [
+          { id: 'swarm/builder', name: 'Builder', description: 'Builds', mode: 'primary', hidden: false, source: 'swarm' },
+          { id: 'slaves/builder', name: 'Native Builder', description: 'Native', mode: 'all', hidden: false, source: 'native' },
+        ];
+      },
+    },
+  });
   await service.postMessage(space, 'coordinator', { text: 'hello' });
-  const result = await service.swarm(space, 'coordinator', { action: 'status' });
-  assert.equal(result.headSeq, 1);
-  assert.equal(Array.isArray(result.primaryAgents), true);
-  assert.equal(result.primaryAgents.length, 2);
-  assert.equal(result.primaryAgents[0].source, 'swarm');
-  assert.equal(result.primaryAgents[1].source, 'native');
+  const status = await service.swarm(space, 'coordinator', { action: 'status' });
+  assert.equal(status.headSeq, 1);
+  assert.equal('primaryAgents' in status, false);
+  assert.equal(agentListCalls, 0);
+
+  const models = await service.swarm(space, 'coordinator', { action: 'models' });
+  assert.equal(Array.isArray(models.primaryAgents), true);
+  assert.equal(models.primaryAgents.length, 2);
+  assert.equal(models.primaryAgents[0].source, 'swarm');
+  assert.equal(models.primaryAgents[1].source, 'native');
+  assert.equal(agentListCalls, 1);
+});
+
+test('swarmAddDoesNotAttachPrimaryAgents', async (t) => {
+  const { service, space } = await setup(t);
+  const added = await service.swarm(space, 'coordinator', {
+    action: 'add',
+    name: 'plain',
+    brief: 'no agent catalog',
+  });
+  assert.equal('primaryAgents' in added, false);
 });
 
 test('swarmAddSelectsModelVariants', async (t) => {
@@ -972,6 +999,83 @@ test('addRollbackInterruptsAllCreatedSessions', async (t) => {
   assert.equal(second.backend.channels(second.space).listForMember('grp-1').length, 0);
   assert.equal(second.backend.channels(second.space).listForMember('grp-2').length, 0);
   assert.equal(second.records.cleanup.length, 2);
+});
+
+test('mapConcurrentPreservesOrderAndBoundsConcurrency', async () => {
+  const items = Array.from({ length: 10 }, (_, i) => i);
+  let active = 0;
+  let peak = 0;
+  const results = await mapConcurrent(items, 3, async (item) => {
+    active += 1;
+    peak = Math.max(peak, active);
+    await new Promise((resolve) => setTimeout(resolve, item % 3));
+    active -= 1;
+    return item * 2;
+  });
+  assert.deepEqual(results, items.map((item) => item * 2));
+  assert.equal(peak <= 3, true);
+  assert.equal(peak >= 2, true);
+  assert.deepEqual(await mapConcurrent(items, 0, async (item) => item), items);
+
+  const started = [];
+  await assert.rejects(
+    () => mapConcurrent(items, 2, async (item) => {
+      started.push(item);
+      if (item === 1) throw new Error('boom');
+      return item;
+    }),
+    (err) => err.message === 'boom',
+  );
+  assert.equal(started.includes(0), true);
+  assert.equal(started.includes(1), true);
+});
+
+test('swarmAddResolvesInheritedModelOnceAndRollsBackAllCreatedSessions', async (t) => {
+  let inheritedCalls = 0;
+  const createInputs = [];
+  const interrupted = [];
+  const { backend, service, space, records } = await setup(t, {
+    runtimeOverrides: {
+      async resolveInheritedModel(parentSessionID) {
+        inheritedCalls += 1;
+        assert.equal(parentSessionID, 'ses-owner');
+        return { providerID: 'openai', id: 'gpt-5' };
+      },
+      async createPeerSession(input) {
+        createInputs.push(input);
+        if (input.name === 'grp-3') throw new Error('create boom');
+        return { sessionID: `ses-${input.name}`, workspacePath: input.workspacePath };
+      },
+      async interruptTurn(sessionID) {
+        interrupted.push(sessionID);
+      },
+    },
+  });
+  await expectCode(
+    service.swarm(space, 'coordinator', {
+      action: 'add',
+      name: 'grp',
+      n: 6,
+      brief: 'batch',
+      workspace: 'share',
+    }),
+    'DELIVERY_FAILED',
+  );
+  assert.equal(inheritedCalls, 1);
+  assert.equal(createInputs.some((input) => input.name === 'grp-3'), true);
+  assert.equal(createInputs.length >= 2, true);
+  for (const input of createInputs) {
+    assert.deepEqual(input.model, { providerID: 'openai', id: 'gpt-5' });
+    assert.equal(input.skipParentModelLookup, true);
+  }
+  const expectedInterrupted = createInputs
+    .filter((input) => input.name !== 'grp-3')
+    .map((input) => `ses-${input.name}`);
+  assert.deepEqual([...interrupted].sort(), expectedInterrupted.sort());
+  for (const name of ['grp-1', 'grp-2', 'grp-3', 'grp-4', 'grp-5', 'grp-6']) {
+    assert.equal(backend.roster(space).get(name), null);
+  }
+  assert.equal(records.cleanup.length, 6);
 });
 
 test('killInterruptsTargetSessions', async (t) => {

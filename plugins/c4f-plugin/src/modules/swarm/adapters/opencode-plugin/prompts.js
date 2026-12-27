@@ -168,6 +168,8 @@ export function formatBoardNotice(meta) {
   return `[board] #${notice.seq} ${notice.kind} from @${notice.from} in #${notice.channel}${to}:`;
 }
 
+export const WAKE_PREVIEW_CHARS = 600;
+
 export function boardWakeText(opts = {}) {
   const options = opts && typeof opts === 'object' ? opts : {};
   const meta = normalizeNoticeMeta(options);
@@ -179,7 +181,10 @@ export function boardWakeText(opts = {}) {
     from: meta.from,
     kind: meta.kind,
   });
-  const body = textOr(options.text, '(empty message)');
+  const rawBody = textOr(options.text, '(empty message)');
+  const body = rawBody.length > WAKE_PREVIEW_CHARS
+    ? `${rawBody.slice(0, WAKE_PREVIEW_CHARS)}… [truncated ${rawBody.length - WAKE_PREVIEW_CHARS} chars; call read_board for more]`
+    : rawBody;
   return `${notice}
 ${body}
 

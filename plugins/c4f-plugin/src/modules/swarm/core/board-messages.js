@@ -6,7 +6,7 @@ import {
   validateReadBoard,
   validateSwarmWait,
 } from '../contract/board-schemas.js';
-import { parseMentions } from './mentions.js';
+import { parseAllMentions } from './mentions.js';
 import {
   channelMinSeqFor,
   errorReason,
@@ -48,8 +48,8 @@ export function createMessageActions({
       if (record.archived) {
         throw new BusError('INVALID_CHANNEL', { space, channel, reason: 'archived' });
       }
-      const mentions = parseMentions(parsed.text);
-      if (mentions.all) {
+      const parsedMentions = parseAllMentions(parsed.text);
+      if (parsedMentions.outside.all) {
         rateLimiter.check(`${space}:${callerMember.name}:all`);
       }
       rateLimiter.check(`${space}:${callerMember.name}`);
@@ -62,7 +62,7 @@ export function createMessageActions({
             channel,
             time: now(),
           });
-          const wake = wakeEngine.onPost(space, message);
+          const wake = wakeEngine.onPost(space, message, { parsedMentions });
           return {
             message,
             targets: wake?.targets ?? [],
@@ -325,9 +325,16 @@ export function createMessageActions({
       const result = wakeEngine.park(space, callerMember.name, {
         since: parsed.since,
         mentionsOnly: parsed.mentions_only,
+        limit: effectiveLimits.defaultReadLimit,
+        previewChars: effectiveLimits.readBoardMessageTextChars,
+        maxBytes: effectiveLimits.readBoardMaxBytes,
       });
       if (result?.parked) return { parked: true };
-      return { parked: false, messages: result?.messages ?? [] };
+      return {
+        parked: false,
+        messages: result?.messages ?? [],
+        ...(result?.truncated ? { truncated: true, nextSince: result.nextSince } : {}),
+      };
     });
   }
 

@@ -323,6 +323,11 @@ test('models metadata is surfaced through runtime and board action', async (t) =
   assert.equal(result.models[0].reasoning.persistent, true);
   assert.equal(result.models[0].reasoning.supported, true);
   assert.deepEqual(result.models[0].variants, row.variants);
+
+  const status = await container.boardService.swarm(started.space.id, started.member, {
+    action: 'status',
+  });
+  assert.equal('primaryAgents' in status, false);
 });
 
 test('add inherits base model without persistent while explicit model action may opt in', async (t) => {

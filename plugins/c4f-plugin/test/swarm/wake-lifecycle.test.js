@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createSqliteBoardBackend } from '../../src/modules/swarm/adapters/storage-sqlite/backend.js';
 import { createWakeEngine } from '../../src/modules/swarm/core/wake-engine.js';
 import { createBoardService } from '../../src/modules/swarm/core/board-service.js';
+import { findLatestUndeliveredCandidate } from '../../src/modules/swarm/core/board-support.js';
 import { deliverWakeWithRetry } from '../../src/modules/swarm/core/wake-dispatch.js';
 import { createSwarmPlugin } from '../../src/modules/swarm/bootstrap/plugin.js';
 import { registerTools } from '../../src/modules/swarm/adapters/opencode-plugin/tools.js';
@@ -561,4 +562,102 @@ test('swarmWait returns interruptWarning when interruptTurn fails after park', a
   const parsed = JSON.parse(result.content);
   assert.equal(parsed.parked, true);
   assert.match(parsed.interruptWarning, /interrupt unavailable/);
+});
+
+test('reverse page scan finds mentions older than 50 messages', async (t) => {
+  const { backend, wakeEngine, space } = await setup(t);
+  backend.transaction(() => {
+    for (let seq = 1; seq <= 140; seq += 1) {
+      const mention = seq === 20 || seq === 70;
+      backend.log(space).append({
+        kind: 'POST',
+        from: 'coordinator',
+        text: mention ? `@peer1 ping ${seq}` : `plain ${seq}`,
+        channel: 'main',
+        time: 1000 + seq,
+      });
+    }
+  });
+  seedPeer(backend, space, 'peer1', {
+    sessionID: 'ses-peer1',
+    state: MEMBER_STATE.WORKING,
+    lastReadSeq: 0,
+    lastNudgedSeq: 0,
+  });
+
+  const member = backend.roster(space).get('peer1');
+  const latest = findLatestUndeliveredCandidate(backend, space, member, 0, { mentionsOnly: true });
+  assert.equal(latest.seq, 70);
+
+  const stop = wakeEngine.parkOnStop(space, 'peer1');
+  assert.equal(stop.parked, false);
+  assert.equal(stop.target.seq, 70);
+  assert.equal(stop.messages, undefined);
+  assert.equal(backend.roster(space).get('peer1').lastNudgedSeq, 70);
+});
+
+test('noteAppend ignores CONTROL and BRIEF for unreadHead', async (t) => {
+  const { backend, wakeEngine, space } = await setup(t);
+  const headsCalls = [];
+  const originalLog = backend.log.bind(backend);
+  backend.log = (targetSpace) => {
+    const store = originalLog(targetSpace);
+    const originalHeads = store.channelHeads.bind(store);
+    store.channelHeads = (...args) => {
+      headsCalls.push(args);
+      return originalHeads(...args);
+    };
+    return store;
+  };
+
+  backend.log(space).append({
+    kind: 'POST',
+    from: 'coordinator',
+    text: 'seed',
+    channel: 'main',
+    time: 1000,
+  });
+  seedPeer(backend, space, 'peer1', { sessionID: 'ses-peer1', lastReadSeq: 1 });
+  assert.equal(wakeEngine.unreadHead('ses-peer1'), null);
+  assert.deepEqual(headsCalls[0], [{ kinds: ['POST'] }]);
+
+  let spaceGetCalls = 0;
+  const originalGet = backend.spaces.get.bind(backend.spaces);
+  backend.spaces.get = (...args) => {
+    spaceGetCalls += 1;
+    return originalGet(...args);
+  };
+
+  const control = backend.log(space).append({
+    kind: 'CONTROL',
+    from: 'coordinator',
+    text: 'channel control',
+    channel: 'main',
+    time: 1001,
+  });
+  wakeEngine.noteAppend(space, control);
+  const brief = backend.log(space).append({
+    kind: 'BRIEF',
+    from: 'coordinator',
+    text: '@peer1 brief',
+    channel: 'main',
+    time: 1002,
+  });
+  wakeEngine.noteAppend(space, brief);
+  assert.equal(wakeEngine.unreadHead('ses-peer1'), null);
+  assert.equal(spaceGetCalls, 0);
+
+  const post = backend.log(space).append({
+    kind: 'POST',
+    from: 'coordinator',
+    text: 'new post',
+    channel: 'main',
+    time: 1003,
+  });
+  wakeEngine.noteAppend(space, post);
+  const unread = wakeEngine.unreadHead('ses-peer1');
+  assert.ok(unread);
+  assert.equal(unread.headSeq, post.seq);
+  assert.equal(unread.seenSeq, 1);
+  assert.equal(spaceGetCalls, 0);
 });

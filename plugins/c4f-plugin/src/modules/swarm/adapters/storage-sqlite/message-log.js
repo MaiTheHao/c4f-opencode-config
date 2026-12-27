@@ -74,21 +74,27 @@ export class SqliteMessageLogStore {
       const record = buildRecord({ seq, kind, from, text, channel, control, time });
       const byteSize = messageByteSize(record);
 
-      const db = ctx.db;
-      const channelRow = db
-        .prepare('SELECT archived FROM channels WHERE space = ? AND name = ?')
+      const channelRow = ctx
+        .stmt('SELECT archived FROM channels WHERE space = ? AND name = ?')
         .get(space, channel);
       if (channelRow && channelRow.archived) {
         throw new BusError('INVALID_CHANNEL', { space, channel, reason: 'archived' });
       }
-      const stats = db
-        .prepare(
-          `SELECT COUNT(*) AS count, COALESCE(SUM(byte_size), 0) AS bytes
-             FROM messages WHERE space = ?`,
-        )
-        .get(space);
-      const count = Number(stats.count) || 0;
-      const bytes = Number(stats.bytes) || 0;
+      let stats = ctx.spaceStats.get(space);
+      if (!stats) {
+        const statsRow = ctx
+          .stmt(
+            `SELECT COUNT(*) AS count, COALESCE(SUM(byte_size), 0) AS bytes
+               FROM messages WHERE space = ?`,
+          )
+          .get(space);
+        stats = {
+          count: Number(statsRow.count) || 0,
+          bytes: Number(statsRow.bytes) || 0,
+        };
+        ctx.spaceStats.set(space, stats);
+      }
+      const { count, bytes } = stats;
       const maxMessages = ctx.limits.maxMessagesPerSpace ?? LIMITS.maxMessagesPerSpace;
       if (count >= maxMessages) {
         throw new StoreError('SPACE_FULL', {
@@ -109,20 +115,24 @@ export class SqliteMessageLogStore {
         });
       }
 
-      db.prepare(
-        `INSERT INTO messages(space, seq, kind, "from", text, channel, control_json, time, byte_size)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        space,
-        record.seq,
-        record.kind,
-        record.from,
-        record.text,
-        record.channel,
-        controlJson,
-        record.time,
-        byteSize,
-      );
+      ctx
+        .stmt(
+          `INSERT INTO messages(space, seq, kind, "from", text, channel, control_json, time, byte_size)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          space,
+          record.seq,
+          record.kind,
+          record.from,
+          record.text,
+          record.channel,
+          controlJson,
+          record.time,
+          byteSize,
+        );
+      stats.count += 1;
+      stats.bytes += byteSize;
       return record;
     });
   }
@@ -132,8 +142,8 @@ export class SqliteMessageLogStore {
     const afterSeq = Number.isFinite(Number(after)) ? Number(after) : 0;
     const lim = limit === undefined || limit === null ? 500 : Number(limit);
     return ctx.guard(() => {
-      const rows = ctx.db
-        .prepare(
+      const rows = ctx
+        .stmt(
           `SELECT ${MESSAGE_COLS} FROM messages
             WHERE space = ? AND seq > ?
             ORDER BY seq ASC LIMIT ?`,
@@ -162,14 +172,21 @@ export class SqliteMessageLogStore {
   }
 
   readFiltered(filter = {}) {
-    const { since, limit, channels, channelMinSeq } = filter ?? {};
+    const { since, beforeSeq, limit, channels, channelMinSeq } = filter ?? {};
     const hasSince = typeof since === 'number' && Number.isFinite(since);
+    const hasBefore = !hasSince
+      && typeof beforeSeq === 'number'
+      && Number.isInteger(beforeSeq)
+      && beforeSeq > 0;
     const where = ['space = ?'];
     const params = [this.space];
 
     if (hasSince) {
       where.push('seq > ?');
       params.push(since);
+    } else if (hasBefore) {
+      where.push('seq < ?');
+      params.push(beforeSeq);
     }
 
     if (channels !== undefined && channels !== null && channels !== '*') {
@@ -213,16 +230,29 @@ export class SqliteMessageLogStore {
     });
   }
 
-  channelHeads() {
+  channelHeads(opts = {}) {
     const ctx = this.ctx;
+    const kinds = Array.isArray(opts?.kinds) ? opts.kinds : [];
     return ctx.guard(() => {
-      const rows = ctx.db
-        .prepare(
-          `SELECT channel, MAX(seq) AS head
-             FROM messages WHERE space = ?
-            GROUP BY channel`,
-        )
-        .all(this.space);
+      let rows;
+      if (kinds.length > 0) {
+        const placeholders = kinds.map(() => '?').join(', ');
+        rows = ctx.db
+          .prepare(
+            `SELECT channel, MAX(seq) AS head
+               FROM messages WHERE space = ? AND kind IN (${placeholders})
+              GROUP BY channel`,
+          )
+          .all(this.space, ...kinds);
+      } else {
+        rows = ctx
+          .stmt(
+            `SELECT channel, MAX(seq) AS head
+               FROM messages WHERE space = ?
+              GROUP BY channel`,
+          )
+          .all(this.space);
+      }
       const heads = {};
       for (const row of rows) heads[row.channel] = Number(row.head);
       return heads;
@@ -232,8 +262,8 @@ export class SqliteMessageLogStore {
   lastSeq() {
     const ctx = this.ctx;
     return ctx.guard(() => {
-      const row = ctx.db
-        .prepare('SELECT COALESCE(MAX(seq), 0) AS last FROM messages WHERE space = ?')
+      const row = ctx
+        .stmt('SELECT COALESCE(MAX(seq), 0) AS last FROM messages WHERE space = ?')
         .get(this.space);
       return Number(row.last) || 0;
     });
@@ -242,8 +272,8 @@ export class SqliteMessageLogStore {
   oldestSeq() {
     const ctx = this.ctx;
     return ctx.guard(() => {
-      const row = ctx.db
-        .prepare('SELECT COALESCE(MIN(seq), 0) AS oldest FROM messages WHERE space = ?')
+      const row = ctx
+        .stmt('SELECT COALESCE(MIN(seq), 0) AS oldest FROM messages WHERE space = ?')
         .get(this.space);
       return Number(row.oldest) || 0;
     });

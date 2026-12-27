@@ -61,10 +61,10 @@ function coerceMember(space, name, fields) {
   };
 }
 
-function assertUniqueSession(db, space, name, sessionID) {
+function assertUniqueSession(ctx, space, name, sessionID) {
   if (sessionID === null || sessionID === undefined) return;
-  const other = db
-    .prepare(
+  const other = ctx
+    .stmt(
       `SELECT space, id FROM agents
         WHERE session_id = ? AND NOT (space = ? AND id = ?)
         LIMIT 1`,
@@ -88,8 +88,8 @@ export class SqliteRosterStore {
   get(name) {
     const ctx = this.ctx;
     return ctx.guard(() => {
-      const row = ctx.db
-        .prepare(`SELECT ${MEMBER_COLS} FROM agents WHERE space = ? AND id = ?`)
+      const row = ctx
+        .stmt(`SELECT ${MEMBER_COLS} FROM agents WHERE space = ? AND id = ?`)
         .get(this.space, name);
       return rowToMember(row);
     });
@@ -98,8 +98,8 @@ export class SqliteRosterStore {
   list() {
     const ctx = this.ctx;
     return ctx.guard(() => {
-      const rows = ctx.db
-        .prepare(`SELECT ${MEMBER_COLS} FROM agents WHERE space = ? ORDER BY rowid ASC`)
+      const rows = ctx
+        .stmt(`SELECT ${MEMBER_COLS} FROM agents WHERE space = ? ORDER BY rowid ASC`)
         .all(this.space);
       return rows.map(rowToMember);
     });
@@ -115,9 +115,8 @@ export class SqliteRosterStore {
     const space = this.space;
     return ctx.transaction(() => {
       ctx.requireOpenSpace(space);
-      const db = ctx.db;
-      const existingRow = db
-        .prepare(`SELECT ${MEMBER_COLS} FROM agents WHERE space = ? AND id = ?`)
+      const existingRow = ctx
+        .stmt(`SELECT ${MEMBER_COLS} FROM agents WHERE space = ? AND id = ?`)
         .get(space, name);
       const existing = rowToMember(existingRow);
       if (existing && existing.killed) {
@@ -146,47 +145,49 @@ export class SqliteRosterStore {
         ? String(member.description)
         : (existingRow?.description ?? '');
 
-      assertUniqueSession(db, space, name, record.sessionID);
+      assertUniqueSession(ctx, space, name, record.sessionID);
 
-      db.prepare(
-        `INSERT INTO agents(space, id, description, session_id, model, wake_mode,
-                            state, wait_since, last_read_seq, last_nudged_seq, killed,
-                            added_by, workspace, workspace_path, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(space, id) DO UPDATE SET
-           description = excluded.description,
-           session_id = excluded.session_id,
-           model = excluded.model,
-           wake_mode = excluded.wake_mode,
-           state = excluded.state,
-           wait_since = excluded.wait_since,
-           last_read_seq = excluded.last_read_seq,
-           last_nudged_seq = excluded.last_nudged_seq,
-           killed = excluded.killed,
-           added_by = excluded.added_by,
-           workspace = excluded.workspace,
-           workspace_path = excluded.workspace_path,
-           updated_at = excluded.updated_at`,
-      ).run(
-        space,
-        name,
-        description,
-        record.sessionID,
-        record.model,
-        record.wakeMode,
-        record.state,
-        record.waitSince,
-        record.lastReadSeq,
-        record.lastNudgedSeq,
-        record.killed ? 1 : 0,
-        record.addedBy,
-        record.workspace,
-        record.workspacePath,
-        record.updatedAt,
-      );
+      ctx
+        .stmt(
+          `INSERT INTO agents(space, id, description, session_id, model, wake_mode,
+                              state, wait_since, last_read_seq, last_nudged_seq, killed,
+                              added_by, workspace, workspace_path, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(space, id) DO UPDATE SET
+             description = excluded.description,
+             session_id = excluded.session_id,
+             model = excluded.model,
+             wake_mode = excluded.wake_mode,
+             state = excluded.state,
+             wait_since = excluded.wait_since,
+             last_read_seq = excluded.last_read_seq,
+             last_nudged_seq = excluded.last_nudged_seq,
+             killed = excluded.killed,
+             added_by = excluded.added_by,
+             workspace = excluded.workspace,
+             workspace_path = excluded.workspace_path,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          space,
+          name,
+          description,
+          record.sessionID,
+          record.model,
+          record.wakeMode,
+          record.state,
+          record.waitSince,
+          record.lastReadSeq,
+          record.lastNudgedSeq,
+          record.killed ? 1 : 0,
+          record.addedBy,
+          record.workspace,
+          record.workspacePath,
+          record.updatedAt,
+        );
 
-      const row = db
-        .prepare(`SELECT ${MEMBER_COLS} FROM agents WHERE space = ? AND id = ?`)
+      const row = ctx
+        .stmt(`SELECT ${MEMBER_COLS} FROM agents WHERE space = ? AND id = ?`)
         .get(space, name);
       return rowToMember(row);
     });
@@ -198,9 +199,8 @@ export class SqliteRosterStore {
     const space = this.space;
     return ctx.transaction(() => {
       ctx.requireOpenSpace(space);
-      const db = ctx.db;
-      const existingRow = db
-        .prepare(`SELECT ${MEMBER_COLS} FROM agents WHERE space = ? AND id = ?`)
+      const existingRow = ctx
+        .stmt(`SELECT ${MEMBER_COLS} FROM agents WHERE space = ? AND id = ?`)
         .get(space, name);
       if (!existingRow) throw new StoreError('UNKNOWN_TARGET', { space, name });
       const merged = { ...rowToMember(existingRow) };
@@ -218,33 +218,35 @@ export class SqliteRosterStore {
         ? String(patch.description)
         : (existingRow.description ?? '');
 
-      assertUniqueSession(db, space, name, record.sessionID);
+      assertUniqueSession(ctx, space, name, record.sessionID);
 
-      db.prepare(
-        `UPDATE agents SET
-           description = ?, session_id = ?, model = ?, wake_mode = ?,
-           state = ?, wait_since = ?, last_read_seq = ?, last_nudged_seq = ?,
-           killed = ?, added_by = ?, workspace = ?, workspace_path = ?, updated_at = ?
-         WHERE space = ? AND id = ?`,
-      ).run(
-        description,
-        record.sessionID,
-        record.model,
-        record.wakeMode,
-        record.state,
-        record.waitSince,
-        record.lastReadSeq,
-        record.lastNudgedSeq,
-        record.killed ? 1 : 0,
-        record.addedBy,
-        record.workspace,
-        record.workspacePath,
-        record.updatedAt,
-        space,
-        name,
-      );
-      const row = db
-        .prepare(`SELECT ${MEMBER_COLS} FROM agents WHERE space = ? AND id = ?`)
+      ctx
+        .stmt(
+          `UPDATE agents SET
+             description = ?, session_id = ?, model = ?, wake_mode = ?,
+             state = ?, wait_since = ?, last_read_seq = ?, last_nudged_seq = ?,
+             killed = ?, added_by = ?, workspace = ?, workspace_path = ?, updated_at = ?
+           WHERE space = ? AND id = ?`,
+        )
+        .run(
+          description,
+          record.sessionID,
+          record.model,
+          record.wakeMode,
+          record.state,
+          record.waitSince,
+          record.lastReadSeq,
+          record.lastNudgedSeq,
+          record.killed ? 1 : 0,
+          record.addedBy,
+          record.workspace,
+          record.workspacePath,
+          record.updatedAt,
+          space,
+          name,
+        );
+      const row = ctx
+        .stmt(`SELECT ${MEMBER_COLS} FROM agents WHERE space = ? AND id = ?`)
         .get(space, name);
       return rowToMember(row);
     });
@@ -256,7 +258,7 @@ export class SqliteRosterStore {
     const space = this.space;
     return ctx.transaction(() => {
       ctx.requireOpenSpace(space);
-      ctx.db.prepare('DELETE FROM agents WHERE space = ? AND id = ?').run(space, name);
+      ctx.stmt('DELETE FROM agents WHERE space = ? AND id = ?').run(space, name);
     });
   }
 
@@ -264,8 +266,8 @@ export class SqliteRosterStore {
     if (sessionID === null || sessionID === undefined) return null;
     const ctx = this.ctx;
     return ctx.guard(() => {
-      const row = ctx.db
-        .prepare(`SELECT ${MEMBER_COLS} FROM agents WHERE space = ? AND session_id = ? LIMIT 1`)
+      const row = ctx
+        .stmt(`SELECT ${MEMBER_COLS} FROM agents WHERE space = ? AND session_id = ? LIMIT 1`)
         .get(this.space, sessionID);
       return rowToMember(row);
     });
@@ -274,8 +276,8 @@ export class SqliteRosterStore {
   countLivePeers() {
     const ctx = this.ctx;
     return ctx.guard(() => {
-      const row = ctx.db
-        .prepare(
+      const row = ctx
+        .stmt(
           `SELECT COUNT(*) AS n FROM agents
             WHERE space = ? AND added_by IS NOT NULL AND killed = 0 AND state != ?`,
         )

@@ -220,9 +220,40 @@ test('acceptance: boardWakeText renders metadata once', () => {
     kind: 'POST',
     text: 'body line',
   });
+  assert.equal(
+    text,
+    '[board] #4 POST from @lead in #main to @builder:\nbody line\n\nread_board for anything missed, then act.',
+  );
   assert.match(text, /^\[board\] #4 POST from @lead in #main to @builder:\n/);
   assert.match(text, /\nbody line\n\nread_board for anything missed, then act\.$/);
   assert.equal(text.split('#4 POST from @lead in #main to @builder').length - 1, 1);
+});
+
+test('acceptance: boardWakeText clips long bodies to the wake preview budget', () => {
+  assert.equal(prompts.WAKE_PREVIEW_CHARS, 600);
+  const meta = {
+    seq: 5,
+    channel: 'main',
+    from: 'lead',
+    name: 'builder',
+    kind: 'POST',
+  };
+  const exact = prompts.boardWakeText({ ...meta, text: 'b'.repeat(prompts.WAKE_PREVIEW_CHARS) });
+  assert.equal(exact.includes('truncated'), false);
+  assert.equal(
+    exact,
+    `[board] #5 POST from @lead in #main to @builder:\n${'b'.repeat(600)}\n\nread_board for anything missed, then act.`,
+  );
+
+  const longBody = 'a'.repeat(1000);
+  const clipped = prompts.boardWakeText({ ...meta, text: longBody });
+  assert.equal(
+    clipped,
+    `[board] #5 POST from @lead in #main to @builder:\n${'a'.repeat(600)}… [truncated 400 chars; call read_board for more]\n\nread_board for anything missed, then act.`,
+  );
+  assert.equal(clipped.includes('a'.repeat(601)), false);
+  assert.equal(clipped.endsWith('\n\nread_board for anything missed, then act.'), true);
+  assert.equal(clipped.includes('full text'), false);
 });
 
 

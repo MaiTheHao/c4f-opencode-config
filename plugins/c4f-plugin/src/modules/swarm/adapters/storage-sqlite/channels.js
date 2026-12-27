@@ -37,18 +37,19 @@ export class SqliteChannelStore {
     const ctx = this.ctx;
     const space = this.space;
     return ctx.transaction(() => {
-      const db = ctx.db;
-      const existing = db
-        .prepare(`SELECT ${CHANNEL_COLS} FROM channels WHERE space = ? AND name = 'main'`)
+      const existing = ctx
+        .stmt(`SELECT ${CHANNEL_COLS} FROM channels WHERE space = ? AND name = 'main'`)
         .get(space);
       if (existing) return channelRow(existing);
       ctx.requireOpenSpace(space);
-      db.prepare(
-        `INSERT INTO channels(space, name, topic, created_by, archived, created_at)
-         VALUES (?, 'main', NULL, NULL, 0, ?)`,
-      ).run(space, ctx.clock());
-      const row = db
-        .prepare(`SELECT ${CHANNEL_COLS} FROM channels WHERE space = ? AND name = 'main'`)
+      ctx
+        .stmt(
+          `INSERT INTO channels(space, name, topic, created_by, archived, created_at)
+           VALUES (?, 'main', NULL, NULL, 0, ?)`,
+        )
+        .run(space, ctx.clock());
+      const row = ctx
+        .stmt(`SELECT ${CHANNEL_COLS} FROM channels WHERE space = ? AND name = 'main'`)
         .get(space);
       return channelRow(row);
     });
@@ -62,23 +63,24 @@ export class SqliteChannelStore {
     const space = this.space;
     return ctx.transaction(() => {
       ctx.requireOpenSpace(space);
-      const db = ctx.db;
-      const existing = db
-        .prepare('SELECT name FROM channels WHERE space = ? AND name = ?')
+      const existing = ctx
+        .stmt('SELECT name FROM channels WHERE space = ? AND name = ?')
         .get(space, channel);
       if (existing) throw new StoreError('NAME_CONFLICT', { space, channel });
-      db.prepare(
-        `INSERT INTO channels(space, name, topic, created_by, archived, created_at)
-         VALUES (?, ?, ?, ?, 0, ?)`,
-      ).run(
-        space,
-        channel,
-        attrs.topic ?? null,
-        attrs.createdBy ?? null,
-        attrs.createdAt !== undefined ? attrs.createdAt : ctx.clock(),
-      );
-      const row = db
-        .prepare(`SELECT ${CHANNEL_COLS} FROM channels WHERE space = ? AND name = ?`)
+      ctx
+        .stmt(
+          `INSERT INTO channels(space, name, topic, created_by, archived, created_at)
+           VALUES (?, ?, ?, ?, 0, ?)`,
+        )
+        .run(
+          space,
+          channel,
+          attrs.topic ?? null,
+          attrs.createdBy ?? null,
+          attrs.createdAt !== undefined ? attrs.createdAt : ctx.clock(),
+        );
+      const row = ctx
+        .stmt(`SELECT ${CHANNEL_COLS} FROM channels WHERE space = ? AND name = ?`)
         .get(space, channel);
       return channelRow(row);
     });
@@ -87,8 +89,8 @@ export class SqliteChannelStore {
   get(channel) {
     const ctx = this.ctx;
     return ctx.guard(() => {
-      const row = ctx.db
-        .prepare(`SELECT ${CHANNEL_COLS} FROM channels WHERE space = ? AND name = ?`)
+      const row = ctx
+        .stmt(`SELECT ${CHANNEL_COLS} FROM channels WHERE space = ? AND name = ?`)
         .get(this.space, channel);
       if (!row) throw new StoreError('NOT_FOUND', { space: this.space, channel });
       return channelRow(row);
@@ -98,8 +100,8 @@ export class SqliteChannelStore {
   list() {
     const ctx = this.ctx;
     return ctx.guard(() => {
-      const rows = ctx.db
-        .prepare(`SELECT ${CHANNEL_COLS} FROM channels WHERE space = ? ORDER BY rowid ASC`)
+      const rows = ctx
+        .stmt(`SELECT ${CHANNEL_COLS} FROM channels WHERE space = ? ORDER BY rowid ASC`)
         .all(this.space);
       return rows.map(channelRow);
     });
@@ -114,17 +116,17 @@ export class SqliteChannelStore {
     const space = this.space;
     return ctx.transaction(() => {
       ctx.requireOpenSpace(space);
-      const db = ctx.db;
-      const existing = db
-        .prepare(`SELECT ${CHANNEL_COLS} FROM channels WHERE space = ? AND name = ?`)
+      const existing = ctx
+        .stmt(`SELECT ${CHANNEL_COLS} FROM channels WHERE space = ? AND name = ?`)
         .get(space, channel);
       if (!existing) throw new StoreError('NOT_FOUND', { space, channel });
       if (!existing.archived) {
-        db.prepare('UPDATE channels SET archived = 1 WHERE space = ? AND name = ?')
+        ctx
+          .stmt('UPDATE channels SET archived = 1 WHERE space = ? AND name = ?')
           .run(space, channel);
       }
-      const row = db
-        .prepare(`SELECT ${CHANNEL_COLS} FROM channels WHERE space = ? AND name = ?`)
+      const row = ctx
+        .stmt(`SELECT ${CHANNEL_COLS} FROM channels WHERE space = ? AND name = ?`)
         .get(space, channel);
       return channelRow(row);
     });
@@ -138,38 +140,43 @@ export class SqliteChannelStore {
     const space = this.space;
     return ctx.transaction(() => {
       ctx.requireOpenSpace(space);
-      const db = ctx.db;
-      const channelRowExists = db
-        .prepare('SELECT name FROM channels WHERE space = ? AND name = ?')
+      const channelRowExists = ctx
+        .stmt('SELECT name FROM channels WHERE space = ? AND name = ?')
         .get(space, channel);
       if (!channelRowExists) throw new StoreError('NOT_FOUND', { space, channel });
-      const existing = db
-        .prepare(
+      const existing = ctx
+        .stmt(
           `SELECT ${SUB_COLS} FROM channel_subscriptions
             WHERE space = ? AND channel = ? AND member_id = ?`,
         )
         .get(space, channel, memberId);
       if (home) {
-        db.prepare(
-          'UPDATE channel_subscriptions SET is_home = 0 WHERE space = ? AND member_id = ?',
-        ).run(space, memberId);
+        ctx
+          .stmt(
+            'UPDATE channel_subscriptions SET is_home = 0 WHERE space = ? AND member_id = ?',
+          )
+          .run(space, memberId);
       }
       if (existing) {
         const subscribedAtSeq = Math.min(Number(existing.subscribed_at_seq) || 0, seq);
         const isHome = home ? 1 : (existing.is_home ? 1 : 0);
-        db.prepare(
-          `UPDATE channel_subscriptions
-              SET subscribed_at_seq = ?, is_home = ?
-            WHERE space = ? AND channel = ? AND member_id = ?`,
-        ).run(subscribedAtSeq, isHome, space, channel, memberId);
+        ctx
+          .stmt(
+            `UPDATE channel_subscriptions
+                SET subscribed_at_seq = ?, is_home = ?
+              WHERE space = ? AND channel = ? AND member_id = ?`,
+          )
+          .run(subscribedAtSeq, isHome, space, channel, memberId);
       } else {
-        db.prepare(
-          `INSERT INTO channel_subscriptions(space, channel, member_id, subscribed_at_seq, is_home)
-           VALUES (?, ?, ?, ?, ?)`,
-        ).run(space, channel, memberId, seq, home ? 1 : 0);
+        ctx
+          .stmt(
+            `INSERT INTO channel_subscriptions(space, channel, member_id, subscribed_at_seq, is_home)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run(space, channel, memberId, seq, home ? 1 : 0);
       }
-      const row = db
-        .prepare(
+      const row = ctx
+        .stmt(
           `SELECT ${SUB_COLS} FROM channel_subscriptions
             WHERE space = ? AND channel = ? AND member_id = ?`,
         )
@@ -187,9 +194,8 @@ export class SqliteChannelStore {
     const space = this.space;
     return ctx.transaction(() => {
       ctx.requireOpenSpace(space);
-      const db = ctx.db;
-      const existing = db
-        .prepare(
+      const existing = ctx
+        .stmt(
           `SELECT ${SUB_COLS} FROM channel_subscriptions
             WHERE space = ? AND channel = ? AND member_id = ?`,
         )
@@ -198,18 +204,20 @@ export class SqliteChannelStore {
       if (existing.is_home) {
         throw new StoreError('FORBIDDEN', { channel, memberId, reason: 'home' });
       }
-      db.prepare(
-        `DELETE FROM channel_subscriptions
-          WHERE space = ? AND channel = ? AND member_id = ?`,
-      ).run(space, channel, memberId);
+      ctx
+        .stmt(
+          `DELETE FROM channel_subscriptions
+            WHERE space = ? AND channel = ? AND member_id = ?`,
+        )
+        .run(space, channel, memberId);
     });
   }
 
   listForMember(memberId) {
     const ctx = this.ctx;
     return ctx.guard(() => {
-      const rows = ctx.db
-        .prepare(
+      const rows = ctx
+        .stmt(
           `SELECT ${SUB_COLS} FROM channel_subscriptions
             WHERE space = ? AND member_id = ?
             ORDER BY channel ASC`,
@@ -219,11 +227,30 @@ export class SqliteChannelStore {
     });
   }
 
+  listAllSubscriptions() {
+    const ctx = this.ctx;
+    return ctx.guard(() => {
+      const rows = ctx
+        .stmt(
+          `SELECT member_id, channel, subscribed_at_seq
+             FROM channel_subscriptions
+            WHERE space = ?
+            ORDER BY member_id ASC, channel ASC`,
+        )
+        .all(this.space);
+      return rows.map((row) => ({
+        member: row.member_id,
+        channel: row.channel,
+        subscribedAtSeq: Number(row.subscribed_at_seq) || 0,
+      }));
+    });
+  }
+
   homeChannel(memberId) {
     const ctx = this.ctx;
     return ctx.guard(() => {
-      const row = ctx.db
-        .prepare(
+      const row = ctx
+        .stmt(
           `SELECT channel FROM channel_subscriptions
             WHERE space = ? AND member_id = ? AND is_home = 1
             LIMIT 1`,
@@ -236,8 +263,8 @@ export class SqliteChannelStore {
   subscribers(channel) {
     const ctx = this.ctx;
     return ctx.guard(() => {
-      const rows = ctx.db
-        .prepare(
+      const rows = ctx
+        .stmt(
           `SELECT a.space, a.id, a.description, a.session_id, a.model,
                   a.wake_mode, a.state, a.wait_since, a.last_read_seq,
                   a.last_nudged_seq, a.killed, a.added_by, a.workspace,
@@ -258,8 +285,8 @@ export class SqliteChannelStore {
     const space = this.space;
     return ctx.transaction(() => {
       ctx.requireOpenSpace(space);
-      ctx.db
-        .prepare('DELETE FROM channel_subscriptions WHERE space = ? AND member_id = ?')
+      ctx
+        .stmt('DELETE FROM channel_subscriptions WHERE space = ? AND member_id = ?')
         .run(space, memberId);
     });
   }

@@ -246,6 +246,28 @@ export function createWorkspaceManager(opts = {}) {
     ? opts.timeoutMs
     : DEFAULT_GIT_TIMEOUT_MS;
   const gitOpts = { timeoutMs };
+  const gitRepoCacheTtlMs = 30000;
+  const gitRepoCacheMax = 64;
+  const gitRepoCache = new Map();
+
+  async function isGitRepoCached(rootDir) {
+    const key = rootDir;
+    const nowMs = Date.now();
+    const cached = gitRepoCache.get(key);
+    if (cached && nowMs - cached.at < gitRepoCacheTtlMs) {
+      gitRepoCache.delete(key);
+      gitRepoCache.set(key, cached);
+      return cached.value;
+    }
+    if (cached) gitRepoCache.delete(key);
+    const value = await isGitRepo(rootDir, gitOpts);
+    gitRepoCache.set(key, { value, at: Date.now() });
+    while (gitRepoCache.size > gitRepoCacheMax) {
+      const oldest = gitRepoCache.keys().next().value;
+      gitRepoCache.delete(oldest);
+    }
+    return value;
+  }
 
   function resolveRootDir(callRootDir) {
     const candidate = callRootDir ?? baseRootDir;
@@ -301,7 +323,7 @@ export function createWorkspaceManager(opts = {}) {
     }
 
     const workspacePath = workspacePathFor(spaceId, name);
-    if (!(await isGitRepo(rootDir, gitOpts))) {
+    if (!(await isGitRepoCached(rootDir))) {
       return { mode: WORKSPACE_MODE.INHERIT, path: rootDir, branch: null, rootDir };
     }
 
@@ -325,7 +347,7 @@ export function createWorkspaceManager(opts = {}) {
             }
           }
         }
-        if (await isGitRepo(rootDir, gitOpts)) {
+        if (await isGitRepoCached(rootDir)) {
           try {
             await assertGit(['-C', rootDir, 'worktree', 'prune'], undefined, gitOpts);
           } catch {
@@ -407,7 +429,7 @@ export function createWorkspaceManager(opts = {}) {
     }
 
     if (!(await pathExists(workspacePath))) {
-      if (await isGitRepo(rootDir, gitOpts)) {
+      if (await isGitRepoCached(rootDir)) {
         await assertGit(['-C', rootDir, 'worktree', 'prune'], undefined, gitOpts);
         if (await refExists(rootDir, `refs/heads/${branch}`, gitOpts)) {
           await assertGit(['-C', rootDir, 'branch', '-D', branch], undefined, gitOpts);
