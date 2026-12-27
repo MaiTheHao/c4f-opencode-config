@@ -62,22 +62,6 @@ function resolveModuleOptions(name, options, diagnostics) {
     return {};
   }
 
-  if (name === 'codeRetrieval') {
-    if (hasOwn(options, 'codeRetrieval') && options.codeRetrieval !== undefined) {
-      return options.codeRetrieval ?? {};
-    }
-    if (hasOwn(options, 'retrieval') && options.retrieval !== undefined) {
-      diagnostics.record({
-        module: 'codeRetrieval',
-        phase: 'options',
-        code: 'legacy-options-alias',
-        message: 'using legacy options.retrieval; move it under options.codeRetrieval',
-      });
-      return options.retrieval ?? {};
-    }
-    return {};
-  }
-
   return options[name] ?? {};
 }
 

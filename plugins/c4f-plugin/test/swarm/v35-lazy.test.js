@@ -131,7 +131,7 @@ function makePluginCtx(directory) {
 function allTools() {
   const map = {};
   for (const name of SWARM_TOOL_NAMES) map[name] = { description: 'x', input: {} };
-  map.code_retrieval = { description: 'x', input: {} };
+  map.other_tool = { description: 'x', input: {} };
   map.model_insights = { description: 'x', input: {} };
   return map;
 }
@@ -245,14 +245,14 @@ test('/swarm activation creates DB, adds owner to active map, and tools stay vis
   for (const name of SWARM_TOOL_NAMES) {
     assert.equal(name in ownerEvent.tools, true, `active owner keeps ${name}`);
   }
-  assert.equal('code_retrieval' in ownerEvent.tools, true);
+  assert.equal('other_tool' in ownerEvent.tools, true);
 
   const ghostEvent = { sessionID: 'ses-ghost', agent: 'primary', system: [], tools: allTools(), messages: [] };
   await mocks.hooks.context(ghostEvent);
   for (const name of SWARM_TOOL_NAMES) {
     assert.equal(name in ghostEvent.tools, false, `non-member loses ${name}`);
   }
-  assert.equal('code_retrieval' in ghostEvent.tools, true);
+  assert.equal('other_tool' in ghostEvent.tools, true);
 });
 
 test('closed-space session is negative-cached and performs zero SQL after first check', async (t) => {

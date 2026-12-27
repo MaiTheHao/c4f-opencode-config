@@ -2,7 +2,6 @@
 
 [![OpenCode plugin](https://img.shields.io/badge/OpenCode-plugin-1f6feb?style=for-the-badge)](https://opencode.ai)
 [![Node.js ESM](https://img.shields.io/badge/Node.js-ESM-339933?style=for-the-badge)](https://nodejs.org)
-[![Python 3](https://img.shields.io/badge/Python-3-3776AB?style=for-the-badge)](https://www.python.org)
 
 Installation, the canonical naming/alias table, per-module options and behavior, state paths and
 legacy fallbacks, experimental API conventions, and development commands for
@@ -20,7 +19,7 @@ startup.
 `c4f-plugin` registers one ordered registry and runs every module sequentially (never in parallel)
 through a fixed shell contract:
 
-- Registry order (fixed, tested): `decision`, `codeRetrieval`, `updateCheck`, `modelInsights`,
+- Registry order (fixed, tested): `decision`, `updateCheck`, `modelInsights`,
   `contextMetrics`, `swarm`.
 - Every module folder is `src/modules/<kebab>/`, exports `id` (matching `<kebab>`), and
   `run(ctx, options, deps) -> { id, dispose(), diagnostics?, ... }`.
@@ -36,7 +35,7 @@ through a fixed shell contract:
 - Only `shared/context-pipeline.js` calls `ctx.session.hook('context', ...)`. Contributors run
   sequentially by fixed slot (`session-gate` 10, `swarm` 20, `model-insights` 30, reserved
   `update-check` 40) and tool policies by priority (`swarm` membership 90, `model-insights` leaf
-  gate 100). There is exactly one `context` registration with all six modules enabled.
+  gate 100). There is exactly one `context` registration with all five modules enabled.
 - `src/modules/registry.js` uses a compatibility loader for transitions: canonical module paths are
   imported first; it falls back to legacy `check-for-update/index.js` and the old standalone
   `plugins/model-insights/src/setup.js` only if the canonical files are absent.
@@ -46,7 +45,6 @@ through a fixed shell contract:
 | Module | Folder / module id | Registry key / options | Env (canonical; legacy aliases accepted) | Tool / namespace | State or config file (canonical; legacy fallback) | Tests |
 | --- | --- | --- | --- | --- | --- | --- |
 | decision | `decision` | `decision` | `C4F_DECISION`; `C4F_DECISION_MODELS` (legacy alias `DECISION_MODEL`) | no tool; `c4f.decision` metadata | none persisted | `test/decision/` |
-| code-retrieval | `code-retrieval` | `codeRetrieval` (legacy `retrieval`) | `C4F_CODE_RETRIEVAL_TOOL` / `_SCRIPTS` / `_ROOT` / `_DB` / `_CODEMODE`; legacy `C4F_RETRIEVAL_*` | tool `code_retrieval` | DB `<root>/local/agents/code-retrieval/code_bm25.db`; legacy read fallback `<root>/local/agents/retrieval/code_bm25.db` | `test/code-retrieval*.test.js`, `test/test_indexer.py` |
 | update-check | `update-check` | `updateCheck` (legacy `update-check`) | `C4F_UPDATE_CHECK` | instruction entry key / hidden metadata `c4f.update-check`; no model tool | `$XDG_CACHE_HOME/opencode/c4f-update-check-state.json` (default `~/.cache/opencode/...`); legacy read fallback `c4f-update-state.json` in the same dir; writes canonical; `STATE_VERSION=1` | `test/update-check*.test.js` |
 | model-insights | `model-insights` | `modelInsights` (legacy top-level `configFile` / `overrideFile`) | `C4F_MODEL_INSIGHTS` (`0`, `false`, `off`, `no` disable) | tool `model_insights`; marker `<model_recommendations advisory, priority order>`; entry `c4f.model-insights` | base `src/modules/model-insights/model_insights.json`; override `.../model_insights.override.json` (gitignored); example `.../model_insights.override.example.json`; legacy override fallback `plugins/model-insights/model_insights.override.json` via install root | `test/model-insights/**` |
 | context-metrics | `context-metrics` | `contextMetrics` | `C4F_CONTEXT_METRICS` (`0`, `false`, `off`, `no` disable); `OPENCODE_BIN`; options `opencodeBin`, `maxSessions` | tools `context_status`, `context_metric` | none persisted; model catalog cached in RAM (TTL 30 s) | `test/context-metrics/**` |
@@ -59,8 +57,8 @@ Notes:
   legacy option aliases are consulted only when the namespaced key is absent and record one
   `legacy-options-alias` diagnostic.
 - `update-check` chose canonical state naming with a non-destructive legacy read fallback; the
-  legacy filename is never written. `swarm` and `code-retrieval` use legacy database files in place
-  when the canonical file does not exist and record a diagnostic; nothing is moved or deleted.
+  legacy filename is never written. `swarm` uses legacy database files in place when the canonical
+  file does not exist and records a diagnostic; nothing is moved or deleted.
 - `model-insights` base/override/example paths are resolved from the module directory itself (not a
   depth-sensitive relative URL). An override is read from the canonical path first; the legacy
   `plugins/model-insights/...` override is tried only when the canonical override is absent, with a
@@ -126,98 +124,6 @@ catalog) and credential reads are lazy and single-flight. The module never calls
 
 Full usage, provider configuration, error behavior, and lifecycle: [decision module](src/modules/decision/README.md)
 and [decision usage guide](src/modules/decision/USAGE.md).
-
-## Module: code-retrieval
-
-Registers one first-class tool, `code_retrieval`, backed by a bundled Python indexer (no separate
-skill). Reads go through a readonly FTS5 store; indexing happens exclusively via the indexer CLI
-(including `--watch`).
-
-| Action | Purpose |
-| --- | --- |
-| `search` (only) | Ranked code chunks for a symbol name or technical keyword. To build or refresh the index, run the indexer CLI once, then search again. |
-
-Arguments: `query` (required for search), `top_k` (1-50, default 5), `root` (defaults to the session
-directory).
-
-### Supported file types
-
-| Type | Extensions | Chunking |
-| --- | --- | --- |
-| Java | `.java` | Tree-sitter AST (class, interface, enum, method, constructor) |
-| TypeScript / JavaScript | `.ts`, `.js` | Tree-sitter AST (function, class, method, interface, type, arrow function) |
-| Python | `.py` | Tree-sitter AST (`class`, `def`, decorated def) when `tree-sitter-python` is installed; otherwise indentation-based `class`/`def` blocks with decorators |
-| YAML | `.yml`, `.yaml` | Top-level keys |
-| Markdown | `.md`, `.markdown` | Headings (fenced code blocks ignored), preamble before the first heading |
-| JSON | `.json` | Top-level object members or array items |
-| HTML | `.html`, `.htm` | Semantic containers (`section`, `article`, `main`, `header`, `footer`, `nav`, `aside`, `form`, `table`, `dialog`, `template`, `script`, `style`, and `div` with an id/class), plus fragments outside containers |
-| CSS | `.css` | Rules and at-rules (`@media`, `@supports`, `@keyframes` are indexed recursively) |
-| XML | `.xml` | Direct children of the root element (for example each bean in a Spring context) |
-
-Java/TypeScript/JavaScript need the base Tree-sitter grammars. The YAML/Markdown/JSON/HTML/CSS/XML
-chunkers use the format's own structure and need no extra grammar; Python without
-`tree-sitter-python` falls back to indentation parsing. A file that yields no structured chunk is
-indexed as one `file_module` chunk, so nothing is silently skipped.
-
-### Workspace changes
-
-The project root is resolved **per tool call**: explicit `root` > plugin option/env > the session's
-current location (`session.get(sessionID).location.directory`) > the plugin setup location. Moving a
-session to another workspace therefore searches that workspace immediately - the setup location is
-only a fallback for runtimes without session lookup.
-
-The startup path does nothing in the background: there is no warm-up, no sync, and no spawned
-process. After a workspace switch the first search reads the new workspace's database immediately.
-
-### Index database and canonical paths
-
-The tool does not maintain its own sync flag. The **index database is the flag**:
-
-- `<root>/local/agents/code-retrieval/code_bm25.db` missing means `search` returns
-  `NOT_INITIALIZED` and no Python process is spawned. A session that never touches code never pays
-  for a repository scan.
-- When the canonical database is absent but the legacy `<root>/local/agents/retrieval/code_bm25.db`
-  exists, the legacy file is read in place with a `legacy-db-path` diagnostic (no data move; re-index
-  under the canonical path is optional).
-- Database present (created by an explicit indexer CLI run) means `search` reads it directly.
-- `C4F_CODE_RETRIEVAL_DB` (legacy `C4F_RETRIEVAL_DB`) or `codeRetrieval.db` relocate the database if
-  needed. Explicit paths bypass the canonical/legacy resolver.
-
-`local/` is gitignored in the target repos, so initialization is per checkout and per worktree.
-The repository does not track `__pycache__`/`.pyc` files (`.gitignore` ignores `__pycache__/`);
-running the documented Python commands with `PYTHONDONTWRITEBYTECODE=1` is optional to avoid
-creating untracked bytecode in the tree.
-
-The FTS5 driver self-test (`CREATE VIRTUAL TABLE ... USING fts5` probe over an in-memory handle) is
-cached **once per process per driver**, so repeated searches do not recreate the probe. Only `OK`
-stores are cached; non-OK results are ephemeral so a rebuilt database is picked up without restart.
-
-### Indexing with the CLI
-
-The postings live in one FTS5 table (`fts_chunks`); the indexer CLI owns all writes. To repair a
-hand-edited or stale database, run
-`python3 plugins/c4f-plugin/src/modules/code-retrieval/scripts/index.py --root <root> --rebuild`.
-The index remains under the gitignored `local/agents/code-retrieval/` directory.
-
-A no-op indexer pass over an unchanged tree imports no Tree-sitter grammars (the parser loads
-lazily only when a file hash actually changed).
-
-### Startup behavior
-
-There is no warm-up and no background sync: setup registers the tool and never spawns the indexer.
-`C4F_CODE_RETRIEVAL_TOOL=0` (legacy `C4F_RETRIEVAL_TOOL=0`) disables the tool.
-
-| Option (`ctx.options.codeRetrieval`) | Default | Meaning |
-| --- | --- | --- |
-| `enabled` | `true` | Register the tool at all |
-| `scriptsDir` | bundled module `scripts/` directory | Python indexer location (`C4F_CODE_RETRIEVAL_SCRIPTS`) |
-| `root` | session directory | Default project root (`C4F_CODE_RETRIEVAL_ROOT`) |
-| `db` | `<root>/local/agents/code-retrieval/code_bm25.db` (legacy fallback) | Explicit database file (`C4F_CODE_RETRIEVAL_DB`) |
-| `codemode` | `false` | First-class tool; `true` moves it into Code Mode (`C4F_CODE_RETRIEVAL_CODEMODE=1`) |
-
-Failures are returned as tool content, never thrown. A search against a missing index explains how
-to build it; a stale index names the rebuild command; without a SQLite FTS5 driver the tool reports
-which runtime to use.
 
 ## Module: update-check
 
@@ -323,8 +229,8 @@ registered.
   priority order>` block at the tail of `event.system`, after the slot-20 swarm contributor, using
   marker dedupe (`appendSystemPartOnce`). No module registers a raw context hook.
 - **Leaf gating:** the 9 leaf subagent ids are skipped entirely: no system block is appended, and
-  the tool policy at priority 100 deletes `model_insights` from `event.tools`. `code_retrieval` is
-  kept for leaf agents. The tool's `execute` also refuses a leaf caller in the optional
+  the tool policy at priority 100 deletes `model_insights` from `event.tools`. The tool's `execute`
+  also refuses a leaf caller in the optional
   `context.agent` as defense in depth (`tool unavailable for leaf agent`).
 - **Prompt-cache stability:** the rendered text is snapshotted per session on first context request
   in a bounded LRU (`sessionID -> text`, cap 500). Editing config on disk never rewrites an existing
@@ -548,18 +454,11 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s plugins/c4f-plugin/tes
 
 Test layout: `test/setup.test.js`; `test/shared/**`; `test/decision/**`; `test/update-check*.test.js`;
 `test/model-insights/**` (moved from the removed `plugins/model-insights/tests/**`);
-`test/swarm/**`; `test/code-retrieval*.test.js`; `test/test_indexer.py`;
-`test/test_c4f_update.py`; `test/v35-acceptance.test.js` (v3.5 acceptance gates).
+`test/context-metrics/**`; `test/swarm/**`; `test/test_c4f_update.py`;
+`test/v35-acceptance.test.js` (v3.5 acceptance gates).
 
 The benchmark harness (not matched by the test glob) runs the v3.5 before/after protocol:
 
 ```bash
 node plugins/c4f-plugin/test/bench/v35-bench.mjs --root <repo> --mode baseline|after --out <json>
-```
-
-The code-retrieval indexer can also be used directly:
-
-```bash
-python3 plugins/c4f-plugin/src/modules/code-retrieval/scripts/index.py --root /path/to/repo
-python3 plugins/c4f-plugin/src/modules/code-retrieval/scripts/index.py --root /path/to/repo --rebuild
 ```

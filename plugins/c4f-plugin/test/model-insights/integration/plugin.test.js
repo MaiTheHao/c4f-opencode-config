@@ -283,12 +283,12 @@ test('leaf agent gets no system block and tool is removed via setup pipeline', a
         sessionID: 'leaf-1',
         agent: 'slaves/planner/analyzer',
         system: [],
-        tools: { model_insights: {}, code_retrieval: {} },
+        tools: { model_insights: {}, other_tool: {} },
       };
       await state.hookCallbacks[0].callback(event);
       assert.deepEqual(event.system, []);
       assert.equal(Object.hasOwn(event.tools, 'model_insights'), false);
-      assert.equal(Object.hasOwn(event.tools, 'code_retrieval'), true);
+      assert.equal(Object.hasOwn(event.tools, 'other_tool'), true);
     } finally {
       await cleanup();
     }

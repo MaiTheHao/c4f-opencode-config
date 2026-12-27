@@ -11,7 +11,7 @@ import { SWARM_TOOL_NAMES } from '../../src/modules/swarm/adapters/opencode-plug
 function allTools() {
   const map = {};
   for (const name of SWARM_TOOL_NAMES) map[name] = { description: 'x', input: {} };
-  map.code_retrieval = { description: 'x', input: {} };
+  map.other_tool = { description: 'x', input: {} };
   map.model_insights = { description: 'x', input: {} };
   return map;
 }
@@ -81,7 +81,7 @@ test('tool gating matrix through context pipeline', async (t) => {
   for (const name of SWARM_TOOL_NAMES) {
     assert.equal(name in nonMember.tools, false, `non-member loses ${name}`);
   }
-  assert.equal('code_retrieval' in nonMember.tools, true);
+  assert.equal('other_tool' in nonMember.tools, true);
   assert.equal('model_insights' in nonMember.tools, true);
 
   const member = {

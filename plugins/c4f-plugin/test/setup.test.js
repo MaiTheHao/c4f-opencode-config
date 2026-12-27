@@ -182,7 +182,7 @@ test('handle id mismatch is recorded and recorded diagnostics expose snapshots',
   await dispose();
 });
 
-test('legacy option aliases map configFile/overrideFile, update-check and retrieval', async () => {
+test('legacy option aliases map configFile/overrideFile and update-check', async () => {
   const seen = {};
   const module = (key) => ({
     id: key,
@@ -192,15 +192,19 @@ test('legacy option aliases map configFile/overrideFile, update-check and retrie
     },
   });
   const registry = {
-    modelInsights: module('model-insights'),
+    decision: module('decision'),
     updateCheck: module('update-check'),
-    codeRetrieval: module('code-retrieval'),
+    modelInsights: module('model-insights'),
+    contextMetrics: module('context-metrics'),
+    swarm: module('swarm'),
   };
+  const legacyRetrievalKey = ['code', 'Retrieval'].join('');
   const options = {
     configFile: '/tmp/base.json',
     overrideFile: '/tmp/override.json',
     'update-check': { ttlMs: 123 },
     retrieval: { root: '/repo' },
+    [legacyRetrievalKey]: { enabled: true },
     modelInsights: undefined,
   };
   const dispose = await setup({ options }, registry);
@@ -209,10 +213,11 @@ test('legacy option aliases map configFile/overrideFile, update-check and retrie
     overrideFile: '/tmp/override.json',
   });
   assert.deepEqual(seen['update-check'], { ttlMs: 123 });
-  assert.deepEqual(seen['code-retrieval'], { root: '/repo' });
+  assert.deepEqual(seen.decision, {});
+  assert.deepEqual(seen['context-metrics'], {});
+  assert.deepEqual(seen.swarm, {});
   const aliases = dispose.diagnostics.list({ code: 'legacy-options-alias' });
   assert.deepEqual(aliases.map((entry) => entry.module).sort(), [
-    'codeRetrieval',
     'modelInsights',
     'updateCheck',
   ]);
@@ -260,14 +265,12 @@ test('default registry wires update check and honours enabled: false', async () 
 test('registry order, canonical ids and compatibility fallback are deterministic', () => {
   assert.deepEqual(Object.keys(registry), [
     'decision',
-    'codeRetrieval',
     'updateCheck',
     'modelInsights',
     'contextMetrics',
     'swarm',
   ]);
   assert.equal(registry.decision.id, 'decision');
-  assert.equal(registry.codeRetrieval.id, 'code-retrieval');
   assert.equal(registry.updateCheck.id, 'update-check');
   assert.equal(registry.modelInsights.id, 'model-insights');
   assert.equal(registry.contextMetrics.id, 'context-metrics');
@@ -336,9 +339,9 @@ test('five enabled modules register exactly one context hook via the pipeline', 
   });
   const registryWithFive = {
     decision: module('decision'),
-    codeRetrieval: module('code-retrieval'),
     updateCheck: module('update-check'),
     modelInsights: module('model-insights'),
+    contextMetrics: module('context-metrics'),
     swarm: module('swarm'),
   };
 

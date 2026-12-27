@@ -132,21 +132,21 @@ test('tool policies run by priority after contributors and gate event.tools', as
     sessionID: 'other',
     agent: 'main',
     system: [],
-    tools: { swarm: {}, post_message: {}, read_board: {}, swarm_wait: {}, model_insights: {}, code_retrieval: {} },
+    tools: { swarm: {}, post_message: {}, read_board: {}, swarm_wait: {}, model_insights: {}, other_tool: {} },
   };
   await hooks[0].callback(nonMemberEvent);
   assert.deepEqual(order, ['contributor', 'policy:90', 'policy:100']);
-  assert.deepEqual(Object.keys(nonMemberEvent.tools), ['model_insights', 'code_retrieval']);
+  assert.deepEqual(Object.keys(nonMemberEvent.tools), ['model_insights', 'other_tool']);
 
   const leafEvent = {
     sessionID: 'member',
     agent: 'slaves/builder/worker',
     system: [],
-    tools: { swarm: {}, post_message: {}, read_board: {}, swarm_wait: {}, model_insights: {}, code_retrieval: {} },
+    tools: { swarm: {}, post_message: {}, read_board: {}, swarm_wait: {}, model_insights: {}, other_tool: {} },
   };
   await hooks[0].callback(leafEvent);
   assert.deepEqual(Object.keys(leafEvent.tools).sort(), [
-    'code_retrieval',
+    'other_tool',
     'post_message',
     'read_board',
     'swarm',

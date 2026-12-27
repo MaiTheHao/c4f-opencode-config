@@ -21,8 +21,8 @@ test('resolveInstallRoot finds the repo root with shipped module assets', () => 
   assert.ok(existsSync(join(root, 'package.json')));
   assert.ok(existsSync(join(root, 'plugins', 'c4f-plugin', 'index.js')));
 
-  const configUrl = new URL('../../src/modules/code-retrieval/config.js', import.meta.url);
-  const moduleDir = moduleDirFrom(configUrl.href);
-  assert.ok(existsSync(join(moduleDir, 'scripts', 'index.py')));
-  assert.ok(existsSync(join(moduleDir, 'scripts', 'config.py')));
+  const moduleUrl = new URL('../../src/modules/model-insights/index.js', import.meta.url);
+  const moduleDir = moduleDirFrom(moduleUrl.href);
+  assert.ok(existsSync(join(moduleDir, 'model_insights.json')));
+  assert.ok(existsSync(join(moduleDir, 'model_insights.override.example.json')));
 });

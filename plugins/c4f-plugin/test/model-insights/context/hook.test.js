@@ -73,18 +73,18 @@ test('leaf agent receives no system block and loses model_insights tool via pipe
       sessionID: 'leaf-session',
       agent: 'slaves/builder/worker',
       system: [],
-      tools: { model_insights: {}, code_retrieval: {} },
+      tools: { model_insights: {}, other_tool: {} },
     };
     await callback(leafEvent);
     assert.deepEqual(leafEvent.system, []);
     assert.equal(Object.hasOwn(leafEvent.tools, 'model_insights'), false);
-    assert.equal(Object.hasOwn(leafEvent.tools, 'code_retrieval'), true);
+    assert.equal(Object.hasOwn(leafEvent.tools, 'other_tool'), true);
 
     const orchestratorEvent = {
       sessionID: 'orch-session',
       agent: 'slaves/builder',
       system: [],
-      tools: { model_insights: {}, code_retrieval: {} },
+      tools: { model_insights: {}, other_tool: {} },
     };
     await callback(orchestratorEvent);
     const expected = renderRecommendations(validateConfig(config));

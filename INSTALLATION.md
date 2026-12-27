@@ -106,7 +106,7 @@ The detailed manual handling procedure is in [`skills/c4f-update/references/manu
 
 - `opencode.jsonc` contains machine-specific settings and is not committed to Git. Keep a backup if needed; the script only creates the file when it does not yet exist and never overwrites it.
 - `cli.json` and `service.json` are credentials created by the OpenCode CLI and do not come from Git.
-- `local/` is gitignored and used for runtime data. v3.5 canonical runtime paths are `local/agents/swarm/board.db` and `local/agents/code-retrieval/code_bm25.db`; existing legacy files (`local/agents/swarm_state/bus.db`, `local/agents/retrieval/code_bm25.db`) are read in place when the canonical file is absent, with no destructive move.
+- `local/` is gitignored and used for runtime data. The canonical swarm runtime path is `local/agents/swarm/board.db`; the existing legacy file `local/agents/swarm_state/bus.db` is read in place when the canonical file is absent, with no destructive move.
 - `plugins/c4f-plugin/src/modules/model-insights/model_insights.override.json` is gitignored and is the canonical user override for model recommendations (whole-catalog replacement). The legacy `plugins/model-insights/model_insights.override.json` is read only when the canonical override is absent.
 - `plugins/c4f-plugin/src/modules/model-insights/model_insights.json` is the tracked default catalog; `model_insights.override.example.json` beside it is the documented example override format.
 

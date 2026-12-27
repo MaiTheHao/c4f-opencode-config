@@ -1,7 +1,6 @@
 import { existsSync } from 'node:fs';
 
 import * as decision from './decision/index.js';
-import * as codeRetrieval from './code-retrieval/index.js';
 import * as contextMetrics from './context-metrics/index.js';
 import * as swarm from './swarm/index.js';
 
@@ -126,7 +125,6 @@ const modelInsightsModule = await loadModelInsights();
  */
 export const registry = {
   decision: ensureModule('decision', decision),
-  codeRetrieval: ensureModule('code-retrieval', codeRetrieval),
   updateCheck: updateCheckModule,
   modelInsights: modelInsightsModule,
   contextMetrics: ensureModule('context-metrics', contextMetrics),

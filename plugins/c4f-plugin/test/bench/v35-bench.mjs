@@ -435,7 +435,7 @@ async function benchLeafPayload(workDir, configPath) {
   }
   try {
     const toolByName = new Map(mocks.tools.map((tool) => [tool.name, tool]));
-    const allNames = ['model_insights', 'code_retrieval', 'swarm', 'post_message', 'read_board', 'swarm_wait'];
+    const allNames = ['model_insights', 'swarm', 'post_message', 'read_board', 'swarm_wait'];
     const makeTools = () => Object.fromEntries(allNames.map((name) => [name, { description: 'x', input: {} }]));
     const leafEvent = { sessionID: 'leaf-bench', agent: 'slaves/builder/worker', system: [], tools: makeTools() };
     for (const callback of mocks.hooks.context ?? []) await callback(leafEvent);
@@ -467,7 +467,6 @@ async function benchLeafPayload(workDir, configPath) {
       },
       schemas: {
         modelInsightsSchemaBytes: schemaOf('model_insights'),
-        codeRetrievalSchemaBytes: schemaOf('code_retrieval'),
         swarmToolsSchemaBytes: swarmSchemaBytes,
         totalOrchestratorToolSchemaBytes: Object.keys(orchestratorEvent.tools)
           .filter((name) => allNames.includes(name))

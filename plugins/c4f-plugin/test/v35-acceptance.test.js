@@ -5,7 +5,6 @@ import { existsSync } from 'node:fs';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 
@@ -18,8 +17,7 @@ import { resolveInstallRoot } from '../src/shared/paths.js';
 import { isEnabled } from '../src/shared/options.js';
 
 import * as decisionModule from '../src/modules/decision/index.js';
-import * as codeRetrievalModule from '../src/modules/code-retrieval/index.js';
-import { normalizeOptions as normalizeCodeRetrievalOptions } from '../src/modules/code-retrieval/config.js';
+import * as contextMetricsModule from '../src/modules/context-metrics/index.js';
 import * as updateCheckModule from '../src/modules/update-check/index.js';
 import { readState, writeState } from '../src/modules/update-check/probe.js';
 import * as modelInsightsModule from '../src/modules/model-insights/index.js';
@@ -37,7 +35,6 @@ import { createWakeEngine } from '../src/modules/swarm/core/wake-engine.js';
 import { createBoardService } from '../src/modules/swarm/core/board-service.js';
 
 const execFileAsync = promisify(execFile);
-const INDEXER = fileURLToPath(new URL('../src/modules/code-retrieval/scripts/index.py', import.meta.url));
 const INSTALL_ROOT = resolveInstallRoot(import.meta.url);
 
 const configFile = (recommendations = [
@@ -194,7 +191,6 @@ test('AC1: fresh non-git and git setup spawns no git, opens no SQLite, creates n
     const dispose = await setup(ctx, {
       options: {
         decision: { enabled: false },
-        codeRetrieval: { enabled: false },
         updateCheck: { enabled: false },
         modelInsights: { enabled: false },
         swarm: {},
@@ -223,7 +219,7 @@ async function fileExists(path) {
 
 // AC2: leaf agents receive no recommendations block, no model_insights schema,
 // no swarm tools for non-members, no update-check advisory; orchestrator keeps
-// model_insights and code_retrieval.
+// model_insights and unrelated host tools.
 test('AC2: 9 leaf agents receive no recommendations, no model_insights schema, no update advisory', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'c4f-ac2-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -263,7 +259,7 @@ test('AC2: 9 leaf agents receive no recommendations, no model_insights schema, n
   try {
     const leafIds = [...LEAF_AGENT_IDS];
     assert.equal(leafIds.length, 9);
-    const allToolNames = ['model_insights', 'code_retrieval', 'swarm', 'post_message', 'read_board', 'swarm_wait'];
+    const allToolNames = ['model_insights', 'other_tool', 'swarm', 'post_message', 'read_board', 'swarm_wait'];
     const makeTools = () => Object.fromEntries(allToolNames.map((name) => [name, { description: 'x', input: {} }]));
 
     for (const leaf of leafIds) {
@@ -273,7 +269,7 @@ test('AC2: 9 leaf agents receive no recommendations, no model_insights schema, n
       const event = { sessionID, agent: leaf, system: [], tools: makeTools() };
       for (const callback of hooks.context ?? []) await callback(event);
       assert.deepEqual(event.system, [], `${leaf} must not receive a system block`);
-      assert.deepEqual(Object.keys(event.tools), ['code_retrieval'], `${leaf} keeps only code_retrieval`);
+      assert.deepEqual(Object.keys(event.tools), ['other_tool'], `${leaf} keeps only other_tool`);
 
       const promptEvent = { sessionID, prompt: { text: 'hello' } };
       for (const callback of hooks.prompt ?? []) await callback(promptEvent);
@@ -292,13 +288,13 @@ test('AC2: 9 leaf agents receive no recommendations, no model_insights schema, n
     for (const callback of hooks.context ?? []) await callback(orchestratorEvent);
     assert.equal(orchestratorEvent.system.length, 1);
     assert.match(orchestratorEvent.system[0].text, /<model_recommendations advisory, priority order>/);
-    assert.deepEqual(Object.keys(orchestratorEvent.tools).sort(), ['code_retrieval', 'model_insights']);
+    assert.deepEqual(Object.keys(orchestratorEvent.tools).sort(), ['model_insights', 'other_tool']);
 
     const registeredNames = tools.map((tool) => tool.name).sort();
     assert.deepEqual(
       registeredNames,
       ['model_insights', 'post_message', 'read_board', 'swarm', 'swarm_wait'].sort(),
-      'model-insights + swarm register tools; code-retrieval is disabled in this harness',
+      'model-insights + swarm register tools; other_tool is not registered in this harness',
     );
   } finally {
     for (const handle of handles.reverse()) await handle.dispose?.();
@@ -575,12 +571,11 @@ test('AC4: model_insights TTL, timeout, stale rows, compact output; read_board c
 
 // AC5: registry/ids, aliases/env, LIFO idempotent dispose, timer unref/cleanup.
 test('AC5: canonical registry/ids, aliases/env, LIFO idempotent dispose, timer unref cleanup', async (t) => {
-  assert.deepEqual(Object.keys(registry), ['decision', 'codeRetrieval', 'updateCheck', 'modelInsights', 'contextMetrics', 'swarm']);
+  assert.deepEqual(Object.keys(registry), ['decision', 'updateCheck', 'modelInsights', 'contextMetrics', 'swarm']);
   assert.deepEqual(
     Object.fromEntries(Object.entries(registry).map(([key, mod]) => [key, mod.id])),
     {
       decision: 'decision',
-      codeRetrieval: 'code-retrieval',
       updateCheck: 'update-check',
       modelInsights: 'model-insights',
       contextMetrics: 'context-metrics',
@@ -602,27 +597,17 @@ test('AC5: canonical registry/ids, aliases/env, LIFO idempotent dispose, timer u
     configFile: '/tmp/base.json',
     overrideFile: '/tmp/override.json',
     'update-check': { ttlMs: 123 },
-    retrieval: { root: '/repo' },
   } }, {
     modelInsights: mod('model-insights'),
     updateCheck: mod('update-check'),
-    codeRetrieval: mod('code-retrieval'),
   });
   assert.deepEqual(seen['model-insights'], { configFile: '/tmp/base.json', overrideFile: '/tmp/override.json' });
   assert.deepEqual(seen['update-check'], { ttlMs: 123 });
-  assert.deepEqual(seen['code-retrieval'], { root: '/repo' });
   await cleanup();
   await cleanup();
-  assert.deepEqual(disposed, ['code-retrieval', 'update-check', 'model-insights']);
+  assert.deepEqual(disposed, ['update-check', 'model-insights']);
 
-  // Env aliases: canonical C4F_CODE_RETRIEVAL_* wins, legacy accepted, disabled values.
-  assert.equal(normalizeCodeRetrievalOptions({}, {
-    C4F_CODE_RETRIEVAL_TOOL: '0',
-    C4F_RETRIEVAL_TOOL: '1',
-  }).enabled, false);
-  assert.equal(normalizeCodeRetrievalOptions({}, { C4F_RETRIEVAL_TOOL: 'off' }).enabled, false);
-  assert.equal(normalizeCodeRetrievalOptions({}, { C4F_CODE_RETRIEVAL_DB: '/canonical.db', C4F_RETRIEVAL_DB: '/legacy.db' }).db, '/canonical.db');
-  assert.equal(normalizeCodeRetrievalOptions({}, { C4F_RETRIEVAL_DB: '/legacy.db' }).db, '/legacy.db');
+  // Disabled-value env parsing.
   for (const value of ['0', 'false', 'OFF', 'no']) {
     assert.equal(isEnabled({}, 'C4F_MODEL_INSIGHTS', { C4F_MODEL_INSIGHTS: value }), false);
   }
@@ -709,15 +694,12 @@ test('AC5: canonical registry/ids, aliases/env, LIFO idempotent dispose, timer u
   assert.equal(timedStore.timerActive, false);
 });
 
-// AC6: smoke imports of merged modules + Python indexer command.
-test('AC6: merged module smoke imports and python indexer CLI', async () => {
-  const modules = [decisionModule, codeRetrievalModule, updateCheckModule, modelInsightsModule, swarmModule];
-  const expectedIds = ['decision', 'code-retrieval', 'update-check', 'model-insights', 'swarm'];
+// AC6: smoke imports of the five merged modules.
+test('AC6: merged module smoke imports', async () => {
+  const modules = [decisionModule, contextMetricsModule, updateCheckModule, modelInsightsModule, swarmModule];
+  const expectedIds = ['decision', 'context-metrics', 'update-check', 'model-insights', 'swarm'];
   for (let i = 0; i < modules.length; i += 1) {
     assert.equal(modules[i].id, expectedIds[i]);
     assert.equal(typeof modules[i].run, 'function');
   }
-  const { stdout } = await execFileAsync('python3', [INDEXER, '--help'], { encoding: 'utf8' });
-  assert.match(stdout, /--root/);
-  assert.match(stdout, /--rebuild/);
 });
