@@ -21,7 +21,7 @@ const SWARM_DESCRIPTION =
   'Manage the swarm: actions status, models, title, add, kill, model, channel{op:create|archive|subscribe|unsubscribe|list}. Call swarm{action:"add", name, brief, model?}; the brief is the new peer\'s entire context.';
 
 const POST_MESSAGE_DESCRIPTION =
-  'Post a message to the board: post_message{text, channel?} (default your home channel, "main" reaches everyone); @name, @group, @#channel or @all wakes peers.';
+  'Post a message to the board: post_message{text, channel?} (default your home channel, "main" reaches everyone); @name, @group, @#channel or @all wakes peers. If no one was woken, response includes wakeWarning; do not repost.';
 
 const READ_BOARD_DESCRIPTION =
   'Read board messages oldest first: read_board{since?, seqs?, limit?, status?, channel?}; since pages after a seq, seqs fetches exact messages, status adds the roster snapshot, limit defaults to 20.';

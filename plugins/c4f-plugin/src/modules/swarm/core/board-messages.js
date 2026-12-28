@@ -67,6 +67,7 @@ export function createMessageActions({
             message,
             targets: wake?.targets ?? [],
             warnings: wake?.warnings ?? [],
+            wakeWarning: wake?.wakeWarning ?? null,
           };
         });
       } catch (err) {
@@ -75,7 +76,7 @@ export function createMessageActions({
       }
     });
 
-    const { message, targets, warnings } = committed;
+    const { message, targets, warnings, wakeWarning } = committed;
     let woken = [];
     let deliveryWarnings = [];
     const schedule = typeof enqueueDispatch === 'function' ? enqueueDispatch : enqueue;
@@ -113,6 +114,7 @@ export function createMessageActions({
       woken,
       deliveryWarnings,
       warnings,
+      ...(wakeWarning ? { wakeWarning } : {}),
     };
   }
 

@@ -13,6 +13,9 @@ import {
   truncateMessages,
 } from './helpers.js';
 
+const NO_WAKE_WARNING =
+  'Message saved, but no one was woken. Mention @name, @group, or @#channel in a later post to notify someone; do not repost.';
+
 /**
  * Synchronous wake/park engine with a RAM projection of channel heads and
  * session/member/subscription state.
@@ -447,7 +450,22 @@ export function createWakeEngine({ backend, clock } = {}) {
         }
       }
 
-      return { targets, warnings };
+      let wakeWarning = null;
+      if (
+        targets.length === 0
+        && warnings.length === 0
+        && author
+        && author.addedBy !== null
+        && members.some((member) => (
+          member.name !== from
+          && !member.killed
+          && member.state !== MEMBER_STATE.KILLED
+        ))
+      ) {
+        wakeWarning = NO_WAKE_WARNING;
+      }
+
+      return { targets, warnings, wakeWarning };
     });
 
     noteAppend(space, message);

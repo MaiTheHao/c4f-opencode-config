@@ -467,6 +467,53 @@ test('postWarnsAboutMentionsHiddenInBackticks', async (t) => {
   assert.deepEqual(plain.warnings, []);
 });
 
+test('postWakeWarningForPeerWithoutWakingAnyone', async (t) => {
+  const { backend, service, space } = await setup(t);
+  seedPeer(backend, space, 'peer1', 'coordinator');
+  seedPeer(backend, space, 'peer2', 'coordinator');
+
+  const plain = await service.postMessage(space, 'peer1', { text: 'findings part 1/2' });
+  assert.equal(typeof plain.wakeWarning, 'string');
+  assert.match(plain.wakeWarning, /no one was woken/i);
+  assert.deepEqual(plain.woken, []);
+  assert.deepEqual(plain.warnings, []);
+
+  const ownerPlain = await service.postMessage(space, 'coordinator', { text: 'owner record' });
+  assert.equal('wakeWarning' in ownerPlain, false);
+
+  const allPost = await service.postMessage(space, 'peer1', { text: '@all broadcast' });
+  assert.equal('wakeWarning' in allPost, false);
+  assert.equal(allPost.woken.includes('peer2'), true);
+  assert.equal(allPost.woken.includes('coordinator'), true);
+
+  const direct = await service.postMessage(space, 'peer1', { text: '@peer2 ping' });
+  assert.equal('wakeWarning' in direct, false);
+  assert.equal(direct.woken.includes('peer2'), true);
+
+  const inCode = await service.postMessage(space, 'peer1', { text: 'check `@peer2` only' });
+  assert.deepEqual(inCode.warnings, [{ mention: 'peer2', reason: 'in-code' }]);
+  assert.equal('wakeWarning' in inCode, false);
+
+  const codeAll = await service.postMessage(space, 'peer1', { text: 'run `@all` later' });
+  assert.deepEqual(codeAll.warnings, [{ mention: 'all', reason: 'in-code' }]);
+  assert.equal('wakeWarning' in codeAll, false);
+
+  const selfOnly = await service.postMessage(space, 'peer1', { text: '@peer1 note to self' });
+  assert.equal(typeof selfOnly.wakeWarning, 'string');
+
+  const mainMention = await service.postMessage(space, 'peer1', { text: '@#main heading' });
+  assert.equal(typeof mainMention.wakeWarning, 'string');
+
+  backend.transaction(() => {
+    backend.roster(space).update('peer2', { killed: true, state: MEMBER_STATE.KILLED });
+    backend.roster(space).update('coordinator', { killed: true, state: MEMBER_STATE.KILLED });
+  });
+  const alonePlain = await service.postMessage(space, 'peer1', { text: 'no one else here' });
+  assert.equal('wakeWarning' in alonePlain, false);
+  const aloneAll = await service.postMessage(space, 'peer1', { text: '@all anyone?' });
+  assert.equal('wakeWarning' in aloneAll, false);
+});
+
 test('swarmWaitOwnerDeniedPeerAllowed', async (t) => {
   const { backend, service, space } = await setup(t);
   seedPeer(backend, space, 'peer1', 'coordinator');
