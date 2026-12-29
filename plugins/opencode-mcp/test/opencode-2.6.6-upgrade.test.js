@@ -576,13 +576,14 @@ test('VALID_EVENT_TYPES/WAIT_EVENT_TYPES align with OpenCode 2.6.6 and wait hand
   ]) {
     assert.equal(VALID_EVENT_TYPES.has(type), true, `adds ${type}`);
   }
-  assert.ok(VALID_EVENT_TYPES.size >= 105);
+  assert.ok(VALID_EVENT_TYPES.size >= 104);
+  assert.equal(VALID_EVENT_TYPES.has('env_secret.updated'), false);
   assert.equal(VALID_EVENT_TYPES.has('session.tool.started'), false);
   assert.equal(VALID_EVENT_TYPES.has('session.tool.completed'), false);
   assert.equal(VALID_EVENT_TYPES.has('session.step.completed'), false);
   assert.equal(WAIT_EVENT_TYPES.includes('session.instructions.updated'), true);
 
-  // Subscriptions forward the new real event and ignore invalid aliases.
+  // Subscriptions forward valid/rpc.* events and ignore rejected/invalid types.
   const captured = [];
   const bridge = createOpenCodeBridge({
     ctx: {
@@ -597,13 +598,20 @@ test('VALID_EVENT_TYPES/WAIT_EVENT_TYPES align with OpenCode 2.6.6 and wait hand
   });
   const ac = new AbortController();
   const iterable = bridge.subscribeEvents({
-    types: ['session.instructions.updated', 'not.a.real.event'],
+    types: [
+      'session.instructions.updated',
+      'rpc.custom.event',
+      'env_secret.updated',
+      'not.a.real.event',
+    ],
     signal: ac.signal,
   });
   for await (const _event of iterable) {
     // no events
   }
   assert.equal(captured.includes('session.instructions.updated'), true);
+  assert.equal(captured.includes('rpc.custom.event'), true);
+  assert.equal(captured.includes('env_secret.updated'), false);
   assert.equal(captured.includes('not.a.real.event'), false);
 
   const mock = createMockBridge({

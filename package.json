@@ -1,6 +1,6 @@
 {
   "name": "c4f-opencode-config",
-  "version": "3.6.0",
+  "version": "3.7.0",
   "description": "Custom OpenCode configuration with native plugins and tools",
   "private": true,
   "type": "module",
@@ -17,6 +17,6 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@opencode/plugin": "^2.6.6"
+    "@opencode/plugin": "^2.7.0"
   }
 }

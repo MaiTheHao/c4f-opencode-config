@@ -19,10 +19,12 @@ export class OpenCodeBridgeError extends Error {
 }
 
 /**
- * Real OpenCode 2.6.6 /api/event types accepted by this server.
+ * Real OpenCode 2.7.0 /api/event payload types accepted by this server.
  * Legacy mock aliases (session.tool.started, session.tool.completed,
- * session.step.completed) are intentionally NOT included in the real list;
- * the wait engine still tolerates them from mocks.
+ * session.step.completed) and legacy types rejected by 2.7 (env_secret.updated)
+ * are intentionally NOT included in the real list; the wait engine still
+ * tolerates mock aliases. Dynamic `rpc.*` template events are allowed via
+ * `isValidEventType`.
  */
 export const VALID_EVENT_TYPES = new Set([
   'agent.updated',
@@ -31,7 +33,6 @@ export const VALID_EVENT_TYPES = new Set([
   'config.updated',
   'credential.switched',
   'credential.updated',
-  'env_secret.updated',
   'experimental.job.updated',
   'experimental.mcp.event',
   'experimental.push.updated',
@@ -151,11 +152,17 @@ const DEFAULT_EVENT_TYPES = [
   'session.instructions.updated',
 ];
 
+const RPC_EVENT_TYPE = /^rpc\.[^\s]+$/;
+
+function isValidEventType(type) {
+  return VALID_EVENT_TYPES.has(type) || RPC_EVENT_TYPE.test(type);
+}
+
 function normalizeEventTypes(types) {
   const result = new Set(DEFAULT_EVENT_TYPES);
   const requested = Array.isArray(types) ? types : (types ? [types] : []);
   for (const type of requested) {
-    if (typeof type === 'string' && VALID_EVENT_TYPES.has(type)) result.add(type);
+    if (typeof type === 'string' && isValidEventType(type)) result.add(type);
   }
   return [...result];
 }

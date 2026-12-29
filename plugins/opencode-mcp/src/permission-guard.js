@@ -8,8 +8,8 @@
  * This module adds an opt-in guard layer that is evaluated before the existing
  * permission policy:
  *
- *   - `readOnly` / `permissionProfile: "readonly"`  -> deny writes & mutating shell
- *   - `allowedTools[]`                              -> tool allowlist
+ *   - `readOnly` / `permissionProfile: "readonly"`  -> deny writes, privileged actions (`execute`, `opencode_api`), & mutating shell
+ *   - `allowedTools[]`                              -> tool allowlist (statically denies unlisted write, command, and privileged actions)
  *   - `allowedWritePaths[]`                         -> write path allowlist
  *   - `commandAllowlist[]`                          -> regex command allowlist
  *
@@ -58,6 +58,9 @@ const READ_ACTIONS = new Set([
 /** Permission actions that execute a shell command. */
 const COMMAND_ACTIONS = new Set(['bash', 'shell', 'command', 'exec', 'run', 'terminal']);
 
+/** Permission actions that execute arbitrary code/API calls outside the shell model. */
+const PRIVILEGED_ACTIONS = new Set(['execute', 'opencode_api']);
+
 /** Shell constructs that write, escalate or otherwise mutate state. */
 const MUTATING_SHELL_PATTERNS = [
   />/, // covers > and >>
@@ -82,7 +85,15 @@ const SAFE_SHELL_COMMAND =
   /^(ls|cat|head|tail|grep|rg|find|git\s+(status|log|diff|show|branch)|pwd|whoami|uname|df|du|ps|ss|curl\s+(-[sSILf]+\s+)*https?:\/\/\S*|journalctl|systemctl\s+status|node\s+-v|npm\s+-v)(\s|$)/;
 
 /** Permission rule list injected into a session when readonly is requested. */
-const READONLY_DENY_ACTIONS = ['edit', 'write', 'delete', 'patch', 'apply_patch'];
+const READONLY_DENY_ACTIONS = [
+  'edit',
+  'write',
+  'delete',
+  'patch',
+  'apply_patch',
+  'execute',
+  'opencode_api',
+];
 const READONLY_ALLOW_ACTIONS = ['read', 'glob', 'grep', 'list'];
 
 function normalizeAction(action) {
@@ -200,7 +211,10 @@ export function parseGuardOptions(args = {}, { allowAll = false } = {}) {
 /**
  * Build the OpenCode session permission rules for a guard.
  *
- * Only the readonly profile can be expressed as static rules; fine-grained
+ * The readonly profile statically denies write and privileged actions
+ * (`execute`, `opencode_api`) while allowing read actions. In `allowedTools`
+ * mode (non-readonly), write, command, and privileged actions not listed in
+ * `allowedTools` are denied statically by default. Fine-grained
  * tool/path/command constraints are enforced at runtime by
  * `createPermissionEvaluator`.
  *
@@ -241,7 +255,7 @@ export function buildSessionPermissions(guard, dir) {
         if (guard.allowedWritePaths && isWriteAction(action)) continue;
         rules.push({ action, resource: '*', effect: 'allow' });
       }
-      for (const action of [...WRITE_ACTIONS, ...COMMAND_ACTIONS]) {
+      for (const action of [...WRITE_ACTIONS, ...COMMAND_ACTIONS, ...PRIVILEGED_ACTIONS]) {
         if (!allowed.has(action)) {
           rules.push({ action, resource: '*', effect: 'deny' });
         }
@@ -289,6 +303,14 @@ export function isReadAction(action) {
  */
 export function isCommandAction(action) {
   return COMMAND_ACTIONS.has(normalizeAction(action));
+}
+
+/**
+ * @param {unknown} action
+ * @returns {boolean} true for privileged arbitrary code/API execution actions
+ */
+export function isPrivilegedAction(action) {
+  return PRIVILEGED_ACTIONS.has(normalizeAction(action));
 }
 
 /**
@@ -359,6 +381,13 @@ export function createPermissionEvaluator(guard, { dir, fallbackPolicy = 'ask' }
 
     // Step B: readonly profile.
     if (isReadOnly) {
+      if (isPrivilegedAction(action)) {
+        return {
+          decision: 'reject',
+          reason: `privileged action "${action}" blocked by readonly profile`,
+        };
+      }
+
       if (isWriteAction(action)) {
         return {
           decision: 'reject',

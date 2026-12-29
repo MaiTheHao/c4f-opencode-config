@@ -10,6 +10,7 @@ import {
   isWriteAction,
   isReadAction,
   isCommandAction,
+  isPrivilegedAction,
   isPathAllowed,
   createPermissionEvaluator,
 } from '../src/permission-guard.js';
@@ -161,7 +162,15 @@ test('buildSessionPermissions denies writes and allows reads in readonly profile
   const rules = buildSessionPermissions(guard, '/tmp/project');
   assert.ok(Array.isArray(rules));
 
-  for (const action of ['edit', 'write', 'delete', 'patch', 'apply_patch']) {
+  for (const action of [
+    'edit',
+    'write',
+    'delete',
+    'patch',
+    'apply_patch',
+    'execute',
+    'opencode_api',
+  ]) {
     assert.ok(
       rules.some(
         (rule) =>
@@ -819,4 +828,92 @@ test('full readonly guard workflow through public API', () => {
   assert.equal(evaluate({ action: 'bash', resources: ['python3 x.py'] }).decision, 'reject');
   assert.equal(evaluate({ action: 'bash', resources: ['git status; rm -rf /'] }).decision, 'reject');
   assert.equal(evaluate({ action: 'edit', resources: ['a'] }).decision, 'reject');
+});
+
+// ---------------------------------------------------------------------------
+// Privileged actions (execute, opencode_api)
+// ---------------------------------------------------------------------------
+
+test('isPrivilegedAction identifies privileged actions case-insensitively', () => {
+  assert.equal(isPrivilegedAction(' EXECUTE '), true);
+  assert.equal(isPrivilegedAction('opencode_api'), true);
+  assert.equal(isPrivilegedAction('read'), false);
+  assert.equal(isPrivilegedAction('bash'), false);
+  assert.equal(isPrivilegedAction(null), false);
+  assert.equal(isPrivilegedAction(undefined), false);
+});
+
+test('buildSessionPermissions denies execute and opencode_api in readonly profile', () => {
+  const guard = parseGuardOptions({ permissionProfile: 'readonly' });
+  const rules = buildSessionPermissions(guard, '/tmp/project');
+  assert.ok(Array.isArray(rules));
+
+  for (const action of ['execute', 'opencode_api']) {
+    assert.ok(
+      rules.some(
+        (rule) => rule.action === action && rule.resource === '*' && rule.effect === 'deny',
+      ),
+      `expected static deny rule for ${action}`,
+    );
+  }
+});
+
+test('createPermissionEvaluator rejects execute and opencode_api in readonly profile', () => {
+  const guard = parseGuardOptions({ permissionProfile: 'readonly' });
+  const evaluate = createPermissionEvaluator(guard);
+
+  assert.deepEqual(evaluate({ action: 'execute', resources: ['code'] }), {
+    decision: 'reject',
+    reason: 'privileged action "execute" blocked by readonly profile',
+  });
+  assert.deepEqual(evaluate({ action: 'opencode_api', resources: ['session.create'] }), {
+    decision: 'reject',
+    reason: 'privileged action "opencode_api" blocked by readonly profile',
+  });
+});
+
+test('buildSessionPermissions with allowedTools:["execute"] allows execute and denies unlisted privileged/command/write actions', () => {
+  const guard = parseGuardOptions({ allowedTools: ['execute'] });
+  const rules = buildSessionPermissions(guard, '/tmp/project');
+  assert.ok(Array.isArray(rules));
+
+  assert.ok(
+    rules.some((rule) => rule.action === 'execute' && rule.resource === '*' && rule.effect === 'allow'),
+  );
+  for (const action of ['opencode_api', 'bash', 'edit']) {
+    assert.ok(
+      rules.some((rule) => rule.action === action && rule.resource === '*' && rule.effect === 'deny'),
+      `expected static deny rule for ${action}`,
+    );
+  }
+});
+
+test('createPermissionEvaluator with allowedTools:["execute"] defers execute to ask', () => {
+  const guard = parseGuardOptions({ allowedTools: ['execute'] });
+  const evaluate = createPermissionEvaluator(guard);
+
+  assert.equal(evaluate({ action: 'execute', resources: ['code'] }).decision, 'ask');
+});
+
+test('readonly combined with allowedTools:["execute"] rejects execute statically and at runtime', () => {
+  const guard = parseGuardOptions({
+    permissionProfile: 'readonly',
+    allowedTools: ['execute'],
+  });
+  const rules = buildSessionPermissions(guard, '/tmp/project');
+  assert.ok(Array.isArray(rules));
+
+  assert.equal(
+    rules.some((rule) => rule.action === 'execute' && rule.effect === 'allow'),
+    false,
+  );
+  assert.ok(
+    rules.some((rule) => rule.action === 'execute' && rule.resource === '*' && rule.effect === 'deny'),
+  );
+
+  const evaluate = createPermissionEvaluator(guard);
+  assert.deepEqual(evaluate({ action: 'execute', resources: ['code'] }), {
+    decision: 'reject',
+    reason: 'privileged action "execute" blocked by readonly profile',
+  });
 });
