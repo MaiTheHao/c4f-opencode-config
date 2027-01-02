@@ -11,7 +11,13 @@ import { waitFor } from './helpers.js';
 
 const PROXY_SCRIPT = fileURLToPath(new URL('../bin/mcp-stdio.js', import.meta.url));
 
-function createMockMcpServer({ token = 'tok-a', sessionId = 'sess-a', label = 'A' } = {}) {
+function createMockMcpServer({
+  token = 'tok-a',
+  sessionId = 'sess-a',
+  label = 'A',
+  onToolsCall = null,
+  protocolVersion = '2025-03-26',
+} = {}) {
   const records = {
     requests: [],
     initialize: [],
@@ -22,6 +28,8 @@ function createMockMcpServer({ token = 'tok-a', sessionId = 'sess-a', label = 'A
     authFailures: [],
   };
   let currentSession = sessionId;
+  let currentToken = token;
+  let failAuthOnceNext = false;
 
   const server = http.createServer(async (req, res) => {
     const chunks = [];
@@ -45,7 +53,8 @@ function createMockMcpServer({ token = 'tok-a', sessionId = 'sess-a', label = 'A
       res.end(JSON.stringify({ error: 'not found' }));
       return;
     }
-    if (req.headers.authorization !== `Bearer ${token}`) {
+    if (failAuthOnceNext || req.headers.authorization !== `Bearer ${currentToken}`) {
+      failAuthOnceNext = false;
       records.authFailures.push(req.headers.authorization);
       res.writeHead(401, { 'content-type': 'application/json', 'www-authenticate': 'Bearer realm="mock"' });
       res.end(JSON.stringify({ error: 'unauthorized' }));
@@ -76,7 +85,7 @@ function createMockMcpServer({ token = 'tok-a', sessionId = 'sess-a', label = 'A
           jsonrpc: '2.0',
           id: msg.id,
           result: {
-            protocolVersion: '2025-03-26',
+            protocolVersion,
             capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } },
             serverInfo: { name: `${label}-mock`, version: '1.0.0' },
           },
@@ -114,6 +123,10 @@ function createMockMcpServer({ token = 'tok-a', sessionId = 'sess-a', label = 'A
     }
     if (msg.method === 'tools/call') {
       records.toolsCall.push({ id: msg.id, params: msg.params, headers: req.headers });
+      if (typeof onToolsCall === 'function') {
+        const handled = await onToolsCall({ msg, req, res, records, sendJson, server });
+        if (handled) return;
+      }
       const progressToken = msg.params?._meta?.progressToken;
       if (progressToken !== undefined) {
         res.writeHead(200, {
@@ -184,6 +197,12 @@ function createMockMcpServer({ token = 'tok-a', sessionId = 'sess-a', label = 'A
     },
     setSessionId(id) {
       currentSession = id;
+    },
+    setToken(t) {
+      currentToken = t;
+    },
+    failNextAuth() {
+      failAuthOnceNext = true;
     },
   };
 }
@@ -348,12 +367,25 @@ test('stdio proxy: initialize, tools/list, SSE tools/call progress forwarding, E
   assert.ok(srv.records.initialize.length >= 1);
   assert.equal(srv.records.initialize[0].params.clientInfo.name, 'test-harness');
   assert.equal(srv.records.initialize[0].headers.authorization, 'Bearer tok-a');
+  assert.equal(
+    srv.records.initialize[0].headers['mcp-protocol-version'],
+    undefined,
+    'initialize must not send a stale MCP-Protocol-Version header',
+  );
 
   proxy.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
   await waitFor(
     () => srv.records.notifications.some((n) => n.method === 'notifications/initialized'),
     2000,
     'initialized notification forwarded',
+  );
+  const initializedRecord = srv.records.notifications.find(
+    (n) => n.method === 'notifications/initialized',
+  );
+  assert.equal(
+    initializedRecord.headers['mcp-protocol-version'],
+    '2025-03-26',
+    'negotiated protocol version forwarded on subsequent requests',
   );
 
   proxy.send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
@@ -363,6 +395,7 @@ test('stdio proxy: initialize, tools/list, SSE tools/call progress forwarding, E
   const listRecord = srv.records.toolsList.find((r) => r.id === 2);
   assert.ok(listRecord);
   assert.equal(listRecord.headers['mcp-session-id'], 'sess-a');
+  assert.equal(listRecord.headers['mcp-protocol-version'], '2025-03-26');
 
   proxy.send({
     jsonrpc: '2.0',
@@ -389,6 +422,7 @@ test('stdio proxy: initialize, tools/list, SSE tools/call progress forwarding, E
   const callRecord = srv.records.toolsCall.find((r) => r.id === 3);
   assert.ok(callRecord);
   assert.equal(callRecord.headers['mcp-session-id'], 'sess-a');
+  assert.equal(callRecord.headers['mcp-protocol-version'], '2025-03-26');
   assert.equal(callRecord.params.name, 'echo');
 
   // No unexpected parse errors or spurious ids.
@@ -436,7 +470,12 @@ test('stdio proxy: transparent reconnect on daemon restart (new port/token, re-i
 
   // Simulate daemon restart: old server goes away, new server on new port + token.
   await srvA.close();
-  const srvB = createMockMcpServer({ token: 'tok-b', sessionId: 'sess-b', label: 'B' });
+  const srvB = createMockMcpServer({
+    token: 'tok-b',
+    sessionId: 'sess-b',
+    label: 'B',
+    protocolVersion: '2025-06-18',
+  });
   await srvB.listen();
   t.after(() => stopServer(srvB));
   await writeProxyState(stateFile, { port: srvB.port, token: 'tok-b' });
@@ -451,13 +490,27 @@ test('stdio proxy: transparent reconnect on daemon restart (new port/token, re-i
   assert.equal(srvB.records.initialize[0].params.clientInfo.name, 'test-harness');
   assert.equal(srvB.records.initialize[0].params.protocolVersion, '2025-03-26');
   assert.equal(srvB.records.initialize[0].headers.authorization, 'Bearer tok-b');
+  assert.equal(
+    srvB.records.initialize[0].headers['mcp-protocol-version'],
+    undefined,
+    're-initialize must not send a stale protocol version header',
+  );
   assert.ok(
     srvB.records.notifications.some((n) => n.method === 'notifications/initialized'),
     'proxy sent notifications/initialized after transparent re-init',
   );
+  const reinitNotif = srvB.records.notifications.find(
+    (n) => n.method === 'notifications/initialized',
+  );
+  assert.equal(
+    reinitNotif.headers['mcp-protocol-version'],
+    '2025-06-18',
+    'protocol version negotiated by re-initialize is used on subsequent requests',
+  );
   const retried = srvB.records.toolsList.find((r) => r.id === 3);
   assert.ok(retried, 'original request retried once on new server');
   assert.equal(retried.headers['mcp-session-id'], 'sess-b');
+  assert.equal(retried.headers['mcp-protocol-version'], '2025-06-18');
 
   assert.deepEqual(
     proxy.lines.filter((m) => m.id !== undefined).map((m) => m.id).sort((a, b) => a - b),
@@ -547,4 +600,349 @@ test('stdio proxy: SIGINT closes remote session with DELETE', async (t) => {
     'DELETE on SIGINT',
   );
   await proxy.waitExit(3000);
+});
+
+test('stdio proxy: 404 before execution is retried after reconnect for side-effecting calls', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'opencode-mcp-proxy-404-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateFile = join(dir, 'mcp-server.json');
+  const srv = createMockMcpServer({ token: 'tok-a', sessionId: 'sess-a' });
+  await srv.listen();
+  t.after(() => stopServer(srv));
+  await writeProxyState(stateFile, { port: srv.port, token: 'tok-a' });
+
+  const proxy = startProxy(t, {
+    OPENCODE_MCP_STATE_FILE: stateFile,
+    OPENCODE_SERVICE_STATE_FILE: join(dir, 'service.json'),
+    XDG_STATE_HOME: join(dir, 'xdg'),
+  });
+
+  proxy.send({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'h', version: '1' } },
+  });
+  await proxy.waitForLine((m) => m.id === 1, 5000, 'initialize');
+
+  // Rotate the server-side session so the proxy's stale session gets 404
+  // before proto.handleRequest runs.
+  srv.setSessionId('sess-b');
+  proxy.send({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'opencode_run', arguments: { prompt: 'side effect', sessionID: 'ses_1' } },
+  });
+  const res = await proxy.waitForLine((m) => m.id === 2, 6000, 'retried side-effecting call');
+  assert.equal(res.error, undefined);
+  assert.equal(res.result.isError, false);
+  const calls = srv.records.toolsCall.filter((r) => r.id === 2);
+  assert.equal(calls.length, 1, 'side-effecting call executed exactly once after 404 recovery');
+  assert.equal(calls[0].headers['mcp-session-id'], 'sess-b');
+  assert.equal(proxy.lines.filter((m) => m.id === 2).length, 1);
+});
+
+test('stdio proxy: 401 before execution is retried after reconnect for side-effecting calls', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'opencode-mcp-proxy-401-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateFile = join(dir, 'mcp-server.json');
+  const srv = createMockMcpServer({ token: 'tok-a', sessionId: 'sess-a' });
+  await srv.listen();
+  t.after(() => stopServer(srv));
+  await writeProxyState(stateFile, { port: srv.port, token: 'tok-a' });
+
+  const proxy = startProxy(t, {
+    OPENCODE_MCP_STATE_FILE: stateFile,
+    OPENCODE_SERVICE_STATE_FILE: join(dir, 'service.json'),
+    XDG_STATE_HOME: join(dir, 'xdg'),
+  });
+  proxy.send({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'h', version: '1' } },
+  });
+  await proxy.waitForLine((m) => m.id === 1, 5000, 'initialize');
+
+  srv.failNextAuth();
+  proxy.send({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'opencode_run', arguments: { prompt: 'side effect', sessionID: 'ses_1' } },
+  });
+  const res = await proxy.waitForLine((m) => m.id === 2, 6000, 'retried call after 401');
+  assert.equal(res.error, undefined);
+  assert.ok(srv.records.authFailures.length >= 1);
+  const calls = srv.records.toolsCall.filter((r) => r.id === 2);
+  assert.equal(calls.length, 1, 'side-effecting call executed exactly once after 401 recovery');
+  assert.equal(proxy.lines.filter((m) => m.id === 2).length, 1);
+});
+
+test('stdio proxy: safe network drop retries tools/list and opencode_catalog', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'opencode-mcp-proxy-safe-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateFile = join(dir, 'mcp-server.json');
+  let catalogAttempts = 0;
+  const srv = createMockMcpServer({
+    token: 'tok-a',
+    sessionId: 'sess-a',
+    onToolsCall: ({ msg, res, sendJson }) => {
+      if (msg.params?.name !== 'opencode_catalog') return false;
+      catalogAttempts += 1;
+      if (catalogAttempts === 1) {
+        res.destroy();
+        return true;
+      }
+      sendJson({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          content: [{ type: 'text', text: '{}' }],
+          structuredContent: {},
+          isError: false,
+        },
+      });
+      return true;
+    },
+  });
+  await srv.listen();
+  t.after(() => stopServer(srv));
+  await writeProxyState(stateFile, { port: srv.port, token: 'tok-a' });
+
+  const proxy = startProxy(t, {
+    OPENCODE_MCP_STATE_FILE: stateFile,
+    OPENCODE_SERVICE_STATE_FILE: join(dir, 'service.json'),
+    XDG_STATE_HOME: join(dir, 'xdg'),
+  });
+  proxy.send({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'h', version: '1' } },
+  });
+  await proxy.waitForLine((m) => m.id === 1, 5000, 'initialize');
+
+  proxy.send({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'opencode_catalog', arguments: {} },
+  });
+  const res = await proxy.waitForLine((m) => m.id === 2, 8000, 'opencode_catalog after drop');
+  assert.equal(res.error, undefined);
+  assert.equal(catalogAttempts, 2, 'safe tools/call retried once after network drop');
+  assert.equal(proxy.lines.filter((m) => m.id === 2).length, 1);
+});
+
+test('stdio proxy: side-effecting opencode_run is NOT retried after a network drop', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'opencode-mcp-proxy-unsafe-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateFile = join(dir, 'mcp-server.json');
+  let runAttempts = 0;
+  const srv = createMockMcpServer({
+    token: 'tok-a',
+    sessionId: 'sess-a',
+    onToolsCall: ({ msg, res }) => {
+      if (msg.params?.name !== 'opencode_run') return false;
+      runAttempts += 1;
+      res.destroy();
+      return true;
+    },
+  });
+  await srv.listen();
+  t.after(() => stopServer(srv));
+  await writeProxyState(stateFile, { port: srv.port, token: 'tok-a' });
+
+  const proxy = startProxy(t, {
+    OPENCODE_MCP_STATE_FILE: stateFile,
+    OPENCODE_SERVICE_STATE_FILE: join(dir, 'service.json'),
+    XDG_STATE_HOME: join(dir, 'xdg'),
+  });
+  proxy.send({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'h', version: '1' } },
+  });
+  await proxy.waitForLine((m) => m.id === 1, 5000, 'initialize');
+
+  proxy.send({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'opencode_run', arguments: { prompt: 'do not duplicate', sessionID: 'ses_1' } },
+  });
+  const res = await proxy.waitForLine((m) => m.id === 2, 5000, 'network-drop error');
+  assert.equal(res.error?.code, -32001);
+  assert.match(res.error.message, /opencode_session/);
+  assert.match(res.error.message, /duplicate|inspect/i);
+  assert.equal(runAttempts, 1, 'side-effecting call must not be retried after network drop');
+  assert.equal(srv.records.initialize.length, 1, 'no reconnect attempt for unsafe retry');
+  assert.equal(proxy.lines.filter((m) => m.id === 2).length, 1);
+});
+
+test('stdio proxy: notifications/cancelled aborts local inflight request and is forwarded upstream', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'opencode-mcp-proxy-cancel-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateFile = join(dir, 'mcp-server.json');
+  let serverClosed = false;
+  let resolveClosed;
+  const serverClosedPromise = new Promise((resolve) => {
+    resolveClosed = resolve;
+  });
+  const srv = createMockMcpServer({
+    token: 'tok-a',
+    sessionId: 'sess-a',
+    onToolsCall: ({ msg, res }) => {
+      if (msg.params?.name !== 'opencode_run') return false;
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          serverClosed = true;
+          resolveClosed();
+        }
+      });
+      return true; // hang until client aborts
+    },
+  });
+  await srv.listen();
+  t.after(() => stopServer(srv));
+  await writeProxyState(stateFile, { port: srv.port, token: 'tok-a' });
+
+  const proxy = startProxy(t, {
+    OPENCODE_MCP_STATE_FILE: stateFile,
+    OPENCODE_SERVICE_STATE_FILE: join(dir, 'service.json'),
+    XDG_STATE_HOME: join(dir, 'xdg'),
+  });
+  proxy.send({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'h', version: '1' } },
+  });
+  await proxy.waitForLine((m) => m.id === 1, 5000, 'initialize');
+
+  proxy.send({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'opencode_run', arguments: { prompt: 'cancel me', sessionID: 'ses_1' } },
+  });
+  await waitFor(
+    () => srv.records.toolsCall.some((r) => r.id === 2),
+    3000,
+    'server received inflight call',
+  );
+
+  proxy.send({
+    jsonrpc: '2.0',
+    method: 'notifications/cancelled',
+    params: { requestId: 2, reason: 'user cancelled' },
+  });
+
+  await Promise.race([
+    serverClosedPromise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('inflight fetch was not aborted')), 3000)),
+  ]);
+  assert.equal(serverClosed, true);
+  await waitFor(
+    () => srv.records.notifications.some((n) => n.method === 'notifications/cancelled'),
+    3000,
+    'cancelled notification forwarded upstream',
+  );
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(
+    proxy.lines.some((m) => m.id === 2),
+    false,
+    'cancelled request produces no response',
+  );
+});
+
+test('stdio proxy: rejects lines by UTF-8 byte length rather than string length', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'opencode-mcp-proxy-utf8-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const proxy = startProxy(t, {
+    OPENCODE_MCP_STATE_FILE: join(dir, 'does-not-exist.json'),
+    OPENCODE_SERVICE_STATE_FILE: join(dir, 'service.json'),
+    XDG_STATE_HOME: join(dir, 'xdg'),
+  });
+
+  // 3-byte UTF-8 chars: byte length exceeds MAX_LINE_BYTES (4 MiB) while string length does not.
+  const chars = Math.ceil((4 * 1024 * 1024) / 3) + 1;
+  const line = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 9,
+    method: 'ping',
+    params: { pad: '中'.repeat(chars) },
+  });
+  assert.ok(line.length < 4 * 1024 * 1024, 'string length must stay below the byte limit');
+  assert.ok(
+    Buffer.byteLength(line, 'utf8') > 4 * 1024 * 1024,
+    'UTF-8 byte length must exceed the byte limit',
+  );
+  proxy.child.stdin.write(`${line}\n`);
+
+  const err = await proxy.waitForLine(
+    (m) => m.error?.message === 'Request too large',
+    8000,
+    'oversized UTF-8 line error',
+  );
+  assert.equal(err.id, null);
+  assert.equal(err.error?.code, -32600);
+});
+
+test('stdio proxy: shutdown deadline bounds waitInflight and aborts stuck requests', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'opencode-mcp-proxy-shutdown-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateFile = join(dir, 'mcp-server.json');
+  const srv = createMockMcpServer({
+    token: 'tok-a',
+    sessionId: 'sess-a',
+    onToolsCall: ({ msg }) => {
+      if (msg.params?.name !== 'opencode_run') return false;
+      return true; // hang forever
+    },
+  });
+  await srv.listen();
+  t.after(() => stopServer(srv));
+  await writeProxyState(stateFile, { port: srv.port, token: 'tok-a' });
+
+  const proxy = startProxy(t, {
+    OPENCODE_MCP_STATE_FILE: stateFile,
+    OPENCODE_SERVICE_STATE_FILE: join(dir, 'service.json'),
+    XDG_STATE_HOME: join(dir, 'xdg'),
+    OPENCODE_MCP_SHUTDOWN_DEADLINE_MS: '400',
+  });
+  proxy.send({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'h', version: '1' } },
+  });
+  await proxy.waitForLine((m) => m.id === 1, 5000, 'initialize');
+
+  proxy.send({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'opencode_run', arguments: { prompt: 'hang', sessionID: 'ses_1' } },
+  });
+  await waitFor(
+    () => srv.records.toolsCall.some((r) => r.id === 2),
+    3000,
+    'server received hanging call',
+  );
+
+  const started = Date.now();
+  proxy.child.stdin.end();
+  const code = await proxy.waitExit(4000);
+  const elapsed = Date.now() - started;
+  assert.equal(code, 0);
+  assert.ok(elapsed >= 150, `shutdown aborted inflight too early (${elapsed}ms)`);
+  assert.ok(elapsed < 2500, `shutdown exceeded deadline (${elapsed}ms)`);
+  assert.ok(
+    srv.records.delete.some((d) => d.sessionId === 'sess-a'),
+    'remote DELETE still runs after deadline',
+  );
 });

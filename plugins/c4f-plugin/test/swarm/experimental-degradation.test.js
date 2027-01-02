@@ -668,3 +668,36 @@ test('registerHooks dispose is safe and idempotent across registration outcomes'
     await assert.doesNotReject(() => noop.dispose());
   }
 });
+
+test('per-channel unread marker distinguishes channels with same head and seen', async () => {
+  const { ctx, hooks } = makeCtx();
+  const resolved = { 'ses-a': { space: 'sw-1', member: peer() } };
+  let unread = { headSeq: 6, seenSeq: 5, channel: 'alerts' };
+  const registration = registerHooks(ctx, makeDeps({
+    resolved,
+    unread: () => unread,
+  }));
+  await registration.ready;
+
+  const first = contextEvent('ses-a');
+  await hooks.context(first);
+  assert.deepEqual(first.messages[0].content.at(-1), {
+    type: 'text',
+    text: noticeOf(6, 5),
+  });
+
+  // Identical head/seen on another channel is not deduped by the old marker.
+  unread = { headSeq: 6, seenSeq: 5, channel: 'main' };
+  const second = contextEvent('ses-a');
+  await hooks.context(second);
+  assert.deepEqual(second.messages[0].content.at(-1), {
+    type: 'text',
+    text: noticeOf(6, 5),
+  });
+
+  // Repeating the same channel marker is still deduped.
+  const third = contextEvent('ses-a');
+  await hooks.context(third);
+  assert.deepEqual(third.messages[0].content, [{ type: 'text', text: 'hello' }]);
+  await registration.dispose();
+});

@@ -329,7 +329,10 @@ const EXPECTED_TOOL_SCHEMAS = {
   swarm: {
     required: ['action'],
     properties: {
-      action: { type: 'string', enum: ['status', 'models', 'title', 'add', 'kill', 'model', 'channel'] },
+      action: {
+        type: 'string',
+        enum: ['status', 'models', 'title', 'add', 'kill', 'model', 'channel', 'task', 'inspect'],
+      },
       name: { type: 'string' },
       n: { type: 'integer', minimum: 1 },
       tasks: { type: 'array', items: { type: 'string' } },
@@ -342,6 +345,14 @@ const EXPECTED_TOOL_SCHEMAS = {
       discard_changes: { type: 'boolean' },
       all: { type: 'boolean' },
       op: { type: 'string', enum: ['create', 'archive', 'subscribe', 'unsubscribe', 'list'] },
+      task_op: {
+        type: 'string',
+        enum: [
+          'create', 'accept', 'list', 'get', 'claim', 'complete',
+          'approve', 'reject', 'fail', 'release', 'cancel', 'land',
+        ],
+      },
+      task: { type: 'object' },
       channel: { type: 'string' },
       topic: { type: 'string' },
       title: { type: 'string' },
@@ -448,7 +459,7 @@ test('toolsSchemasStayMinimalAndPreserveEnumsAndRequired', () => {
   }
   const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
   assert.deepEqual(byName.swarm.input.properties.action.enum, [
-    'status', 'models', 'title', 'add', 'kill', 'model', 'channel',
+    'status', 'models', 'title', 'add', 'kill', 'model', 'channel', 'task', 'inspect',
   ]);
   assert.deepEqual(byName.swarm.input.properties.workspace.enum, ['inherit', 'share']);
   assert.deepEqual(byName.swarm.input.properties.op.enum, [

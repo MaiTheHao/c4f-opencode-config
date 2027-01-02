@@ -419,3 +419,322 @@ test('sleeping fake git is killed on per-call timeout and fails fast', async (t)
   const prepareElapsed = Date.now() - startedPrepare;
   assert.ok(prepareElapsed < 2000, `prepare timeout too slow: ${prepareElapsed}ms`);
 });
+
+test('prepareReplacesStaleMergedBranchAndPreservesUnmergedBranch', async (t) => {
+  const repo = await initRepo(t);
+  const workspaceRoot = await makeWorkspaceRoot(t);
+  const manager = createWorkspaceManager({ rootDir: repo, workspaceRoot });
+  const space = 'sw-test-stale';
+
+  // Simulate a crash that left a merged branch behind with no worktree.
+  await git(['branch', `swarm/${space}/stalepeer`, 'HEAD'], repo);
+  const prepared = await manager.prepare({
+    space,
+    mode: 'share',
+    name: 'stalepeer',
+    rootDir: repo,
+  });
+  assert.equal(prepared.mode, 'share');
+  assert.equal(await pathExists(prepared.path), true);
+  assert.equal(await branchExists(repo, `swarm/${space}/stalepeer`), true);
+
+  // An unmerged branch without a worktree must never be deleted.
+  const baseBranch = (await git(['-C', repo, 'rev-parse', '--abbrev-ref', 'HEAD'])).trim();
+  await git(['-C', repo, 'checkout', '-b', `swarm/${space}/unmerged`], repo);
+  await writeFile(join(repo, 'unmerged.txt'), 'work\n');
+  await git(['-C', repo, 'add', '.'], repo);
+  await git(['-C', repo, 'commit', '-m', 'unmerged work'], repo);
+  const unmergedSha = (await git(['-C', repo, 'rev-parse', 'HEAD'])).trim();
+  await git(['-C', repo, 'checkout', baseBranch], repo);
+
+  await assert.rejects(
+    () => manager.prepare({ space, mode: 'share', name: 'unmerged', rootDir: repo }),
+    (err) => err.code === 'DELIVERY_FAILED',
+  );
+  assert.equal(await branchExists(repo, `swarm/${space}/unmerged`), true);
+  assert.equal(
+    (await git(['-C', repo, 'rev-parse', `swarm/${space}/unmerged`])).trim(),
+    unmergedSha,
+  );
+});
+
+test('inspectDetailedReportsDiffStatsAndCleanMergeability', async (t) => {
+  const repo = await initRepo(t);
+  const workspaceRoot = await makeWorkspaceRoot(t);
+  const manager = createWorkspaceManager({ rootDir: repo, workspaceRoot });
+  const space = 'sw-test-detail';
+  const prepared = await manager.prepare({
+    space,
+    mode: 'share',
+    name: 'peer1',
+    rootDir: repo,
+  });
+  await writeFile(join(prepared.path, 'feature.txt'), 'feature\n');
+  await git(['add', '.'], prepared.path);
+  await git(['commit', '-m', 'feature'], prepared.path);
+
+  const info = await manager.inspectDetailed({
+    space,
+    mode: 'share',
+    name: 'peer1',
+    path: prepared.path,
+    rootDir: repo,
+  });
+  assert.equal(info.dirty, false);
+  assert.equal(info.unmerged, true);
+  assert.equal(typeof info.head, 'string');
+  assert.equal(info.aheadCount, 1);
+  assert.deepEqual(info.changedFiles, ['feature.txt']);
+  assert.match(info.diffStat, /feature\.txt/);
+  assert.equal(info.mergeable, true);
+  assert.deepEqual(info.conflictFiles, []);
+});
+
+test('inspectDetailedDetectsMergeConflicts', async (t) => {
+  const repo = await initRepo(t);
+  const workspaceRoot = await makeWorkspaceRoot(t);
+  const manager = createWorkspaceManager({ rootDir: repo, workspaceRoot });
+  const space = 'sw-test-conflict';
+  const prepared = await manager.prepare({
+    space,
+    mode: 'share',
+    name: 'peer1',
+    rootDir: repo,
+  });
+  await writeFile(join(prepared.path, 'README.md'), 'peer change\n');
+  await git(['add', '.'], prepared.path);
+  await git(['commit', '-m', 'peer edit'], prepared.path);
+
+  await writeFile(join(repo, 'README.md'), 'main change\n');
+  await git(['add', '.'], repo);
+  await git(['commit', '-m', 'main edit'], repo);
+
+  const info = await manager.inspectDetailed({
+    space,
+    mode: 'share',
+    name: 'peer1',
+    path: prepared.path,
+    rootDir: repo,
+  });
+  assert.equal(info.aheadCount, 1);
+  assert.deepEqual(info.changedFiles, ['README.md']);
+  assert.match(info.diffStat, /README\.md/);
+  assert.equal(info.mergeable, false);
+  assert.deepEqual(info.conflictFiles, ['README.md']);
+  assert.equal(info.dirty, false);
+  assert.equal(info.unmerged, true);
+});
+
+test('crashSafeKillReleasesOwnedTasksAndSurvivesCleanupErrors', async (t) => {
+  const repo = await initRepo(t);
+  const backendRoot = await mkdtemp(join(tmpdir(), 'c4f-ws-kill-'));
+  t.after(() => rm(backendRoot, { recursive: true, force: true }));
+  const backend = createSqliteBoardBackend({ root: backendRoot });
+  t.after(() => backend.close());
+  const wakeEngine = createWakeEngine({ backend });
+  const runtime = {
+    async createPeerSession() {
+      return { sessionID: 'ses-x', workspacePath: repo };
+    },
+    async briefPeer() {},
+    async wakeMember() {},
+    async sendPrompt() {},
+    async interruptTurn() {},
+    async resolveModel() {
+      return undefined;
+    },
+    async switchModel() {},
+    async listModels() {
+      return [];
+    },
+    async listPrimaryAgents() {
+      return [];
+    },
+    peekPrimaryAgents() {
+      return [];
+    },
+    async resolveAgentId(id) {
+      return id;
+    },
+  };
+  const workspaceManager = {
+    async prepare(input) {
+      return {
+        mode: 'share',
+        path: join(backendRoot, 'ws', input.name),
+        branch: `swarm/${input.space}/${input.name}`,
+        rootDir: repo,
+      };
+    },
+    async inspect() {
+      return { dirty: false, unmerged: false, head: null };
+    },
+    async cleanup() {
+      throw new Error('cleanup boom');
+    },
+  };
+  const service = createBoardService({
+    backend,
+    wakeEngine,
+    peerRuntime: runtime,
+    workspaceManager,
+    rateLimiter: { check() { return true; } },
+    rootDir: repo,
+  });
+  const started = await service.ensureCoordinator({ sessionID: 'ses-owner' });
+  const space = started.space.id;
+  backend.transaction(() => {
+    backend.roster(space).put({
+      name: 'peer1',
+      sessionID: 'ses-peer1',
+      model: null,
+      wakeMode: 'mentions',
+      state: MEMBER_STATE.WORKING,
+      waitSince: null,
+      lastReadSeq: 0,
+      lastNudgedSeq: 0,
+      killed: false,
+      addedBy: 'coordinator',
+      workspace: 'share',
+      workspacePath: join(backendRoot, 'ws', 'peer1'),
+    });
+    backend.channels(space).subscribe('main', 'peer1', 0, { home: true });
+  });
+  const taskStore = backend.tasks(space);
+  const task = taskStore.create({ title: 'owned work' });
+  taskStore.claim(task.id, { member: 'peer1' });
+  const deliveryStore = backend.deliveries(space);
+  const delivery = deliveryStore.enqueue({ seq: 1, memberId: 'peer1' });
+
+  const result = await service.swarm(space, 'coordinator', {
+    action: 'kill',
+    name: 'peer1',
+  });
+  assert.deepEqual(result.killed, ['peer1']);
+  assert.deepEqual(result.releasedTasks, [task.id]);
+  assert.equal(Array.isArray(result.cleanupWarnings), true);
+  assert.equal(result.cleanupWarnings.length, 1);
+  assert.match(result.cleanupWarnings[0].message, /cleanup boom/);
+  assert.equal(backend.roster(space).get('peer1').killed, true);
+  assert.equal(backend.roster(space).get('peer1').state, MEMBER_STATE.KILLED);
+  const killedMember = backend.roster(space).get('peer1');
+  assert.equal(killedMember.cleanupState, 'failed');
+  assert.match(killedMember.cleanupError, /cleanup boom/);
+  const cleanupPending = backend.roster(space).listCleanupPending();
+  assert.deepEqual(cleanupPending.map((member) => member.name), ['peer1']);
+  const released = taskStore.get(task.id);
+  assert.equal(released.status, 'ready');
+  assert.equal(released.owner, null);
+  assert.equal(deliveryStore.get(delivery.id).state, 'dead');
+});
+
+test('prepareRemovesOrphanEmptyWorkspaceDirBeforeWorktreeAdd', async (t) => {
+  const repo = await initRepo(t);
+  const workspaceRoot = await makeWorkspaceRoot(t);
+  const manager = createWorkspaceManager({ rootDir: repo, workspaceRoot });
+  const space = 'sw-test-orphan';
+  const orphan = join(workspaceRoot, space, 'peer1');
+  await mkdir(orphan, { recursive: true });
+
+  const prepared = await manager.prepare({
+    space,
+    mode: 'share',
+    name: 'peer1',
+    rootDir: repo,
+  });
+  assert.equal(prepared.mode, 'share');
+  assert.equal(prepared.path, orphan);
+  assert.equal(await pathExists(prepared.path), true);
+  assert.equal(await branchExists(repo, `swarm/${space}/peer1`), true);
+
+  const cleaned = await manager.cleanup({
+    space,
+    mode: 'share',
+    name: 'peer1',
+    path: prepared.path,
+    rootDir: repo,
+  });
+  assert.deepEqual(cleaned, { removed: true });
+});
+
+test('handleKillRecordsCleanupDoneOnSuccessfulCleanup', async (t) => {
+  const repo = await initRepo(t);
+  const workspaceRoot = await makeWorkspaceRoot(t);
+  const backendRoot = await mkdtemp(join(tmpdir(), 'c4f-ws-kill-done-'));
+  t.after(() => rm(backendRoot, { recursive: true, force: true }));
+  const manager = createWorkspaceManager({ rootDir: repo, workspaceRoot });
+  const backend = createSqliteBoardBackend({ root: backendRoot });
+  t.after(() => backend.close());
+  const wakeEngine = createWakeEngine({ backend });
+  const runtime = {
+    async createPeerSession() {
+      return { sessionID: 'ses-x', workspacePath: workspaceRoot };
+    },
+    async briefPeer() {},
+    async wakeMember() {},
+    async sendPrompt() {},
+    async interruptTurn() {},
+    async resolveModel() {
+      return undefined;
+    },
+    async switchModel() {},
+    async listModels() {
+      return [];
+    },
+    async listPrimaryAgents() {
+      return [];
+    },
+    peekPrimaryAgents() {
+      return [];
+    },
+    async resolveAgentId(id) {
+      return id;
+    },
+  };
+  const service = createBoardService({
+    backend,
+    wakeEngine,
+    peerRuntime: runtime,
+    workspaceManager: manager,
+    rateLimiter: { check() { return true; } },
+    rootDir: repo,
+  });
+  const started = await service.ensureCoordinator({ sessionID: 'ses-owner' });
+  const space = started.space.id;
+  const prepared = await manager.prepare({
+    space,
+    mode: 'share',
+    name: 'peer1',
+    rootDir: repo,
+  });
+  backend.transaction(() => {
+    backend.roster(space).put({
+      name: 'peer1',
+      sessionID: 'ses-peer1',
+      model: null,
+      wakeMode: 'mentions',
+      state: MEMBER_STATE.WORKING,
+      waitSince: null,
+      lastReadSeq: 0,
+      lastNudgedSeq: 0,
+      killed: false,
+      addedBy: 'coordinator',
+      workspace: 'share',
+      workspacePath: prepared.path,
+    });
+    const channels = backend.channels(space);
+    channels.subscribe('main', 'peer1', 0, { home: true });
+    channels.advanceRead('peer1', 'main', 1, 1000);
+  });
+
+  const killed = await service.swarm(space, 'coordinator', {
+    action: 'kill',
+    name: 'peer1',
+  });
+  assert.deepEqual(killed.killed, ['peer1']);
+  const member = backend.roster(space).get('peer1');
+  assert.equal(member.cleanupState, 'done');
+  assert.equal(member.cleanupError, null);
+  assert.deepEqual(backend.roster(space).listCleanupPending(), []);
+  assert.deepEqual(backend.channels(space).getReads('peer1'), {});
+});

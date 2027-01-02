@@ -18,7 +18,12 @@ import { createBoardService } from '../../src/modules/swarm/core/board-service.j
 import { canonicalBoardFile, legacyBoardFile } from '../../src/modules/swarm/adapters/storage-sqlite/database.js';
 import * as prompts from '../../src/modules/swarm/adapters/opencode-plugin/prompts.js';
 import * as swarmModule from '../../src/modules/swarm/index.js';
-import { MEMBER_STATE } from '../../src/modules/swarm/contract/constants.js';
+import {
+  ACTOR_TYPE,
+  CLEANUP_STATE,
+  DELIVERY_STATE,
+  MEMBER_STATE,
+} from '../../src/modules/swarm/contract/constants.js';
 import { BOARD_SCHEMA_VERSION, PROMPT_METADATA_VERSION } from '../../src/modules/swarm/contract/version.js';
 import { LIMITS } from '../../src/modules/swarm/contract/board-schemas.js';
 import { PLUGIN_ID } from '../../src/modules/swarm/bootstrap/plugin.js';
@@ -360,7 +365,7 @@ test('event recovery wait timer is unref-ed and cleared on dispose', async () =>
 test('existing board database is rehydrated on activation', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'c4f-lazy-rehydrate-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  // Seed an existing v3 database in the canonical location.
+  // Seed an existing v4 database in the canonical location.
   const seededBackend = createSqliteBoardBackend({ root });
   seededBackend.spaces.create('sw-existing');
   seededBackend.channels('sw-existing').ensureMain();
@@ -469,11 +474,27 @@ test('plugin setup diagnostics are recorded structurally and dispose is idempote
 
 test('naming and contract constants are canonical', () => {
   assert.equal(PLUGIN_ID, 'swarm');
-  assert.equal(BOARD_SCHEMA_VERSION, 3);
+  assert.equal(BOARD_SCHEMA_VERSION, 4);
   assert.equal(PROMPT_METADATA_VERSION, 1);
   assert.equal(LIMITS.readBoardMaxBytes, 65536);
   assert.equal(LIMITS.readBoardMessageTextChars, 2000);
   assert.equal(LIMITS.sqliteBusyTimeoutMs, 1000);
+  assert.deepEqual(DELIVERY_STATE, {
+    PENDING: 'pending',
+    IN_FLIGHT: 'in_flight',
+    DELIVERED: 'delivered',
+    DEAD: 'dead',
+  });
+  assert.equal('FAILED' in DELIVERY_STATE, false);
+  assert.deepEqual(CLEANUP_STATE, {
+    NONE: 'none',
+    PENDING: 'pending',
+    DONE: 'done',
+    FAILED: 'failed',
+  });
+  assert.deepEqual(Object.values(ACTOR_TYPE).sort(), [
+    'ci', 'owner', 'peer', 'system', 'ui', 'user',
+  ]);
 });
 
 test('closing a space clears active membership and hooks stay zero-SQL for it', async (t) => {

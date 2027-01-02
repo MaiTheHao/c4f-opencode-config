@@ -19,6 +19,7 @@ import { recordSessionGuard, recordSessionStart } from '../session-telemetry.js'
 import {
   buildQuotaHint,
   classifyQuotaError,
+  clearModelCooldown,
   parseFallbackModels,
 } from '../quota-handler.js';
 import {
@@ -26,6 +27,7 @@ import {
   buildSessionEnrichment,
   copyExtraFields,
   createCandidateState,
+  interruptOrphanedSession,
   markCandidateFailed,
   nextCandidate,
   optionalString,
@@ -288,7 +290,7 @@ export default async function runTool(args = {}, context = {}) {
   };
 
   const candidateState = createCandidateState(modelArg, fallbackModels);
-  const fallbackAttempts = [];
+  const fallbackAttempts = candidateState.attempts;
 
   for (;;) {
     const next = nextCandidate(candidateState);
@@ -298,6 +300,7 @@ export default async function runTool(args = {}, context = {}) {
     const out = await executeAttempt(candidate);
     if (!out.quota) {
       if (canon) candidateState.tried.add(canon);
+      if (candidate.raw) clearModelCooldown(candidate.raw);
       const payload = out.payload;
       if (fallbackAttempts.length > 0) {
         payload.fallbackUsed = true;
@@ -321,7 +324,12 @@ export default async function runTool(args = {}, context = {}) {
 
     markCandidateFailed(candidateState, canon);
     const hasMore = candidateState.candidateIdx < candidateState.candidates.length;
-    if (hasMore) continue;
+    if (hasMore) {
+      if (fallbackModels.length > 0) {
+        interruptOrphanedSession(bridge, out.sessionID);
+      }
+      continue;
+    }
 
     const now = Date.now();
     const failurePayload = out.payload

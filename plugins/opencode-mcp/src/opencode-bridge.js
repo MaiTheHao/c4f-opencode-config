@@ -308,16 +308,59 @@ const CATALOG_CTX_METHODS = {
   mcp: ['mcp', 'list'],
 };
 
+function combineAbortSignals(timeoutMs, callerSignal) {
+  const signals = [];
+  if (callerSignal) signals.push(callerSignal);
+  if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      signals.push(AbortSignal.timeout(timeoutMs));
+    }
+  }
+  if (signals.length === 0) return undefined;
+  if (signals.length === 1) return signals[0];
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
+    return AbortSignal.any(signals);
+  }
+  const ac = new AbortController();
+  for (const sig of signals) {
+    if (sig.aborted) {
+      try {
+        ac.abort(sig.reason);
+      } catch {
+        ac.abort();
+      }
+      return ac.signal;
+    }
+    sig.addEventListener(
+      'abort',
+      () => {
+        try {
+          ac.abort(sig.reason);
+        } catch {
+          ac.abort();
+        }
+      },
+      { once: true },
+    );
+  }
+  return ac.signal;
+}
+
 export function createOpenCodeBridge({
   ctx = null,
   config = {},
   env = process.env,
   fetchImpl = null,
+  bridgeTimeoutMs = null,
 } = {}) {
   const serviceStateFile = (typeof config?.serviceStateFile === 'string' && config.serviceStateFile)
     ? config.serviceStateFile
     : resolveServiceStateFile(env || process.env);
   const doFetch = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch;
+  const rawTimeoutMs = bridgeTimeoutMs ?? config?.bridgeTimeoutMs;
+  const parsedTimeoutMs = Number(rawTimeoutMs);
+  const defaultBridgeTimeoutMs =
+    Number.isFinite(parsedTimeoutMs) && parsedTimeoutMs > 0 ? parsedTimeoutMs : 30_000;
 
   let cachedService = null;
   let cachedKey = null;
@@ -350,7 +393,7 @@ export function createOpenCodeBridge({
     return encodeURIComponent(String(sessionID));
   }
 
-  async function apiRequest(method, apiPath, { query, body, signal } = {}) {
+  async function apiRequest(method, apiPath, { query, body, signal, timeoutMs } = {}) {
     const info = await getServiceInfo();
     if (!info || !info.url) {
       throw new OpenCodeBridgeError(
@@ -395,27 +438,83 @@ export function createOpenCodeBridge({
     }
 
     const methodUpper = String(method ?? 'GET').toUpperCase();
+    const isEventStream = suffix.startsWith('/api/event');
+    const effectiveTimeoutMs =
+      timeoutMs !== undefined
+        ? timeoutMs
+        : isEventStream
+          ? 0
+          : defaultBridgeTimeoutMs;
+    const requestSignal = combineAbortSignals(effectiveTimeoutMs, signal);
     let res;
-    try {
-      res = await doFetch(url.toString(), {
-        method: methodUpper,
-        headers,
-        body: serializedBody,
-        signal,
-      });
-    } catch (err) {
-      if (err?.name === 'AbortError' || signal?.aborted) throw err;
-      throw new OpenCodeBridgeError(
-        `OpenCode API ${methodUpper} ${suffix} request failed: ${err?.message ?? err}`,
-        { cause: err },
+    let timeoutTimer = null;
+    const requestPromise = doFetch(url.toString(), {
+      method: methodUpper,
+      headers,
+      body: serializedBody,
+      signal: requestSignal,
+    });
+    if (typeof effectiveTimeoutMs === 'number' && effectiveTimeoutMs > 0) {
+      const timeoutError = Object.assign(
+        new Error(
+          `OpenCode API ${methodUpper} ${suffix} request timed out after ${effectiveTimeoutMs}ms`,
+        ),
+        { isTimeout: true },
       );
+      const timeoutPromise = new Promise((_, reject) => {
+        timeoutTimer = setTimeout(() => reject(timeoutError), effectiveTimeoutMs);
+        if (typeof timeoutTimer.unref === 'function') timeoutTimer.unref();
+      });
+      try {
+        res = await Promise.race([requestPromise, timeoutPromise]);
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        if (err?.isTimeout || requestSignal?.aborted) {
+          throw new OpenCodeBridgeError(
+            `OpenCode API ${methodUpper} ${suffix} request timed out after ${effectiveTimeoutMs}ms`,
+            { status: 504, cause: err },
+          );
+        }
+        if (err?.name === 'AbortError') throw err;
+        throw new OpenCodeBridgeError(
+          `OpenCode API ${methodUpper} ${suffix} request failed: ${err?.message ?? err}`,
+          { cause: err },
+        );
+      } finally {
+        if (timeoutTimer) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = null;
+        }
+      }
+    } else {
+      try {
+        res = await requestPromise;
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        if (err?.name === 'AbortError') throw err;
+        throw new OpenCodeBridgeError(
+          `OpenCode API ${methodUpper} ${suffix} request failed: ${err?.message ?? err}`,
+          { cause: err },
+        );
+      }
     }
 
     let text = '';
     try {
       text = await res.text();
     } catch (err) {
-      if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      if (signal?.aborted) throw err;
+      if (err?.name === 'AbortError') throw err;
+      if (
+        typeof effectiveTimeoutMs === 'number' &&
+        effectiveTimeoutMs > 0 &&
+        requestSignal?.aborted
+      ) {
+        throw new OpenCodeBridgeError(
+          `OpenCode API ${methodUpper} ${suffix} request timed out after ${effectiveTimeoutMs}ms`,
+          { status: 504, cause: err },
+        );
+      }
       text = '';
     }
 
@@ -555,13 +654,25 @@ export function createOpenCodeBridge({
 
   async function getActiveSessions() {
     const res = await apiRequest('GET', '/api/session/active');
-    if (res && typeof res === 'object' && !Array.isArray(res)) return res;
+    if (res instanceof Map) return res;
+    if (Array.isArray(res)) return res;
+    if (res && typeof res === 'object') return res;
     return {};
   }
 
   async function getInbox(sessionID) {
     const res = await apiRequest('GET', `/api/session/${sessionPart(sessionID)}/inbox`);
-    return Array.isArray(res) ? res : [];
+    if (Array.isArray(res)) return res;
+    if (res && typeof res === 'object') {
+      if (
+        Object.prototype.hasOwnProperty.call(res, 'items') ||
+        Object.prototype.hasOwnProperty.call(res, 'data') ||
+        Object.prototype.hasOwnProperty.call(res, 'count')
+      ) {
+        return res;
+      }
+    }
+    return [];
   }
 
   async function getMessages(sessionID, query = {}) {

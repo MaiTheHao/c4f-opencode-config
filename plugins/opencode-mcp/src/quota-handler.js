@@ -1,7 +1,7 @@
 // Quota / rate-limit error detection and fallback model validation.
 // Pure ESM, zero external dependencies.
 
-import { parseModel } from './wait-engine.js';
+import { formatModel, parseModel } from './model-ref.js';
 
 const DURATION_RE =
   /(\d+(?:\.\d+)?)\s*(ms|milliseconds?|msecs?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)\b/gi;
@@ -214,12 +214,29 @@ export function classifyQuotaError(errOrText) {
     /insufficient[ _-]?quota|\bquota\b|resource[ _-]?exhausted|usage limit|capacity exhausted|freelimit|provider\.go-active/.test(
       haystack,
     );
-  const weakLimitFlag = /limit exceeded|limit reached/.test(haystack);
+  const weakLimitFlag =
+    /limit exceeded|limit reached/.test(haystack) &&
+    /\b(rate|quota|usage|request|requests|api|throughput|billing|credits?)\b/.test(haystack);
   const rateFlag =
     status === 429 ||
     /rate[ _-]?limit|too many requests|overloaded_error|overloaded error|retry-after|retry after/.test(
       haystack,
     );
+
+  const contextOrStepLimit =
+    /context\s+(length|window|limit)|token\s+limit|max\s*steps?\b|maximum\s+context/i.test(
+      haystack,
+    );
+  const explicitBillingOrQuota =
+    status === 402 || status === 429 || billingFlag || strongQuotaFlag;
+  if (contextOrStepLimit && !explicitBillingOrQuota) {
+    return {
+      isQuotaError: false,
+      kind: null,
+      retryAfterSeconds: null,
+      message,
+    };
+  }
 
   const isQuotaError = billingFlag || strongQuotaFlag || weakLimitFlag || rateFlag;
   let kind = null;
@@ -278,6 +295,113 @@ export function buildQuotaHint(info) {
 /**
  * Validate and dedupe an optional array of fallback model refs.
  */
+// --------------------------------------------------------------------------- //
+// Per-model cooldown circuit-breaker (bounded in-memory registry)
+// --------------------------------------------------------------------------- //
+
+const MODEL_COOLDOWN_MAX_ENTRIES = 500;
+export const DEFAULT_QUOTA_COOLDOWN_SECONDS = 30;
+export const DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 8;
+const MODEL_COOLDOWN_MAX_SECONDS = 300;
+const modelCooldowns = new Map();
+
+function cooldownKeyFor(modelRef) {
+  if (modelRef === null || modelRef === undefined) return null;
+  if (typeof modelRef === 'object') {
+    const providerID = modelRef.providerID;
+    const id = modelRef.id;
+    if (typeof providerID === 'string' && providerID && typeof id === 'string' && id) {
+      return formatModel(modelRef);
+    }
+    return null;
+  }
+  if (typeof modelRef !== 'string' || modelRef.trim() === '') return null;
+  const trimmed = modelRef.trim();
+  try {
+    return formatModel(parseModel(trimmed));
+  } catch {
+    return trimmed;
+  }
+}
+
+/**
+ * Record a circuit-breaker cooldown for a model ref.
+ * Defaults to 8s for rate_limit and 30s for quota/billing/unknown when
+ * retryAfterSeconds is absent/invalid; capped at 300s.
+ */
+export function recordModelCooldown(modelRef, { retryAfterSeconds, kind } = {}) {
+  const key = cooldownKeyFor(modelRef);
+  if (!key) return null;
+  const defaultSeconds =
+    typeof kind === 'string' && kind.trim().toLowerCase() === 'rate_limit'
+      ? DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS
+      : DEFAULT_QUOTA_COOLDOWN_SECONDS;
+  let seconds;
+  if (
+    retryAfterSeconds === undefined ||
+    retryAfterSeconds === null ||
+    retryAfterSeconds === ''
+  ) {
+    seconds = defaultSeconds;
+  } else {
+    seconds = Number(retryAfterSeconds);
+    if (!Number.isFinite(seconds) || seconds < 0) {
+      seconds = defaultSeconds;
+    }
+  }
+  seconds = Math.min(MODEL_COOLDOWN_MAX_SECONDS, seconds);
+  const now = Date.now();
+  const entry = {
+    model: key,
+    kind: kind === undefined || kind === null ? null : String(kind),
+    retryAfterSeconds: seconds,
+    recordedAt: now,
+    until: now + Math.round(seconds * 1000),
+  };
+  modelCooldowns.delete(key);
+  modelCooldowns.set(key, entry);
+  while (modelCooldowns.size > MODEL_COOLDOWN_MAX_ENTRIES) {
+    const oldestKey = modelCooldowns.keys().next().value;
+    modelCooldowns.delete(oldestKey);
+  }
+  return { ...entry, remainingSeconds: seconds };
+}
+
+/**
+ * Return the active cooldown for a model ref, or null when not cooling down.
+ */
+export function getModelCooldown(modelRef) {
+  const key = cooldownKeyFor(modelRef);
+  if (!key) return null;
+  const entry = modelCooldowns.get(key);
+  if (!entry) return null;
+  const now = Date.now();
+  if (entry.until <= now) {
+    modelCooldowns.delete(key);
+    return null;
+  }
+  const remainingMs = entry.until - now;
+  return {
+    ...entry,
+    remainingMs,
+    remainingSeconds: Math.max(1, Math.ceil(remainingMs / 1000)),
+  };
+}
+
+export function isModelCoolingDown(modelRef) {
+  return getModelCooldown(modelRef) !== null;
+}
+
+export function clearModelCooldown(modelRef) {
+  const key = cooldownKeyFor(modelRef);
+  if (!key) return false;
+  return modelCooldowns.delete(key);
+}
+
+export function clearModelCooldowns() {
+  modelCooldowns.clear();
+}
+
 export function parseFallbackModels(value, fieldName = 'fallbackModels') {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) {

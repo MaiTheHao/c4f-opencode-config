@@ -1,6 +1,6 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { createMcpProtocol } from './mcp-protocol.js';
+import { createMcpProtocol, SUPPORTED_PROTOCOL_VERSIONS } from './mcp-protocol.js';
 import { validateHost, validateOrigin, validateAuth, authChallenge } from './security.js';
 
 const SERVER_VERSION = '1.0.0';
@@ -8,6 +8,7 @@ const DEFAULT_PORT = 4097;
 const SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
 const BODY_LIMIT_BYTES = 4 * 1024 * 1024;
 const KEEPALIVE_INTERVAL_MS = 15000;
+const MAX_SESSIONS = 256;
 
 function readBody(req, limit = BODY_LIMIT_BYTES) {
   return new Promise((resolve, reject) => {
@@ -28,6 +29,11 @@ function readBody(req, limit = BODY_LIMIT_BYTES) {
         const err = new Error('Request body too large');
         err.code = 'E_TOO_LARGE';
         fail(err);
+        try {
+          req.resume();
+        } catch {
+          // ignore
+        }
         return;
       }
       chunks.push(buf);
@@ -53,6 +59,22 @@ function isInitializeMessage(message) {
     !Array.isArray(message) &&
     message.method === 'initialize'
   );
+}
+
+function hasRequestId(message) {
+  return (
+    message !== null &&
+    typeof message === 'object' &&
+    !Array.isArray(message) &&
+    Object.prototype.hasOwnProperty.call(message, 'id') &&
+    message.id !== undefined
+  );
+}
+
+function headerValue(req, name) {
+  const raw = req.headers?.[name];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  return typeof value === 'string' ? value.trim() : undefined;
 }
 
 function firstMessageId(messages) {
@@ -130,6 +152,7 @@ export async function startHttpServer({
 
   const sessions = new Map();
   const activeConnections = new Map();
+  const inflightControllers = new Map();
   let boundPort = null;
   let closing = false;
   let closePromise = null;
@@ -146,12 +169,107 @@ export async function startHttpServer({
     res.end(body);
   }
 
+  function cancelKey(sessionId, requestId) {
+    return `${sessionId || ''}:${String(requestId)}`;
+  }
+
+  function closeSession(sessionId) {
+    if (!sessionId) return;
+    sessions.delete(sessionId);
+    const prefix = `${sessionId}:`;
+    for (const [key, ac] of Array.from(inflightControllers.entries())) {
+      if (!key.startsWith(prefix)) continue;
+      inflightControllers.delete(key);
+      try {
+        ac.abort('session closed');
+      } catch {
+        // ignore
+      }
+    }
+    for (const [res, conn] of Array.from(activeConnections.entries())) {
+      if (!conn || conn.sessionId !== sessionId) continue;
+      activeConnections.delete(res);
+      try {
+        conn.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   function sweepSessions() {
     const now = Date.now();
     for (const [id, session] of sessions) {
       const last = typeof session.lastSeen === 'number' ? session.lastSeen : session.createdAt ?? 0;
-      if (now - last > SESSION_IDLE_TTL_MS) sessions.delete(id);
+      if (now - last > SESSION_IDLE_TTL_MS) closeSession(id);
     }
+  }
+
+  function handleCancelNotification(message, sessionId) {
+    if (
+      !message ||
+      typeof message !== 'object' ||
+      Array.isArray(message) ||
+      message.method !== 'notifications/cancelled'
+    ) {
+      return false;
+    }
+    const params =
+      message.params && typeof message.params === 'object' && !Array.isArray(message.params)
+        ? message.params
+        : {};
+    const requestId = params.requestId;
+    if (requestId === undefined || requestId === null) return true;
+    const reason = params.reason ?? 'cancelled';
+    // Never scan keys from other sessions. When no session is supplied, only
+    // the sessionless key (`:<requestId>`) may be aborted.
+    let ac = inflightControllers.get(cancelKey(sessionId, requestId));
+    if (!ac && sessionId) {
+      ac = inflightControllers.get(cancelKey(null, requestId));
+    }
+    if (ac) {
+      try {
+        ac.abort(reason);
+      } catch {
+        // ignore
+      }
+    }
+    return true;
+  }
+
+  function registerRequestController(sessionId, message, ac) {
+    if (!hasRequestId(message)) return null;
+    const key = cancelKey(sessionId, message.id);
+    inflightControllers.set(key, ac);
+    return key;
+  }
+
+  function unregisterRequestController(key, ac) {
+    if (!key) return;
+    if (inflightControllers.get(key) === ac) inflightControllers.delete(key);
+  }
+
+  const PROTOCOL_VERSION_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+  function isFutureProtocolVersion(value) {
+    if (!PROTOCOL_VERSION_PATTERN.test(value)) return false;
+    if (!(value > SUPPORTED_PROTOCOL_VERSIONS[0])) return false;
+    const parsed = new Date(`${value}T00:00:00Z`);
+    if (Number.isNaN(parsed.getTime())) return false;
+    return parsed.toISOString().slice(0, 10) === value;
+  }
+
+  function checkProtocolHeader(req, mcpSession = null) {
+    const value = headerValue(req, 'mcp-protocol-version');
+    if (value === undefined) return null;
+    if (SUPPORTED_PROTOCOL_VERSIONS.includes(value)) return null;
+    const sessionVersion =
+      mcpSession && typeof mcpSession === 'object' ? mcpSession.protocolVersion : null;
+    if (typeof sessionVersion === 'string' && value === sessionVersion) return null;
+    // Accept valid future protocol dates so newer MCP clients keep working;
+    // malformed values and unsupported older dates are still rejected.
+    if (isFutureProtocolVersion(value)) return null;
+    return value;
   }
 
   async function getServicePassword() {
@@ -165,6 +283,19 @@ export async function startHttpServer({
   }
 
   function createSessionEntry(protocolVersion, clientInfo) {
+    if (sessions.size >= MAX_SESSIONS) {
+      let oldestId = null;
+      let oldestSeen = Infinity;
+      for (const [id, session] of sessions) {
+        const seen =
+          typeof session.lastSeen === 'number' ? session.lastSeen : session.createdAt ?? 0;
+        if (seen < oldestSeen) {
+          oldestSeen = seen;
+          oldestId = id;
+        }
+      }
+      if (oldestId) closeSession(oldestId);
+    }
     const now = Date.now();
     const id = crypto.randomUUID();
     sessions.set(id, {
@@ -182,11 +313,21 @@ export async function startHttpServer({
       bodyText = await readBody(req, BODY_LIMIT_BYTES);
     } catch (err) {
       if (err?.code === 'E_TOO_LARGE') {
-        sendJson(res, 413, {
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32600, message: 'Request body too large' },
-        });
+        try {
+          req.resume?.();
+        } catch {
+          // ignore
+        }
+        sendJson(
+          res,
+          413,
+          {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32600, message: 'Request body too large' },
+          },
+          { Connection: 'close' },
+        );
         return;
       }
       if (err?.code === 'E_ABORTED') {
@@ -237,12 +378,22 @@ export async function startHttpServer({
       : null;
 
     const containsInitialize = messages.some(isInitializeMessage);
+    const existingSession = headerSessionId ? sessions.get(headerSessionId) ?? null : null;
+    const unsupportedProtocolVersion = checkProtocolHeader(req, existingSession);
+    if (unsupportedProtocolVersion !== null && !containsInitialize) {
+      sendJson(res, 400, {
+        jsonrpc: '2.0',
+        id: firstMessageId(messages),
+        error: { code: -32600, message: 'Unsupported MCP-Protocol-Version' },
+      });
+      return;
+    }
+
     let mcpSession = null;
     if (headerSessionId) {
-      const existing = sessions.get(headerSessionId);
-      if (existing) {
-        existing.lastSeen = Date.now();
-        mcpSession = containsInitialize ? null : existing;
+      if (existingSession) {
+        existingSession.lastSeen = Date.now();
+        mcpSession = containsInitialize ? null : existingSession;
       } else if (!containsInitialize) {
         sendJson(res, 404, {
           jsonrpc: '2.0',
@@ -255,6 +406,7 @@ export async function startHttpServer({
 
     if (!isBatch) {
       const message = parsed;
+      handleCancelNotification(message, headerSessionId);
       const isInitialize = isInitializeMessage(message);
       const isToolsCall =
         message !== null &&
@@ -272,7 +424,7 @@ export async function startHttpServer({
         progressToken = meta.progressToken;
         const accept = String(req.headers?.accept ?? '').toLowerCase();
         if (accept.includes('text/event-stream')) {
-          if (progressToken !== undefined) {
+          if (progressToken !== undefined && progressToken !== null) {
             sse = true;
           } else {
             try {
@@ -301,8 +453,30 @@ export async function startHttpServer({
         if (typeof res.flushHeaders === 'function') res.flushHeaders();
 
         const ac = new AbortController();
+        const cancelRegistration = registerRequestController(headerSessionId, message, ac);
+        const refreshSessionSeen = () => {
+          if (mcpSession && typeof mcpSession === 'object') mcpSession.lastSeen = Date.now();
+        };
+        let keepaliveTimer = null;
+        const stopKeepalive = () => {
+          if (keepaliveTimer) {
+            clearInterval(keepaliveTimer);
+            keepaliveTimer = null;
+          }
+        };
+        const writeKeepalive = () => {
+          if (res.writableEnded || res.destroyed) return;
+          refreshSessionSeen();
+          try {
+            res.write(': keepalive\n\n');
+          } catch {
+            // ignore
+          }
+        };
         const conn = {
+          sessionId: headerSessionId,
           close: () => {
+            stopKeepalive();
             try {
               ac.abort();
             } catch {
@@ -317,6 +491,7 @@ export async function startHttpServer({
         };
         activeConnections.set(res, conn);
         const onClose = () => {
+          stopKeepalive();
           activeConnections.delete(res);
           if (!res.writableEnded) {
             try {
@@ -331,6 +506,7 @@ export async function startHttpServer({
 
         const writeFrame = (payload) => {
           if (res.writableEnded || res.destroyed) return;
+          refreshSessionSeen();
           try {
             res.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
           } catch {
@@ -339,6 +515,7 @@ export async function startHttpServer({
         };
         const onProgress = (progress) => {
           if (res.writableEnded || res.destroyed) return;
+          if (progressToken === undefined || progressToken === null) return;
           const p = progress && typeof progress === 'object' ? progress : {};
           writeFrame({
             jsonrpc: '2.0',
@@ -352,13 +529,26 @@ export async function startHttpServer({
           });
         };
 
+        writeKeepalive();
+        keepaliveTimer = setInterval(writeKeepalive, KEEPALIVE_INTERVAL_MS);
+        if (typeof keepaliveTimer.unref === 'function') keepaliveTimer.unref();
+
+        const ABORTED = Symbol('aborted');
+        const abortPromise = new Promise((resolve) => {
+          if (ac.signal.aborted) resolve(ABORTED);
+          else ac.signal.addEventListener('abort', () => resolve(ABORTED), { once: true });
+        });
+
         let response;
         try {
-          response = await proto.handleRequest(message, {
-            mcpSession,
-            onProgress,
-            signal: ac.signal,
-          });
+          response = await Promise.race([
+            proto.handleRequest(message, {
+              mcpSession,
+              onProgress,
+              signal: ac.signal,
+            }),
+            abortPromise,
+          ]);
         } catch (err) {
           response = {
             jsonrpc: '2.0',
@@ -368,10 +558,15 @@ export async function startHttpServer({
               message: err?.message ? String(err.message) : 'Internal error',
             },
           };
+        } finally {
+          stopKeepalive();
+          unregisterRequestController(cancelRegistration, ac);
         }
 
         activeConnections.delete(res);
-        if (response !== null && response !== undefined) writeFrame(response);
+        if (response !== ABORTED && response !== null && response !== undefined) {
+          writeFrame(response);
+        }
         if (!res.writableEnded) {
           try {
             res.end();
@@ -383,6 +578,7 @@ export async function startHttpServer({
       }
 
       const ac = new AbortController();
+      const cancelRegistration = registerRequestController(headerSessionId, message, ac);
       const onClose = () => {
         if (!res.writableEnded) {
           try {
@@ -409,6 +605,9 @@ export async function startHttpServer({
             message: err?.message ? String(err.message) : 'Internal error',
           },
         };
+      } finally {
+        unregisterRequestController(cancelRegistration, ac);
+        if (typeof res.off === 'function') res.off('close', onClose);
       }
 
       if (response === null || response === undefined) {
@@ -433,28 +632,69 @@ export async function startHttpServer({
     // Batch: process sequentially; notifications produce no entries.
     const results = [];
     let newSessionId = null;
-    for (const message of parsed) {
-      let response;
-      try {
-        response = await proto.handleRequest(message, { mcpSession });
-      } catch (err) {
-        response = {
-          jsonrpc: '2.0',
-          id: message && typeof message === 'object' && message.id !== undefined ? message.id : null,
-          error: {
-            code: -32603,
-            message: err?.message ? String(err.message) : 'Internal error',
-          },
-        };
+    let batchAborted = false;
+    let currentController = null;
+    const onBatchClose = () => {
+      batchAborted = true;
+      if (currentController) {
+        try {
+          currentController.abort('client disconnected');
+        } catch {
+          // ignore
+        }
       }
-      if (isInitializeMessage(message) && response && response.result && !response.error && !newSessionId) {
-        newSessionId = createSessionEntry(
-          response.result.protocolVersion,
-          message?.params?.clientInfo ?? null,
-        );
+    };
+    res.on('close', onBatchClose);
+    try {
+      for (const message of parsed) {
+        if (batchAborted) break;
+        handleCancelNotification(message, headerSessionId);
+        const ac = new AbortController();
+        currentController = ac;
+        const cancelRegistration = registerRequestController(headerSessionId, message, ac);
+        const BATCH_ABORTED = Symbol('batch-aborted');
+        const abortPromise = new Promise((resolve) => {
+          if (ac.signal.aborted) resolve(BATCH_ABORTED);
+          else ac.signal.addEventListener('abort', () => resolve(BATCH_ABORTED), { once: true });
+        });
+        let response;
+        try {
+          response = await Promise.race([
+            proto.handleRequest(message, {
+              mcpSession,
+              signal: ac.signal,
+            }),
+            abortPromise,
+          ]);
+        } catch (err) {
+          response = {
+            jsonrpc: '2.0',
+            id: message && typeof message === 'object' && message.id !== undefined ? message.id : null,
+            error: {
+              code: -32603,
+              message: err?.message ? String(err.message) : 'Internal error',
+            },
+          };
+        } finally {
+          unregisterRequestController(cancelRegistration, ac);
+          if (currentController === ac) currentController = null;
+        }
+        if (batchAborted || response === BATCH_ABORTED) {
+          batchAborted = true;
+          break;
+        }
+        if (isInitializeMessage(message) && response && response.result && !response.error && !newSessionId) {
+          newSessionId = createSessionEntry(
+            response.result.protocolVersion,
+            message?.params?.clientInfo ?? null,
+          );
+        }
+        if (response !== null && response !== undefined) results.push(response);
       }
-      if (response !== null && response !== undefined) results.push(response);
+    } finally {
+      if (typeof res.off === 'function') res.off('close', onBatchClose);
     }
+    if (batchAborted) return;
     if (newSessionId) res.setHeader('Mcp-Session-Id', newSessionId);
     if (results.length === 0) {
       if (!res.writableEnded) {
@@ -470,6 +710,16 @@ export async function startHttpServer({
     const rawSessionHeader = req.headers?.['mcp-session-id'];
     const headerValue = Array.isArray(rawSessionHeader) ? rawSessionHeader[0] : rawSessionHeader;
     const sessionId = typeof headerValue === 'string' ? headerValue.trim() : '';
+    const session = sessionId ? sessions.get(sessionId) ?? null : null;
+    const unsupportedProtocolVersion = checkProtocolHeader(req, session);
+    if (unsupportedProtocolVersion !== null) {
+      sendJson(res, 400, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Unsupported MCP-Protocol-Version' },
+      });
+      return;
+    }
     if (!sessionId) {
       sendJson(res, 400, {
         jsonrpc: '2.0',
@@ -478,7 +728,6 @@ export async function startHttpServer({
       });
       return;
     }
-    const session = sessions.get(sessionId);
     if (!session) {
       sendJson(res, 404, {
         jsonrpc: '2.0',
@@ -500,6 +749,8 @@ export async function startHttpServer({
 
     const writeKeepalive = () => {
       if (res.writableEnded || res.destroyed) return;
+      const current = sessions.get(sessionId);
+      if (current) current.lastSeen = Date.now();
       try {
         res.write(': keepalive\n\n');
       } catch {
@@ -520,6 +771,7 @@ export async function startHttpServer({
     res.on('close', cleanup);
     res.on('error', cleanup);
     activeConnections.set(res, {
+      sessionId,
       close: () => {
         cleanup();
         if (!res.writableEnded) {
@@ -537,7 +789,17 @@ export async function startHttpServer({
     const rawSessionHeader = req.headers?.['mcp-session-id'];
     const headerValue = Array.isArray(rawSessionHeader) ? rawSessionHeader[0] : rawSessionHeader;
     const sessionId = typeof headerValue === 'string' ? headerValue.trim() : '';
-    if (!sessionId || !sessions.has(sessionId)) {
+    const session = sessionId ? sessions.get(sessionId) ?? null : null;
+    const unsupportedProtocolVersion = checkProtocolHeader(req, session);
+    if (unsupportedProtocolVersion !== null) {
+      sendJson(res, 400, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Unsupported MCP-Protocol-Version' },
+      });
+      return;
+    }
+    if (!sessionId || !session) {
       sendJson(res, 404, {
         jsonrpc: '2.0',
         id: null,
@@ -545,7 +807,7 @@ export async function startHttpServer({
       });
       return;
     }
-    sessions.delete(sessionId);
+    closeSession(sessionId);
     if (!res.writableEnded) {
       res.writeHead(204);
       res.end();
@@ -697,6 +959,14 @@ export async function startHttpServer({
         }
       }
       activeConnections.clear();
+      for (const ac of Array.from(inflightControllers.values())) {
+        try {
+          ac.abort('server closing');
+        } catch {
+          // ignore
+        }
+      }
+      inflightControllers.clear();
       await new Promise((resolve) => {
         let settled = false;
         const done = () => {

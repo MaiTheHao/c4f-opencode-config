@@ -1231,3 +1231,128 @@ test('tools metadata, isWaitingTool, unknown tool and readResource opencode://ca
   assert.equal(unknown.isError, true);
   assert.match(unknown.content[0].text, /Unknown tool: nope/);
 });
+
+test('all MCP tools expose 2025-06-18 annotations and send/command accept guard schemas', () => {
+  const expected = {
+    opencode_catalog: {
+      title: 'OpenCode Catalog',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    opencode_run: {
+      title: 'Run OpenCode Session',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    opencode_send: {
+      title: 'Send Session Follow-up',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    opencode_command: {
+      title: 'Run Slash Command',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    opencode_session: {
+      title: 'Manage OpenCode Session',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    opencode_batch: {
+      title: 'Run OpenCode Batch',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+  };
+  for (const tool of TOOLS) {
+    assert.deepEqual(tool.annotations, expected[tool.name], `${tool.name} annotations`);
+  }
+  for (const name of ['opencode_send', 'opencode_command']) {
+    const tool = TOOLS.find((t) => t.name === name);
+    for (const prop of [
+      'permissionProfile',
+      'readOnly',
+      'allowedTools',
+      'allowedWritePaths',
+      'commandAllowlist',
+    ]) {
+      assert.ok(tool.inputSchema.properties[prop], `${name} exposes ${prop}`);
+    }
+  }
+});
+
+test('real bridge preserves active/inbox shapes and enforces default HTTP timeout', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'opencode-mcp-bridge-shapes-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const serviceFile = join(dir, 'service.json');
+  await writeFile(
+    serviceFile,
+    JSON.stringify({
+      url: 'http://127.0.0.1:49997',
+      password: 'bridge-pw',
+      pid: 1,
+      version: '2.7.0',
+    }),
+  );
+  let slowCalls = 0;
+  const fetchImpl = (url, opts = {}) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname === '/api/session/active') {
+      return Promise.resolve(
+        new Response(JSON.stringify({ data: ['ses_a', 'ses_b'] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    }
+    if (pathname === '/api/session/s1/inbox') {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({ data: { items: [{ id: 'i1' }], count: 1 } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    }
+    if (pathname === '/api/session/slow') {
+      slowCalls += 1;
+      return new Promise((resolve, reject) => {
+        const err = Object.assign(new Error('request aborted'), { name: 'AbortError' });
+        if (opts.signal?.aborted) {
+          reject(err);
+          return;
+        }
+        opts.signal?.addEventListener('abort', () => reject(err), { once: true });
+      });
+    }
+    return Promise.resolve(
+      new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+  };
+  const bridge = createOpenCodeBridge({
+    ctx: null,
+    config: { serviceStateFile: serviceFile, bridgeTimeoutMs: 40 },
+    env: {},
+    fetchImpl,
+  });
+
+  assert.deepEqual(await bridge.getActiveSessions(), ['ses_a', 'ses_b']);
+  assert.deepEqual(await bridge.getInbox('s1'), { items: [{ id: 'i1' }], count: 1 });
+  await assert.rejects(() => bridge.getSession('slow'), /timed out after 40ms/i);
+  assert.ok(slowCalls >= 1);
+});

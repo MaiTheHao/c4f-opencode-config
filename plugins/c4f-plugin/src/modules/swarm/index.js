@@ -1,5 +1,7 @@
 import { isEnabled, resolveEnv, safeDispose } from '../../shared/index.js';
 import { createSwarmPlugin } from './bootstrap/plugin.js';
+export { deriveProjectSpaceId, ensureProjectSpace } from './core/spaces.js';
+export { startIssueUiServer } from './adapters/issue-ui/server.js';
 
 export const id = 'swarm';
 

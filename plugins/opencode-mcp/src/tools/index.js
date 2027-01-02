@@ -98,6 +98,13 @@ const outputSchemas = {
 export const TOOLS = [
   {
     name: 'opencode_catalog',
+    annotations: {
+      title: 'OpenCode Catalog',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       'Fetch the live OpenCode catalog (models, agents, commands, skills, MCP servers) with optional filtering by directory, section, provider, or case-insensitive query. Ultra-compact by default (model id/ref plus speedTier, latencyHint, recommendedFor and truncated one-line descriptions); pass verbose: true or format: "full" for names, modes, variants, normalized reasoning, and supportsPersistent metadata (including whether ref carries #persistent). Use this to discover valid model refs, agents, commands, and skills before calling other tools.',
     inputSchema: {
@@ -139,6 +146,13 @@ export const TOOLS = [
   },
   {
     name: 'opencode_run',
+    annotations: {
+      title: 'Run OpenCode Session',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     description:
       'Create a new OpenCode session in an absolute project directory, send the prompt, and perform an event-driven bounded wait for completion. Returns status (succeeded/failed/interrupted/running/permission_required/error), assistant text, lastMessageID, pendingPermissions, and hint.',
     inputSchema: {
@@ -191,6 +205,13 @@ export const TOOLS = [
   },
   {
     name: 'opencode_send',
+    annotations: {
+      title: 'Send Session Follow-up',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     description:
       'Send a follow-up prompt to an existing OpenCode session (optionally steering or queueing) and perform an event-driven bounded wait. Records a baseline timestamp so stale idle markers from earlier turns are ignored.',
     inputSchema: {
@@ -225,6 +246,7 @@ export const TOOLS = [
         waitSeconds: waitSecondsSchema,
         permissionPolicy: permissionPolicySchema,
         ...limitSchemas,
+        ...guardSchemas,
         ...outputSchemas,
         fallbackModels: fallbackModelsSchema,
       },
@@ -233,6 +255,13 @@ export const TOOLS = [
   },
   {
     name: 'opencode_command',
+    annotations: {
+      title: 'Run Slash Command',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     description:
       'Invoke a registered OpenCode slash command on a session (e.g. "swarm") via the command endpoint, then perform an event-driven bounded wait. A leading "/" in name is stripped automatically.',
     inputSchema: {
@@ -268,6 +297,7 @@ export const TOOLS = [
         waitSeconds: waitSecondsSchema,
         permissionPolicy: permissionPolicySchema,
         ...limitSchemas,
+        ...guardSchemas,
         ...outputSchemas,
         fallbackModels: fallbackModelsSchema,
       },
@@ -276,6 +306,13 @@ export const TOOLS = [
   },
   {
     name: 'opencode_session',
+    annotations: {
+      title: 'Manage OpenCode Session',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     description:
       'Unified session management: status (active map + last message + pending permissions), wait (bounded event-driven wait), messages (paginated message list), interrupt (optionally resume), approve/reject (reply to pending permission requests, auto-targeting the single pending request), and list.',
     inputSchema: {
@@ -338,6 +375,13 @@ export const TOOLS = [
   },
   {
     name: 'opencode_batch',
+    annotations: {
+      title: 'Run OpenCode Batch',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     description:
       'Fan out multiple jobs in parallel (bounded by maxConcurrency), creating one session per job and sending prompts, then perform a single event-driven bounded wait across all sessions. Returns per-job results in input order plus a summary and overall status.',
     inputSchema: {

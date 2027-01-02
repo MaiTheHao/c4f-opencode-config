@@ -1,5 +1,5 @@
 import { BusError, StoreError } from '../contract/domain-errors.js';
-import { MEMBER_STATE, MESSAGE_KIND } from '../contract/constants.js';
+import { CLEANUP_STATE, MEMBER_STATE, MESSAGE_KIND } from '../contract/constants.js';
 import { validateMemberName } from '../contract/board-schemas.js';
 import {
   mapConcurrent,
@@ -548,27 +548,13 @@ export function createPeerActions({
       }
     });
 
-    await interruptSessionsBestEffort(
-      targets
-        .filter((target) => !(target.killed || target.state === MEMBER_STATE.KILLED))
-        .map((target) => target.sessionID),
+    const activeTargets = targets.filter(
+      (target) => !(target.killed || target.state === MEMBER_STATE.KILLED),
     );
 
-    for (const target of targets) {
-      if (target.killed || target.state === MEMBER_STATE.KILLED) continue;
-      try {
-        await workspaceManager.cleanup(toWorkspaceTarget({
-          space,
-          mode: target.workspace,
-          path: target.workspacePath,
-          name: target.name,
-          rootDir: root,
-        }));
-      } catch (err) {
-        throw toDeliveryError(err, { phase: 'cleanup', name: target.name });
-      }
-    }
-
+    // Phase 2: commit the kill atomically FIRST (roster + owned tasks + wake
+    // outbox) so a crash during cleanup never leaves DB state diverged from
+    // deleted worktrees.
     let outcome;
     try {
       outcome = await schedule(space, async () => backend.transaction(() => {
@@ -614,13 +600,24 @@ export function createPeerActions({
             });
           }
         }
+        const ts = now();
         const updated = [];
+        const channelStore = backend.channels(space);
         for (const target of targets) {
+          const current = rosterStore.get(target.name);
+          const cleanupState = (current?.workspace ?? target.workspace) === 'share'
+            ? CLEANUP_STATE.PENDING
+            : CLEANUP_STATE.DONE;
           updated.push(rosterStore.update(target.name, {
             killed: true,
             state: MEMBER_STATE.KILLED,
-            updatedAt: now(),
+            cleanupState,
+            cleanupError: null,
+            updatedAt: ts,
           }));
+          if (channelStore && typeof channelStore.removeMemberSubscriptions === 'function') {
+            channelStore.removeMemberSubscriptions(target.name);
+          }
         }
         const killedNames = new Set(targets.map((target) => target.name));
         const orphanedHelpers = rosterStore.list()
@@ -630,7 +627,32 @@ export function createPeerActions({
             && member.addedBy
             && killedNames.has(member.addedBy))
           .map((member) => member.name);
-        return { updated, orphanedHelpers };
+
+        const releasedTasks = [];
+        if (typeof backend.tasks === 'function') {
+          const taskStore = backend.tasks(space);
+          if (taskStore && typeof taskStore.releaseByOwner === 'function') {
+            for (const target of targets) {
+              const released = taskStore.releaseByOwner(target.name, {
+                actor: freshCaller.name,
+                reason: 'peer_killed',
+                now: ts,
+              });
+              if (Array.isArray(released) && released.length > 0) {
+                releasedTasks.push(...released);
+              }
+            }
+          }
+        }
+        if (typeof backend.deliveries === 'function') {
+          const deliveryStore = backend.deliveries(space);
+          if (deliveryStore && typeof deliveryStore.clearForMember === 'function') {
+            for (const target of targets) {
+              deliveryStore.clearForMember(target.name);
+            }
+          }
+        }
+        return { updated, orphanedHelpers, releasedTasks };
       }));
     } catch (err) {
       if (err instanceof BusError || err instanceof StoreError) throw err;
@@ -642,11 +664,55 @@ export function createPeerActions({
     } catch {
       // Activation callbacks are best effort.
     }
+
+    // Phase 3: best-effort runtime/session interruption and workspace cleanup.
+    await interruptSessionsBestEffort(activeTargets.map((target) => target.sessionID));
+    const cleanupWarnings = [];
+    async function recordCleanupOutcome(target, cleanupState, cleanupError) {
+      try {
+        await schedule(space, async () => backend.transaction(() => {
+          const rosterStore = backend.roster(space);
+          const current = rosterStore.get(target.name);
+          if (!current) return;
+          const updatedMember = rosterStore.update(target.name, {
+            cleanupState,
+            cleanupError,
+            updatedAt: now(),
+          });
+          wakeEngine.noteMember(updatedMember);
+        }));
+      } catch {
+        // Cleanup outcome recording is best effort; warnings still surface.
+      }
+    }
+    for (const target of activeTargets) {
+      try {
+        await workspaceManager.cleanup(toWorkspaceTarget({
+          space,
+          mode: target.workspace,
+          path: target.workspacePath,
+          name: target.name,
+          rootDir: root,
+        }));
+        await recordCleanupOutcome(target, CLEANUP_STATE.DONE, null);
+      } catch (err) {
+        const errMessage = err?.message ?? String(err);
+        cleanupWarnings.push({
+          name: target.name,
+          phase: 'cleanup',
+          message: errMessage,
+          ...(err?.code ? { code: err.code } : {}),
+        });
+        await recordCleanupOutcome(target, CLEANUP_STATE.FAILED, errMessage);
+      }
+    }
     await removeRoleInstructions(targets.map((target) => target.sessionID));
     return {
       killed: targets.map((target) => target.name),
       orphanedHelpers: outcome.orphanedHelpers,
       discarded,
+      releasedTasks: outcome.releasedTasks,
+      ...(cleanupWarnings.length ? { cleanupWarnings } : {}),
     };
   }
 

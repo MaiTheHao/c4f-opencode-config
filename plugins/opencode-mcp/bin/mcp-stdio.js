@@ -13,6 +13,45 @@ import os from 'node:os';
 
 const DEFAULT_STATE_DIR = path.join(os.homedir(), '.local', 'state');
 const PROXY_TAG = '[opencode-mcp-stdio]';
+const MAX_LINE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_PROXY_TIMEOUT_MS = 360000;
+const DEFAULT_SHUTDOWN_DEADLINE_MS = 5000;
+
+function envPositiveInt(name, fallback) {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
+function getProxyTimeoutMs() {
+  return envPositiveInt('OPENCODE_MCP_PROXY_TIMEOUT_MS', DEFAULT_PROXY_TIMEOUT_MS);
+}
+
+function getShutdownDeadlineMs() {
+  return envPositiveInt('OPENCODE_MCP_SHUTDOWN_DEADLINE_MS', DEFAULT_SHUTDOWN_DEADLINE_MS);
+}
+
+function isSafeToRetry(message) {
+  if (!message || typeof message !== 'object' || Array.isArray(message)) return false;
+  const method = message.method;
+  if (
+    method === 'ping' ||
+    method === 'tools/list' ||
+    method === 'resources/list' ||
+    method === 'resources/read'
+  ) {
+    return true;
+  }
+  if (method === 'tools/call') {
+    const name = message.params?.name;
+    if (name === 'opencode_catalog') return true;
+    if (name === 'opencode_session') {
+      const action = message.params?.arguments?.action;
+      return action === 'status' || action === 'messages' || action === 'list';
+    }
+    return false;
+  }
+  return false;
+}
 
 class ProxyUnavailableError extends Error {
   constructor(message) {
@@ -23,12 +62,14 @@ class ProxyUnavailableError extends Error {
 
 let cachedState = null; // not used as a cache across reconnects; kept for clarity
 let sessionId = null;
+let protocolVersion = null;
 let initParams = null;
 let reconnectPromise = null;
 let pendingClientInit = null;
 let shuttingDown = false;
 let writeChain = Promise.resolve();
 const inflight = new Set();
+const inflightControllers = new Map();
 
 function log(...args) {
   try {
@@ -76,6 +117,15 @@ function unavailableError(id, detail) {
   );
 }
 
+function connectionDroppedError(id, detail) {
+  const suffix = detail ? ` (${detail})` : '';
+  return rpcError(
+    id,
+    -32001,
+    `Connection to the OpenCode MCP daemon dropped during this request${suffix}. The request may already have been executed; inspect with opencode_session(action="list") or opencode_session(action="status") before retrying to avoid duplicate side effects.`,
+  );
+}
+
 function defaultStateFile(env = process.env) {
   if (env.OPENCODE_MCP_STATE_FILE) return env.OPENCODE_MCP_STATE_FILE;
   const base = env.XDG_STATE_HOME || DEFAULT_STATE_DIR;
@@ -107,14 +157,28 @@ async function loadState() {
   return null;
 }
 
-function requestHeaders(token, session, accept = 'application/json, text/event-stream') {
+function requestHeaders(
+  token,
+  session,
+  accept = 'application/json, text/event-stream',
+  includeProtocolVersion = true,
+) {
   const headers = {
     'Content-Type': 'application/json',
     Accept: accept,
     Authorization: `Bearer ${token}`,
   };
   if (session) headers['Mcp-Session-Id'] = session;
+  if (includeProtocolVersion && protocolVersion) {
+    headers['MCP-Protocol-Version'] = protocolVersion;
+  }
   return headers;
+}
+
+function extractProtocolVersion(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const value = parsed.result?.protocolVersion;
+  return typeof value === 'string' && value ? value : null;
 }
 
 /**
@@ -192,72 +256,112 @@ async function consumeSse(response, onEvent) {
  * For successful responses, JSON payloads are fed to onJson; error responses
  * are returned parsed but never emitted (callers decide whether to recover).
  */
-async function postOnce(state, message, session, { onJson } = {}) {
-  const response = await fetch(state.url, {
-    method: 'POST',
-    headers: requestHeaders(state.token, session),
-    body: JSON.stringify(message),
-  });
-
-  const newSession = response.headers.get('mcp-session-id') || null;
-  const contentType = (response.headers.get('content-type') || '').toLowerCase();
-  const ok = response.ok;
-  let parsed = null;
-  let emitted = false;
-
-  const emitJson = (obj) => {
-    if (!onJson) return;
-    const items = Array.isArray(obj) ? obj : [obj];
-    for (const item of items) {
-      emitted = true;
-      onJson(item);
-    }
-  };
-
-  if (ok && contentType.includes('text/event-stream')) {
-    await consumeSse(response, (obj) => {
-      parsed = obj;
-      emitJson(obj);
-    });
-  } else if (response.status === 202 || response.status === 204) {
-    try {
-      await response.arrayBuffer();
-    } catch {
-      // ignore
-    }
-  } else {
-    let text = '';
-    try {
-      text = await response.text();
-    } catch {
-      text = '';
-    }
-    if (text.trim()) {
+async function postOnce(state, message, session, { onJson, signal } = {}) {
+  let localController = null;
+  let localTimer = null;
+  let fetchSignal = signal;
+  if (!fetchSignal) {
+    localController = new AbortController();
+    localTimer = setTimeout(() => {
       try {
-        parsed = JSON.parse(text);
+        localController.abort(new Error('OpenCode MCP proxy request timed out'));
       } catch {
-        parsed = null;
+        // ignore
       }
-    }
-    if (ok && parsed !== null) emitJson(parsed);
+    }, getProxyTimeoutMs());
+    localTimer.unref?.();
+    fetchSignal = localController.signal;
   }
 
-  return {
-    response,
-    ok,
-    status: response.status,
-    newSession,
-    parsed,
-    emitted,
-    contentType,
-  };
+  try {
+    const response = await fetch(state.url, {
+      method: 'POST',
+      headers: requestHeaders(
+        state.token,
+        session,
+        undefined,
+        message?.method !== 'initialize',
+      ),
+      body: JSON.stringify(message),
+      signal: fetchSignal,
+    });
+
+    const newSession = response.headers.get('mcp-session-id') || null;
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    const ok = response.ok;
+    let parsed = null;
+    let emitted = false;
+
+    const emitJson = (obj) => {
+      if (!onJson) return;
+      const items = Array.isArray(obj) ? obj : [obj];
+      for (const item of items) {
+        emitted = true;
+        onJson(item);
+      }
+    };
+
+    if (ok && contentType.includes('text/event-stream')) {
+      await consumeSse(response, (obj) => {
+        const isFinal =
+          obj !== null && typeof obj === 'object' && !Array.isArray(obj) && obj.id !== undefined;
+        if (isFinal) {
+          if (
+            parsed === null ||
+            typeof parsed !== 'object' ||
+            Array.isArray(parsed) ||
+            parsed.id === undefined ||
+            String(obj.id) === String(message?.id)
+          ) {
+            parsed = obj;
+          }
+        } else if (parsed === null) {
+          parsed = obj;
+        }
+        emitJson(obj);
+      });
+    } else if (response.status === 202 || response.status === 204) {
+      try {
+        await response.arrayBuffer();
+      } catch {
+        // ignore
+      }
+    } else {
+      let text = '';
+      try {
+        text = await response.text();
+      } catch {
+        text = '';
+      }
+      if (text.trim()) {
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = null;
+        }
+      }
+      if (ok && parsed !== null) emitJson(parsed);
+    }
+
+    return {
+      response,
+      ok,
+      status: response.status,
+      newSession,
+      parsed,
+      emitted,
+      contentType,
+    };
+  } finally {
+    if (localTimer) clearTimeout(localTimer);
+  }
 }
 
 /**
  * Internal transparent re-initialize using cached client initialize params.
  * The server's initialize response is consumed and never written to stdout.
  */
-async function internalInitialize(state) {
+async function internalInitialize(state, signal) {
   if (!initParams) {
     throw new ProxyUnavailableError('no cached initialize params for reconnect');
   }
@@ -269,8 +373,14 @@ async function internalInitialize(state) {
   };
 
   let initResult;
+  let negotiatedVersion = null;
   try {
-    initResult = await postOnce(state, initMessage, null, { onJson: () => {} });
+    initResult = await postOnce(state, initMessage, null, {
+      onJson: (obj) => {
+        if (!negotiatedVersion) negotiatedVersion = extractProtocolVersion(obj);
+      },
+      signal,
+    });
   } catch (err) {
     throw new ProxyUnavailableError(err?.message || 'fetch failed during re-initialize');
   }
@@ -286,13 +396,16 @@ async function internalInitialize(state) {
     throw new ProxyUnavailableError('re-initialize did not return Mcp-Session-Id');
   }
   sessionId = initResult.newSession;
+  const newProtocolVersion =
+    negotiatedVersion || extractProtocolVersion(initResult.parsed);
+  if (newProtocolVersion) protocolVersion = newProtocolVersion;
 
   try {
     const initialized = await postOnce(
       state,
       { jsonrpc: '2.0', method: 'notifications/initialized' },
       sessionId,
-      { onJson: () => {} },
+      { onJson: () => {}, signal },
     );
     if (!initialized.ok) {
       log(`notifications/initialized returned HTTP ${initialized.status} after reconnect`);
@@ -303,8 +416,14 @@ async function internalInitialize(state) {
   return sessionId;
 }
 
-async function recover(failedSession) {
-  if (sessionId && sessionId !== failedSession) return sessionId;
+async function recover(failedSession, signal) {
+  if (sessionId && sessionId !== failedSession) {
+    const state = await loadState();
+    if (!state) {
+      throw new ProxyUnavailableError('state file not found; is the OpenCode service running?');
+    }
+    return { state, sessionId };
+  }
   if (reconnectPromise) return reconnectPromise;
   reconnectPromise = (async () => {
     const state = await loadState();
@@ -313,7 +432,8 @@ async function recover(failedSession) {
     }
     log(`reconnecting to ${state.url} after session ${failedSession || '(none)'} failed`);
     sessionId = null;
-    return internalInitialize(state);
+    const newSessionId = await internalInitialize(state, signal);
+    return { state, sessionId: newSessionId };
   })();
   try {
     return await reconnectPromise;
@@ -322,27 +442,57 @@ async function recover(failedSession) {
   }
 }
 
-async function attemptRequest(state, message) {
+function createOutboundController(id) {
+  const ac = new AbortController();
+  const key = String(id);
+  inflightControllers.set(key, ac);
+  const timer = setTimeout(() => {
+    ac.__timedOut = true;
+    try {
+      ac.abort(new Error('OpenCode MCP proxy request timed out'));
+    } catch {
+      // ignore
+    }
+  }, getProxyTimeoutMs());
+  timer.unref?.();
+  return {
+    ac,
+    cleanup() {
+      clearTimeout(timer);
+      if (inflightControllers.get(key) === ac) inflightControllers.delete(key);
+    },
+  };
+}
+
+function timeoutDetail(ac) {
+  return ac.__timedOut ? 'request timed out' : 'request aborted';
+}
+
+async function attemptRequest(state, message, signal) {
+  let emitted = false;
   let result;
   try {
     result = await postOnce(state, message, sessionId, {
+      signal,
       onJson: (obj) => {
+        emitted = true;
         emit(obj);
       },
     });
   } catch (err) {
-    return { kind: 'network', error: err, emitted: false };
+    return { kind: 'network', error: err, emitted };
   }
 
+  if (result.emitted) emitted = true;
   if (result.newSession) sessionId = result.newSession;
 
   if (result.status === 401 || result.status === 404) {
-    return { kind: 'recoverable', status: result.status, parsed: result.parsed };
+    return { kind: 'recoverable', status: result.status, parsed: result.parsed, emitted };
   }
   if (!result.ok) {
-    return { kind: 'http-error', status: result.status, parsed: result.parsed };
+    return { kind: 'http-error', status: result.status, parsed: result.parsed, emitted };
   }
-  return { kind: 'ok', status: result.status, emitted: result.emitted };
+  return { kind: 'ok', status: result.status, emitted };
 }
 
 async function handleInitialize(message) {
@@ -352,93 +502,154 @@ async function handleInitialize(message) {
       ? structuredClone(message.params)
       : message.params ?? {};
 
-  const state = await loadState();
-  if (!state) {
-    await emit(unavailableError(id, 'state file not found'));
-    return;
-  }
-
-  let result;
+  const { ac, cleanup } = createOutboundController(id);
   try {
-    // initialize must never carry a stale Mcp-Session-Id
-    result = await postOnce(state, message, null, {
-      onJson: (obj) => {
-        emit(obj);
-      },
-    });
-  } catch (err) {
-    await emit(unavailableError(id, err?.message || 'fetch failed'));
-    return;
-  }
-
-  if (result.newSession) sessionId = result.newSession;
-
-  if (!result.ok && !result.emitted) {
-    if (result.parsed && typeof result.parsed === 'object') {
-      await emit(result.parsed);
-    } else {
-      await emit(unavailableError(id, `HTTP ${result.status}`));
+    const state = await loadState();
+    if (!state) {
+      await emit(unavailableError(id, 'state file not found'));
+      return;
     }
+
+    let result;
+    let negotiatedVersion = null;
+    try {
+      // initialize must never carry a stale Mcp-Session-Id
+      result = await postOnce(state, message, null, {
+        signal: ac.signal,
+        onJson: (obj) => {
+          if (!negotiatedVersion) negotiatedVersion = extractProtocolVersion(obj);
+          emit(obj);
+        },
+      });
+    } catch (err) {
+      if (ac.__cancelledByClient || ac.__shuttingDown) return;
+      await emit(unavailableError(id, err?.message || 'fetch failed'));
+      return;
+    }
+
+    if (result.newSession) sessionId = result.newSession;
+    const newProtocolVersion =
+      negotiatedVersion || extractProtocolVersion(result.parsed);
+    if (newProtocolVersion) protocolVersion = newProtocolVersion;
+
+    if (!result.ok && !result.emitted) {
+      if (result.parsed && typeof result.parsed === 'object') {
+        await emit(result.parsed);
+      } else {
+        await emit(unavailableError(id, `HTTP ${result.status}`));
+      }
+    }
+  } finally {
+    cleanup();
   }
 }
 
 async function handleForwardRequest(message) {
-  if (pendingClientInit) {
-    try {
-      await pendingClientInit;
-    } catch {
-      // handled by initialize flow
-    }
-  }
   const id = message.id;
-  const state = await loadState();
-  if (!state) {
-    await emit(unavailableError(id, 'state file not found'));
-    return;
-  }
-
-  const failedSession = sessionId;
-  let outcome;
+  const { ac, cleanup } = createOutboundController(id);
+  const suppressed = () => ac.__cancelledByClient || ac.__shuttingDown;
   try {
-    outcome = await attemptRequest(state, message);
-  } catch (err) {
-    outcome = { kind: 'network', error: err };
-  }
-  if (outcome.kind === 'ok') return;
-
-  if (outcome.kind === 'network' || outcome.kind === 'recoverable') {
-    try {
-      const freshState = await loadState();
-      if (!freshState) {
-        throw new ProxyUnavailableError('state file not found; is the OpenCode service running?');
+    if (pendingClientInit) {
+      try {
+        await pendingClientInit;
+      } catch {
+        // handled by initialize flow
       }
-      await recover(failedSession);
-      const retry = await attemptRequest(freshState, message);
+    }
+    if (ac.signal.aborted) {
+      if (!suppressed()) await emit(connectionDroppedError(id, timeoutDetail(ac)));
+      return;
+    }
+
+    const state = await loadState();
+    if (!state) {
+      await emit(unavailableError(id, 'state file not found'));
+      return;
+    }
+
+    const failedSession = sessionId;
+    let outcome;
+    try {
+      outcome = await attemptRequest(state, message, ac.signal);
+    } catch (err) {
+      outcome = { kind: 'network', error: err, emitted: false };
+    }
+    if (outcome.kind === 'ok') return;
+
+    if (ac.signal.aborted) {
+      if (!suppressed()) await emit(connectionDroppedError(id, timeoutDetail(ac)));
+      return;
+    }
+
+    if (outcome.kind === 'network') {
+      // Only retry after reconnect when the call is read-only/idempotent and
+      // nothing has been emitted to the client yet. Side-effecting calls must
+      // NOT be blindly retried to avoid duplicate execution.
+      const safe = isSafeToRetry(message) && !outcome.emitted;
+      if (!safe) {
+        await emit(
+          connectionDroppedError(
+            id,
+            outcome.error?.message ? String(outcome.error.message) : 'network error',
+          ),
+        );
+        return;
+      }
+    } else if (outcome.kind === 'recoverable') {
+      // 401/404 are rejected before proto.handleRequest executes the call.
+      if (outcome.emitted) {
+        await emit(connectionDroppedError(id, `HTTP ${outcome.status}`));
+        return;
+      }
+    } else {
+      // Non-recoverable HTTP error
+      if (
+        outcome.parsed &&
+        typeof outcome.parsed === 'object' &&
+        (outcome.parsed.error || outcome.parsed.jsonrpc)
+      ) {
+        await emit(outcome.parsed);
+      } else {
+        await emit(rpcError(id, -32001, `OpenCode MCP server returned HTTP ${outcome.status}`));
+      }
+      return;
+    }
+
+    // Safe retry path (safe network failure or recoverable 401/404).
+    try {
+      const recovered = await recover(failedSession, ac.signal);
+      if (ac.signal.aborted) {
+        if (!suppressed()) await emit(connectionDroppedError(id, timeoutDetail(ac)));
+        return;
+      }
+      const retry = await attemptRequest(recovered.state, message, ac.signal);
       if (retry.kind === 'ok') return;
+      if (ac.signal.aborted) {
+        if (!suppressed()) await emit(connectionDroppedError(id, timeoutDetail(ac)));
+        return;
+      }
       if (retry.kind === 'http-error' || retry.kind === 'recoverable') {
         if (retry.parsed && typeof retry.parsed === 'object') {
           await emit(retry.parsed);
         } else {
           await emit(unavailableError(id, `HTTP ${retry.status}`));
         }
+      } else if (retry.kind === 'network') {
+        await emit(
+          connectionDroppedError(
+            id,
+            retry.error?.message ? String(retry.error.message) : 'connection failed',
+          ),
+        );
       } else {
         await emit(unavailableError(id, retry.error?.message || 'connection failed'));
       }
     } catch (err) {
+      if (suppressed()) return;
       await emit(unavailableError(id, err?.message || 'connection failed'));
     }
-    return;
-  }
-
-  // Non-recoverable HTTP error
-  if (
-    outcome.parsed &&
-    typeof outcome.parsed === 'object' &&
-    (outcome.parsed.error || outcome.parsed.jsonrpc)
-  ) {
-    await emit(outcome.parsed);
-  } else {
-    await emit(rpcError(id, -32001, `OpenCode MCP server returned HTTP ${outcome.status}`));
+  } finally {
+    cleanup();
   }
 }
 
@@ -501,6 +712,20 @@ function dispatchMessage(message) {
     return;
   }
   if (hasMethod && !hasId) {
+    if (message.method === 'notifications/cancelled') {
+      const requestId = message.params?.requestId;
+      if (requestId !== undefined && requestId !== null) {
+        const ac = inflightControllers.get(String(requestId));
+        if (ac) {
+          ac.__cancelledByClient = true;
+          try {
+            ac.abort(message.params?.reason || 'cancelled');
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
     // Notification from client: forward, never emit a response.
     track(handleNotification(message));
     return;
@@ -571,9 +796,30 @@ async function shutdown(code = 0, { waitInflight = false } = {}) {
   } catch {
     // ignore
   }
-  if (waitInflight) {
-    await Promise.allSettled([...inflightSet]);
+  if (waitInflight && inflightSet.size > 0) {
+    await new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve();
+      };
+      timer = setTimeout(finish, getShutdownDeadlineMs());
+      timer.unref?.();
+      Promise.allSettled([...inflightSet]).then(finish, finish);
+    });
   }
+  for (const ac of Array.from(inflightControllers.values())) {
+    ac.__shuttingDown = true;
+    try {
+      ac.abort('shutdown');
+    } catch {
+      // ignore
+    }
+  }
+  inflightControllers.clear();
   await cleanupRemote();
   try {
     await writeChain;
@@ -584,22 +830,48 @@ async function shutdown(code = 0, { waitInflight = false } = {}) {
 }
 
 let stdinBuffer = '';
+let discardingOversizedLine = false;
 
 process.stdin.setEncoding('utf8');
 process.stdout.on('error', () => {});
 process.stdin.on('data', (chunk) => {
+  if (discardingOversizedLine) {
+    const nl = chunk.indexOf('\n');
+    if (nl === -1) return;
+    discardingOversizedLine = false;
+    chunk = chunk.slice(nl + 1);
+  }
   stdinBuffer += chunk;
   let idx;
   while ((idx = stdinBuffer.indexOf('\n')) !== -1) {
     let line = stdinBuffer.slice(0, idx);
     stdinBuffer = stdinBuffer.slice(idx + 1);
     if (line.endsWith('\r')) line = line.slice(0, -1);
+    if (Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) {
+      track(emit(rpcError(null, -32600, 'Request too large')));
+      continue;
+    }
     dispatchLine(line);
+  }
+  if (Buffer.byteLength(stdinBuffer, 'utf8') > MAX_LINE_BYTES) {
+    stdinBuffer = '';
+    discardingOversizedLine = true;
+    track(emit(rpcError(null, -32600, 'Request too large')));
   }
 });
 process.stdin.on('end', () => {
+  if (discardingOversizedLine) {
+    discardingOversizedLine = false;
+    stdinBuffer = '';
+    shutdown(0, { waitInflight: true });
+    return;
+  }
   if (stdinBuffer.trim()) {
-    dispatchLine(stdinBuffer);
+    if (Buffer.byteLength(stdinBuffer, 'utf8') > MAX_LINE_BYTES) {
+      track(emit(rpcError(null, -32600, 'Request too large')));
+    } else {
+      dispatchLine(stdinBuffer);
+    }
   }
   stdinBuffer = '';
   shutdown(0, { waitInflight: true });

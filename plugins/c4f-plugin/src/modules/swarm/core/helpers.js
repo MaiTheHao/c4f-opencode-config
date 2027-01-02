@@ -137,24 +137,42 @@ export function truncateMessages(messages, maxBytes) {
   return { messages: kept, truncated: false };
 }
 
+const BUSY_ERROR_RE = /SQLITE_BUSY|database is locked|SQLITE_LOCKED|database table is locked/i;
+
 export function isBusyError(err) {
   if (!err) return false;
-  const cause = String(err.details?.cause ?? err.cause ?? err.message ?? '');
-  if (!/SQLITE_BUSY|database is locked|SQLITE_LOCKED/i.test(cause)) return false;
-  return err.code === 'PERSIST_FAILED' || err.code === 'SQLITE_BUSY';
+  if (err.code !== 'PERSIST_FAILED' && err.code !== 'SQLITE_BUSY') return false;
+  const details = err.details ?? {};
+  const errcode = details.errcode ?? err.errcode;
+  if (errcode === 5 || errcode === 6) return true;
+  const texts = [
+    details.errstr,
+    details.cause,
+    details.message,
+    err.cause,
+    err.message,
+  ];
+  return texts.some((value) => typeof value === 'string' && BUSY_ERROR_RE.test(value));
 }
 
-/** Retry an async write once after a short delay when SQLite reports BUSY. */
-export async function withBusyRetry(fn, { retries = 1, delayMs = 50 } = {}) {
+/**
+ * Retry an async write with jittered exponential backoff when SQLite reports BUSY/LOCKED.
+ */
+export async function withBusyRetry(fn, { retries = 3, delayMs = 40 } = {}) {
+  const maxRetries = Number.isInteger(retries) && retries >= 0 ? retries : 3;
+  const baseDelay = Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : 40;
   let attempt = 0;
   for (;;) {
     try {
       return await fn();
     } catch (err) {
-      if (attempt >= retries || !isBusyError(err)) throw err;
+      if (attempt >= maxRetries || !isBusyError(err)) throw err;
+      const exponential = baseDelay * (2 ** attempt);
+      const jitter = baseDelay > 0 ? Math.floor(Math.random() * baseDelay) : 0;
+      const waitMs = Math.min(exponential + jitter, 5000);
       attempt += 1;
       await new Promise((resolve) => {
-        const timer = setTimeout(resolve, delayMs);
+        const timer = setTimeout(resolve, waitMs);
         if (timer && typeof timer.unref === 'function') timer.unref();
       });
     }

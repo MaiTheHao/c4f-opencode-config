@@ -15,15 +15,45 @@ export const LIMITS = Object.freeze({
   rateLimitMax: 10,
   rateLimitWindowMs: 60000,
   sqliteBusyTimeoutMs: 1000,
+  stallThresholdMs: 300000,
 });
+
+export const TASK_OPS = Object.freeze([
+  'create',
+  'accept',
+  'list',
+  'get',
+  'claim',
+  'complete',
+  'approve',
+  'reject',
+  'fail',
+  'release',
+  'cancel',
+  'land',
+]);
 
 const READ_BOARD_MAX_LIMIT = 500;
 const SPACE_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 const MEMBER_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 const CHANNEL_RE = /^[a-z][a-z0-9-]{0,23}$/;
 const WORKSPACES = new Set(['inherit', 'share']);
-const SWARM_ACTIONS = new Set(['status', 'models', 'title', 'add', 'kill', 'model', 'channel']);
+const SWARM_ACTIONS = new Set([
+  'status', 'models', 'title', 'add', 'kill', 'model', 'channel', 'task', 'inspect',
+]);
 const CHANNEL_OPS = new Set(['create', 'archive', 'subscribe', 'unsubscribe', 'list']);
+const TASK_OP_SET = new Set(TASK_OPS);
+const TASK_STRING_FIELDS = [
+  'id', 'title', 'description', 'acceptance_criteria', 'acceptanceCriteria',
+  'status', 'branch', 'commit_sha', 'commitSha', 'reason', 'owner', 'label',
+  'source', 'external_ref', 'externalRef', 'reopen_to', 'reopenTo',
+  'priority', 'error', 'base_head', 'baseHead',
+];
+const TASK_BOOL_FIELDS = [
+  'accept', 'reopen', 'include_details', 'includeDetails',
+];
+const TASK_STRING_ARRAY_FIELDS = ['depends_on', 'dependsOn', 'labels'];
+const TASK_INT_FIELDS = ['limit', 'expected_version', 'expectedVersion'];
 
 function fail(code, details) {
   throw new BusError(code, details);
@@ -301,6 +331,67 @@ function validateModelAction(input) {
   return out;
 }
 
+function validateTaskInput(task) {
+  if (task === undefined || task === null) return undefined;
+  if (typeof task !== 'object' || Array.isArray(task)) {
+    fail('INVALID_ACTION', { field: 'task' });
+  }
+  const out = { ...task };
+  for (const field of TASK_STRING_FIELDS) {
+    if (out[field] !== undefined && typeof out[field] !== 'string') {
+      fail('INVALID_ACTION', { field: 'task', taskField: field });
+    }
+  }
+  for (const field of TASK_BOOL_FIELDS) {
+    if (out[field] !== undefined && typeof out[field] !== 'boolean') {
+      fail('INVALID_ACTION', { field: 'task', taskField: field });
+    }
+  }
+  for (const field of TASK_STRING_ARRAY_FIELDS) {
+    if (out[field] === undefined) continue;
+    if (!Array.isArray(out[field]) || out[field].some((item) => typeof item !== 'string')) {
+      fail('INVALID_ACTION', { field: 'task', taskField: field });
+    }
+  }
+  for (const field of TASK_INT_FIELDS) {
+    if (out[field] === undefined) continue;
+    if (!Number.isInteger(out[field]) || out[field] < 0) {
+      fail('INVALID_ACTION', { field: 'task', taskField: field });
+    }
+  }
+  if (out.metadata !== undefined) {
+    if (out.metadata === null
+      || typeof out.metadata !== 'object'
+      || Array.isArray(out.metadata)) {
+      fail('INVALID_ACTION', { field: 'task', taskField: 'metadata' });
+    }
+  }
+  return out;
+}
+
+function validateTaskAction(input) {
+  if (typeof input.task_op !== 'string' || !TASK_OP_SET.has(input.task_op)) {
+    fail('INVALID_ACTION', { field: 'task_op', task_op: input.task_op });
+  }
+  const task = validateTaskInput(input.task);
+  const out = { action: 'task', task_op: input.task_op };
+  if (task !== undefined) out.task = task;
+  return out;
+}
+
+function validateInspectName(name) {
+  if (typeof name !== 'string' || !MEMBER_RE.test(name)
+    || name === 'all' || name.startsWith('coordinator-')) {
+    fail('INVALID_ID', { name });
+  }
+  return name;
+}
+
+function validateInspectAction(input) {
+  requireField(input, 'name');
+  return { action: 'inspect', name: validateInspectName(input.name) };
+}
+
 function validateChannelAction(input) {
   if (typeof input.op !== 'string' || !CHANNEL_OPS.has(input.op)) {
     fail('INVALID_ACTION', { field: 'op', op: input.op });
@@ -337,6 +428,8 @@ export function validateSwarmAction(input, options = {}) {
   if (action === 'add') return validateAddAction(input, options);
   if (action === 'kill') return validateKillAction(input);
   if (action === 'model') return validateModelAction(input);
+  if (action === 'task') return validateTaskAction(input);
+  if (action === 'inspect') return validateInspectAction(input);
   return validateChannelAction(input);
 }
 

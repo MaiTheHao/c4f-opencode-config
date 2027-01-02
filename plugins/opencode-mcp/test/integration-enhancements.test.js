@@ -2,6 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { callTool } from '../src/tools/index.js';
+import {
+  clearModelCooldowns,
+  getModelCooldown,
+  recordModelCooldown,
+} from '../src/quota-handler.js';
 import { createMockBridge, idleMessages, waitFor } from './helpers.js';
 
 const CONFIG = { defaultWaitSeconds: 45 };
@@ -1245,4 +1250,299 @@ test('opencode_batch launches fallback immediately when one job hits quota while
   assert.equal(slowJob.text, 'slow ok');
   // Compact JSON in content[0].text (no pretty-print newlines).
   assert.equal(result.content[0].text.includes('\n  "'), false);
+});
+
+// ---------------------------------------------------------------------------
+// Guard inheritance on opencode_send / opencode_command
+// ---------------------------------------------------------------------------
+
+test('opencode_send inherits the stored readonly guard from opencode_run', async () => {
+  const mock = createMockBridge();
+  const runResult = await callTool(
+    'opencode_run',
+    { prompt: 'seed readonly', dir: '/tmp/work', waitSeconds: 0, readOnly: true },
+    toolCtx(mock.bridge),
+  );
+  assert.equal(runResult.isError, false);
+  const sessionID = runResult.structuredContent.sessionID;
+  assert.ok(sessionID);
+
+  const sendPromise = callTool(
+    'opencode_send',
+    { sessionID, prompt: 'continue', waitSeconds: 2, permissionPolicy: 'once' },
+    toolCtx(mock.bridge),
+  );
+  await waitFor(() => mock.channel.subscriptions.length > 0, 2000, 'send subscription');
+  const perm = {
+    id: 'perm_send_edit',
+    sessionID,
+    action: 'edit',
+    resources: ['/tmp/work/a.js'],
+  };
+  mock.state.permissions[sessionID] = [perm];
+  mock.channel.push({ type: 'permission.asked', data: { ...perm } });
+  await waitFor(
+    () =>
+      mock.calls.some(
+        (c) =>
+          c.method === 'replyPermission' &&
+          c.args[1] === 'perm_send_edit' &&
+          c.args[2] === 'reject',
+      ),
+    2000,
+    'send inherited guard rejection',
+  );
+
+  mock.state.permissions[sessionID] = [];
+  mock.state.active = {};
+  mock.state.inbox = {};
+  mock.state.messages[sessionID] = idleMessages(sessionID, {
+    text: 'send done',
+    time: Date.now() + 1000,
+  });
+  mock.channel.push({ type: 'session.idle', data: { sessionID } });
+  const result = await sendPromise;
+  assert.equal(result.isError, false);
+  const p = result.structuredContent;
+  assert.equal(p.status, 'succeeded');
+  assert.equal(p.guardRejections.length, 1);
+  assert.equal(p.guardRejections[0].id, 'perm_send_edit');
+  assert.match(String(p.guardRejections[0].reason), /readonly/i);
+});
+
+test('opencode_command applies explicit guard args and rejects writes', async () => {
+  const mock = createMockBridge();
+  const sessionID = 'ses_cmd_guard';
+  const cmdPromise = callTool(
+    'opencode_command',
+    {
+      sessionID,
+      name: '/swarm',
+      waitSeconds: 2,
+      readOnly: true,
+      permissionPolicy: 'once',
+    },
+    toolCtx(mock.bridge),
+  );
+  await waitFor(
+    () => mock.channel.subscriptions.length > 0,
+    2000,
+    'command subscription',
+  );
+  const perm = {
+    id: 'perm_cmd_write',
+    sessionID,
+    action: 'write_file',
+    resources: ['/tmp/work/b.js'],
+  };
+  mock.state.permissions[sessionID] = [perm];
+  mock.channel.push({ type: 'permission.asked', data: { ...perm } });
+  await waitFor(
+    () =>
+      mock.calls.some(
+        (c) =>
+          c.method === 'replyPermission' &&
+          c.args[1] === 'perm_cmd_write' &&
+          c.args[2] === 'reject',
+      ),
+    2000,
+    'command explicit guard rejection',
+  );
+
+  mock.state.permissions[sessionID] = [];
+  mock.state.active = {};
+  mock.state.inbox = {};
+  mock.state.messages[sessionID] = idleMessages(sessionID, {
+    text: 'command done',
+    time: Date.now() + 1000,
+  });
+  mock.channel.push({ type: 'session.idle', data: { sessionID } });
+  const result = await cmdPromise;
+  assert.equal(result.isError, false);
+  const p = result.structuredContent;
+  assert.equal(p.status, 'succeeded');
+  assert.equal(p.guardRejections.length, 1);
+  assert.equal(p.guardRejections[0].action, 'write_file');
+  assert.match(String(p.guardRejections[0].reason), /readonly/i);
+});
+
+test('opencode_command inherits the stored guard from opencode_run', async () => {
+  const mock = createMockBridge();
+  const runResult = await callTool(
+    'opencode_run',
+    { prompt: 'seed readonly', dir: '/tmp/work', waitSeconds: 0, allowedTools: ['read'] },
+    toolCtx(mock.bridge),
+  );
+  const sessionID = runResult.structuredContent.sessionID;
+  const cmdPromise = callTool(
+    'opencode_command',
+    { sessionID, name: 'swarm', waitSeconds: 2, permissionPolicy: 'once' },
+    toolCtx(mock.bridge),
+  );
+  await waitFor(
+    () => mock.channel.subscriptions.length > 0,
+    2000,
+    'command subscription',
+  );
+  const perm = {
+    id: 'perm_cmd_inherited',
+    sessionID,
+    action: 'edit',
+    resources: ['/tmp/work/c.js'],
+  };
+  mock.state.permissions[sessionID] = [perm];
+  mock.channel.push({ type: 'permission.asked', data: { ...perm } });
+  await waitFor(
+    () =>
+      mock.calls.some(
+        (c) =>
+          c.method === 'replyPermission' &&
+          c.args[1] === 'perm_cmd_inherited' &&
+          c.args[2] === 'reject',
+      ),
+    2000,
+    'command inherited guard rejection',
+  );
+  mock.state.permissions[sessionID] = [];
+  mock.state.messages[sessionID] = idleMessages(sessionID, {
+    text: 'inherited done',
+    time: Date.now() + 1000,
+  });
+  mock.channel.push({ type: 'session.idle', data: { sessionID } });
+  const result = await cmdPromise;
+  assert.equal(result.structuredContent.status, 'succeeded');
+  assert.equal(result.structuredContent.guardRejections.length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Quota cooldown circuit-breaker skipping in opencode_batch
+// ---------------------------------------------------------------------------
+
+test('opencode_batch skips a cooling-down primary model straight to the fallback', async () => {
+  clearModelCooldowns();
+  try {
+    recordModelCooldown('provA/m1#high', { retryAfterSeconds: 60, kind: 'quota_exceeded' });
+    const mock = createMockBridge();
+    const result = await callTool(
+      'opencode_batch',
+      {
+        jobs: [
+          {
+            id: 'cool-job',
+            prompt: 'p',
+            model: 'provA/m1#high',
+            fallbackModels: ['provB/m2'],
+          },
+        ],
+        dir: '/tmp/batch-cooldown',
+        waitSeconds: 0,
+      },
+      toolCtx(mock.bridge),
+    );
+    assert.equal(result.isError, false);
+    const createModels = mock.calls
+      .filter((c) => c.method === 'createSession')
+      .map((c) => c.args[0].model);
+    assert.deepEqual(createModels, [{ providerID: 'provB', id: 'm2' }]);
+    const job = result.structuredContent.results[0];
+    assert.equal(job.model, 'provB/m2');
+    assert.ok(Array.isArray(job.fallbackAttempts));
+    assert.ok(
+      job.fallbackAttempts.some(
+        (a) => a.skippedCooldown === true && a.model === 'provA/m1#high',
+      ),
+    );
+    assert.equal(getModelCooldown('provA/m1#high') !== null, true);
+  } finally {
+    clearModelCooldowns();
+  }
+});
+
+test('opencode_batch still tries primary/earliest-expiring when all candidates are cooling', async () => {
+  clearModelCooldowns();
+  try {
+    recordModelCooldown('provA/m1', { retryAfterSeconds: 60 });
+    recordModelCooldown('provB/m2', { retryAfterSeconds: 5 });
+    const mock = createMockBridge();
+    const result = await callTool(
+      'opencode_batch',
+      {
+        jobs: [
+          { id: 'all-cool', prompt: 'p', model: 'provA/m1', fallbackModels: ['provB/m2'] },
+        ],
+        dir: '/tmp/batch-all-cool',
+        waitSeconds: 0,
+      },
+      toolCtx(mock.bridge),
+    );
+    assert.equal(result.isError, false);
+    const createModels = mock.calls
+      .filter((c) => c.method === 'createSession')
+      .map((c) => c.args[0].model);
+    assert.equal(createModels.length, 1);
+    // Earliest-expiring fallback wins to avoid a deadlock.
+    assert.deepEqual(createModels[0], { providerID: 'provB', id: 'm2' });
+
+    // With equal cooldowns the primary is tried first.
+    clearModelCooldowns();
+    recordModelCooldown('provA/m1', { retryAfterSeconds: 60 });
+    recordModelCooldown('provB/m2', { retryAfterSeconds: 60 });
+    const mock2 = createMockBridge();
+    await callTool(
+      'opencode_batch',
+      {
+        jobs: [
+          { id: 'tie', prompt: 'p', model: 'provA/m1', fallbackModels: ['provB/m2'] },
+        ],
+        dir: '/tmp/batch-tie',
+        waitSeconds: 0,
+      },
+      toolCtx(mock2.bridge),
+    );
+    const primaryModels = mock2.calls
+      .filter((c) => c.method === 'createSession')
+      .map((c) => c.args[0].model);
+    assert.deepEqual(primaryModels, [{ providerID: 'provA', id: 'm1' }]);
+  } finally {
+    clearModelCooldowns();
+  }
+});
+
+test('opencode_run interrupts an orphaned session when switching to fallback after quota', async () => {
+  clearModelCooldowns();
+  try {
+    let attempts = 0;
+    const mock = createMockBridge({
+      state: { active: {} },
+      methods: {
+        promptSession: async () => {
+          attempts += 1;
+          if (attempts === 1) {
+            throw Object.assign(new Error('quota exceeded, retry after 9s'), {
+              status: 429,
+            });
+          }
+          return { id: 'msg_fb', time: { created: Date.now() } };
+        },
+      },
+    });
+    const result = await callTool(
+      'opencode_run',
+      {
+        prompt: 'fallback after orphan',
+        dir: '/tmp/work',
+        model: 'provA/m1',
+        fallbackModels: ['provB/m2'],
+        waitSeconds: 0,
+      },
+      toolCtx(mock.bridge),
+    );
+    assert.equal(result.isError, false);
+    const interruptCalls = mock.calls.filter((c) => c.method === 'interruptSession');
+    assert.ok(interruptCalls.length >= 1);
+    assert.equal(interruptCalls[0].args[0], 'ses_1');
+    assert.deepEqual(interruptCalls[0].args[1], { resume: false });
+  } finally {
+    clearModelCooldowns();
+  }
 });

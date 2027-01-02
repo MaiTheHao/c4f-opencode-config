@@ -1,9 +1,24 @@
 import { BusError } from '../contract/domain-errors.js';
-import { MEMBER_STATE, SPACE_STATE } from '../contract/constants.js';
+import { CLEANUP_STATE, MEMBER_STATE, SPACE_STATE } from '../contract/constants.js';
 import { ensureCoordinatorSpace } from './spaces.js';
 import { findLatestUndeliveredCandidate, isOwner, resolveCaller } from './board-support.js';
+import { toWorkspaceTarget, withBusyRetry } from './helpers.js';
 
-export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue, instructions, sessionHooks }) {
+export function createBoardLifecycle({
+  backend,
+  wakeEngine,
+  now,
+  root,
+  enqueue,
+  instructions,
+  sessionHooks,
+  workspaceManager,
+  peerRuntime,
+  limits,
+}) {
+  const schedule = typeof enqueue === 'function'
+    ? enqueue
+    : (_key, fn) => Promise.resolve().then(fn);
   async function putRole(sessionID, role) {
     if (!instructions || typeof instructions.putRole !== 'function') return;
     try {
@@ -58,41 +73,132 @@ export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue, 
   async function reconcileBoot() {
     const spaces = backend.spaces.list();
     let repaired = 0;
+    let resetDeliveries = 0;
+    let releasedTasks = 0;
+    let cleanedWorkspaces = 0;
     for (const spaceRecord of spaces) {
       if (spaceRecord.state !== SPACE_STATE.OPEN) continue;
-      let updated;
+      let outcome;
       try {
-        updated = await enqueue(spaceRecord.id, async () => backend.transaction(() => {
-          const record = backend.spaces.get(spaceRecord.id);
-          if (record.state !== SPACE_STATE.OPEN) return [];
-          const roster = backend.roster(spaceRecord.id);
-          const changed = [];
-          for (const member of roster.list()) {
-            if (member.killed || member.state === MEMBER_STATE.KILLED) continue;
-            if (member.state !== MEMBER_STATE.WORKING
-              && member.state !== MEMBER_STATE.WAITING) continue;
-            const next = roster.update(member.name, {
-              state: MEMBER_STATE.STOPPED,
-              wakeMode: 'mentions',
-              waitSince: null,
-              lastNudgedSeq: Math.min(
-                Number(member.lastNudgedSeq) || 0,
-                Number(member.lastReadSeq) || 0,
-              ),
-              updatedAt: now(),
-            });
-            changed.push(next);
-          }
-          return changed;
-        }));
+        outcome = await schedule(spaceRecord.id, async () =>
+          withBusyRetry(() => backend.transaction(() => {
+            const record = backend.spaces.get(spaceRecord.id);
+            if (record.state !== SPACE_STATE.OPEN) {
+              return {
+                changed: [],
+                resetDeliveries: 0,
+                releasedTasks: 0,
+                cleanupMembers: [],
+              };
+            }
+            const roster = backend.roster(spaceRecord.id);
+            const ts = now();
+            const changed = [];
+            const stoppedNames = new Set();
+            for (const member of roster.list()) {
+              if (member.killed || member.state === MEMBER_STATE.KILLED) continue;
+              if (member.state !== MEMBER_STATE.WORKING
+                && member.state !== MEMBER_STATE.WAITING) continue;
+              const next = roster.update(member.name, {
+                state: MEMBER_STATE.STOPPED,
+                wakeMode: 'mentions',
+                waitSince: null,
+                lastNudgedSeq: Math.min(
+                  Number(member.lastNudgedSeq) || 0,
+                  Number(member.lastReadSeq) || 0,
+                ),
+                updatedAt: ts,
+              });
+              changed.push(next);
+              stoppedNames.add(next.name);
+            }
+            let resetCount = 0;
+            if (typeof backend.deliveries === 'function') {
+              const deliveryStore = backend.deliveries(spaceRecord.id);
+              if (deliveryStore && typeof deliveryStore.resetStaleInFlight === 'function') {
+                resetCount = Number(deliveryStore.resetStaleInFlight({
+                  now: ts,
+                  staleLockMs: 0,
+                })) || 0;
+              }
+            }
+            let releasedCount = 0;
+            if (typeof backend.tasks === 'function'
+              && typeof backend.tasks(spaceRecord.id).releaseByOwner === 'function') {
+              const taskStore = backend.tasks(spaceRecord.id);
+              const owners = new Set(stoppedNames);
+              for (const member of roster.list()) {
+                if (member.killed || member.state === MEMBER_STATE.KILLED) {
+                  owners.add(member.name);
+                }
+              }
+              for (const owner of owners) {
+                const released = taskStore.releaseByOwner(owner, {
+                  actor: 'system',
+                  actorType: 'system',
+                  reason: 'boot_reconcile',
+                  now: ts,
+                });
+                if (Array.isArray(released)) releasedCount += released.length;
+              }
+            }
+            let cleanupMembers = [];
+            if (workspaceManager && typeof roster.listCleanupPending === 'function') {
+              cleanupMembers = roster.listCleanupPending();
+            }
+            return {
+              changed,
+              resetDeliveries: resetCount,
+              releasedTasks: releasedCount,
+              cleanupMembers,
+            };
+          })));
       } catch (err) {
         if (err?.code === 'UNKNOWN_SPACE') continue;
         throw err;
       }
-      for (const member of updated) wakeEngine.noteMember(member);
-      repaired += updated.length;
+      for (const member of outcome.changed ?? []) wakeEngine.noteMember(member);
+      repaired += (outcome.changed ?? []).length;
+      resetDeliveries += outcome.resetDeliveries || 0;
+      releasedTasks += outcome.releasedTasks || 0;
+
+      for (const member of outcome.cleanupMembers ?? []) {
+        if (!workspaceManager || typeof workspaceManager.cleanup !== 'function') continue;
+        let cleanupState;
+        let cleanupError = null;
+        try {
+          await workspaceManager.cleanup(toWorkspaceTarget({
+            space: spaceRecord.id,
+            mode: member.workspace,
+            path: member.workspacePath,
+            name: member.name,
+            rootDir: root,
+          }));
+          cleanupState = CLEANUP_STATE.DONE;
+          cleanedWorkspaces += 1;
+        } catch (err) {
+          cleanupState = CLEANUP_STATE.FAILED;
+          cleanupError = err?.message ?? String(err);
+        }
+        try {
+          const updated = await schedule(spaceRecord.id, async () =>
+            withBusyRetry(() => backend.transaction(() => {
+              const rosterStore = backend.roster(spaceRecord.id);
+              const current = rosterStore.get(member.name);
+              if (!current) return null;
+              return rosterStore.update(member.name, {
+                cleanupState,
+                cleanupError,
+                updatedAt: now(),
+              });
+            })));
+          if (updated) wakeEngine.noteMember(updated);
+        } catch {
+          // Cleanup outcome recording is best effort; boot still completes.
+        }
+      }
     }
-    return { repaired };
+    return { repaired, resetDeliveries, releasedTasks, cleanedWorkspaces };
   }
 
   async function markSessionStopped(sessionID, reason) {
@@ -105,7 +211,7 @@ export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue, 
       let updatedMember = null;
       let output = { stopped: false };
       try {
-        output = backend.transaction(() => {
+        output = await withBusyRetry(() => backend.transaction(() => {
           const record = backend.spaces.get(space);
           if (record.state !== SPACE_STATE.OPEN) return { stopped: false };
           const roster = backend.roster(space);
@@ -129,7 +235,7 @@ export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue, 
             stopped: true,
             reason: reason ?? null,
           };
-        });
+        }));
       } catch (err) {
         if (err?.code === 'SPACE_CLOSED' || err?.code === 'UNKNOWN_SPACE') {
           return { stopped: false };
@@ -146,9 +252,9 @@ export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue, 
     const seq = Number(opts?.seq);
     const previous = opts?.previous ?? {};
     const allowRetry = opts?.allowRetry !== false;
-    return enqueue(space, async () => {
+    return schedule(space, async () => {
       let updatedMember = null;
-      const result = backend.transaction(() => {
+      const result = await withBusyRetry(() => backend.transaction(() => {
         const spaceRecord = backend.spaces.get(space);
         if (spaceRecord.state !== SPACE_STATE.OPEN) return { restored: false, retryTarget: null };
         const roster = backend.roster(space);
@@ -204,7 +310,7 @@ export function createBoardLifecycle({ backend, wakeEngine, now, root, enqueue, 
         });
         updatedMember = updated;
         return { restored: true, retryTarget: null };
-      });
+      }));
       if (updatedMember) wakeEngine.noteMember(updatedMember);
       return result;
     });

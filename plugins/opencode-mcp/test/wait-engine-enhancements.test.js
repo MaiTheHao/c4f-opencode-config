@@ -1162,3 +1162,242 @@ test('approvedPermissions is included on running timeout results after auto-appr
   assert.equal(result.approvedPermissions[0].decision, 'always');
   assert.equal(result.approvedPermissions[0].target, 'src/app.js');
 });
+
+// --------------------------------------------------------------------------- //
+// 6. performReply retry semantics & transient check-error tolerance
+// --------------------------------------------------------------------------- //
+
+test('performReply retries after transient replyPermission failure without recording duplicates', async () => {
+  for (const scenario of [
+    { decision: 'once', expectApproved: true },
+    { decision: 'reject', expectApproved: false },
+  ]) {
+    const sessionID = `ses_reply_${scenario.decision}`;
+    const perm = {
+      id: `perm_retry_${scenario.decision}`,
+      sessionID,
+      action: 'shell',
+      resources: ['ls'],
+    };
+    let attempts = 0;
+    const mock = createMockBridge({
+      state: { active: { [sessionID]: { type: 'running' } } },
+      methods: {
+        replyPermission: async () => {
+          attempts += 1;
+          if (attempts === 1) throw new Error('transient reply failure');
+          return { ok: true };
+        },
+      },
+    });
+    const promise = waitForSessions({
+      bridge: mock.bridge,
+      sessionIDs: [sessionID],
+      waitSeconds: 0.5,
+      permissionPolicy: scenario.decision,
+      reconcileMs: 50,
+      heartbeatMs: 10000,
+    });
+    await waitFor(() => mock.channel.subscriptions.length > 0, 2000, 'subscription');
+    mock.state.permissions[sessionID] = [perm];
+    mock.channel.push({ type: 'permission.asked', data: { ...perm } });
+    await waitFor(() => attempts >= 2, 1500, 'second replyPermission attempt');
+
+    mock.state.permissions[sessionID] = [];
+    mock.state.active = {};
+    mock.state.inbox = {};
+    mock.state.messages[sessionID] = idleMessages(sessionID, {
+      text: 'reply recovered',
+      time: Date.now(),
+    });
+    mock.channel.push({ type: 'session.idle', data: { sessionID } });
+    const result = await promise;
+    assert.equal(result.status, 'succeeded', scenario.decision);
+    assert.equal(result.text, 'reply recovered', scenario.decision);
+    assert.equal(
+      mock.calls.filter((c) => c.method === 'replyPermission').length,
+      2,
+      scenario.decision,
+    );
+    if (scenario.expectApproved) {
+      assert.equal(result.approvedPermissions.length, 1);
+      assert.equal(result.approvedPermissions[0].id, perm.id);
+      assert.equal(result.guardRejections, undefined);
+    } else {
+      assert.equal(result.approvedPermissions.length, 0);
+      assert.equal(result.guardRejections.length, 1);
+      assert.equal(result.guardRejections[0].id, perm.id);
+      assert.equal(result.guardRejections[0].reason, null);
+    }
+  }
+});
+
+test('runCheck survives a transient getActiveSessions failure and still settles succeeded', async () => {
+  let activeCalls = 0;
+  const sessionID = 'ses_transient_active';
+  const mock = createMockBridge({
+    state: { active: { [sessionID]: { type: 'running' } } },
+    methods: {
+      getActiveSessions: async () => {
+        activeCalls += 1;
+        if (activeCalls === 1) throw new Error('ECONNRESET transient');
+        return mock.state.active;
+      },
+    },
+  });
+  const promise = waitForSessions({
+    bridge: mock.bridge,
+    sessionIDs: [sessionID],
+    waitSeconds: 2,
+    reconcileMs: 40,
+    heartbeatMs: 10000,
+  });
+  await waitFor(() => mock.channel.subscriptions.length > 0, 2000, 'subscription');
+  mock.state.active = {};
+  mock.state.inbox = {};
+  mock.state.messages[sessionID] = idleMessages(sessionID, {
+    text: 'recovered',
+    time: Date.now(),
+  });
+  mock.channel.push({ type: 'session.idle', data: { sessionID } });
+  const result = await promise;
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.text, 'recovered');
+  assert.ok(activeCalls >= 2);
+});
+
+test('runCheck survives transient getInbox failure and settles on next reconcile', async () => {
+  let inboxCalls = 0;
+  const sessionID = 'ses_transient_inbox';
+  const mock = createMockBridge({
+    state: { active: {} },
+    methods: {
+      getInbox: async (sid) => {
+        inboxCalls += 1;
+        if (inboxCalls === 1) throw new Error('ECONNRESET inbox');
+        return mock.state.inbox[sid] ?? [];
+      },
+    },
+  });
+  mock.state.messages[sessionID] = idleMessages(sessionID, {
+    text: 'inbox recovered',
+    time: Date.now(),
+  });
+  const result = await waitForSessions({
+    bridge: mock.bridge,
+    sessionIDs: [sessionID],
+    waitSeconds: 1,
+    reconcileMs: 30,
+    heartbeatMs: 10000,
+  });
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.text, 'inbox recovered');
+  assert.ok(inboxCalls >= 2);
+});
+
+test('runCheck settles status=error only after 3 consecutive transient failures', async () => {
+  let activeCalls = 0;
+  const sessionID = 'ses_persistent_fail';
+  const mock = createMockBridge({
+    state: { active: { [sessionID]: { type: 'running' } } },
+    methods: {
+      getActiveSessions: async () => {
+        activeCalls += 1;
+        throw new Error('ECONNRESET persistent');
+      },
+    },
+  });
+  const result = await waitForSessions({
+    bridge: mock.bridge,
+    sessionIDs: [sessionID],
+    waitSeconds: 2,
+    reconcileMs: 25,
+    heartbeatMs: 10000,
+  });
+  assert.equal(result.status, 'error');
+  assert.match(String(result.error), /ECONNRESET persistent/);
+  assert.ok(activeCalls >= 3, `expected at least 3 check attempts, got ${activeCalls}`);
+});
+
+test('fatal 404 check error settles status=error immediately on attempt 1', async () => {
+  let activeCalls = 0;
+  const sessionID = 'ses_fatal_404';
+  const mock = createMockBridge({
+    state: { active: { [sessionID]: { type: 'running' } } },
+    methods: {
+      getActiveSessions: async () => {
+        activeCalls += 1;
+        throw Object.assign(new Error('session not found'), { status: 404 });
+      },
+    },
+  });
+  const started = Date.now();
+  const result = await waitForSessions({
+    bridge: mock.bridge,
+    sessionIDs: [sessionID],
+    waitSeconds: 3,
+    reconcileMs: 10000,
+    heartbeatMs: 10000,
+  });
+  assert.equal(result.status, 'error');
+  assert.match(String(result.error), /not found|404/);
+  assert.equal(activeCalls, 1);
+  assert.ok(Date.now() - started < 1000, 'fatal error must not wait for retries/reconcile');
+});
+
+test('transient check failure triggers a fast recheck and recovers within a short wait', async () => {
+  let activeCalls = 0;
+  const sessionID = 'ses_fast_recheck_recover';
+  const mock = createMockBridge({
+    state: { active: {} },
+    methods: {
+      getActiveSessions: async () => {
+        activeCalls += 1;
+        if (activeCalls === 1) throw new Error('ECONNRESET transient');
+        return mock.state.active;
+      },
+    },
+  });
+  mock.state.messages[sessionID] = idleMessages(sessionID, {
+    text: 'recovered fast',
+    time: Date.now(),
+  });
+  const started = Date.now();
+  const result = await waitForSessions({
+    bridge: mock.bridge,
+    sessionIDs: [sessionID],
+    waitSeconds: 1.5,
+    reconcileMs: 10000,
+    heartbeatMs: 10000,
+  });
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.text, 'recovered fast');
+  assert.ok(activeCalls >= 2);
+  assert.ok(Date.now() - started < 1400, 'fast recheck should settle well before wait timeout');
+});
+
+test('persistent transient errors settle via fast rechecks within ~1.5s under default reconcile', async () => {
+  let activeCalls = 0;
+  const sessionID = 'ses_fast_recheck_error';
+  const mock = createMockBridge({
+    state: { active: { [sessionID]: { type: 'running' } } },
+    methods: {
+      getActiveSessions: async () => {
+        activeCalls += 1;
+        throw new Error('ECONNRESET persistent');
+      },
+    },
+  });
+  const started = Date.now();
+  const result = await waitForSessions({
+    bridge: mock.bridge,
+    sessionIDs: [sessionID],
+    waitSeconds: 5,
+    reconcileMs: 10000,
+    heartbeatMs: 10000,
+  });
+  assert.equal(result.status, 'error');
+  assert.match(String(result.error), /ECONNRESET persistent/);
+  assert.ok(activeCalls >= 3);
+  assert.ok(Date.now() - started < 1800, 'persistent transient errors should settle quickly');
+});

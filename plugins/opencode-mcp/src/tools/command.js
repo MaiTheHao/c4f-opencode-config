@@ -10,8 +10,17 @@ import {
 } from '../wait-engine.js';
 import { computeBaseline, parseDelivery } from './send.js';
 import { parseOutputOptions, applyOutputFormatting } from '../output-formatter.js';
-import { getApprovedPermissions } from '../session-telemetry.js';
-import { classifyQuotaError, parseFallbackModels } from '../quota-handler.js';
+import { createPermissionEvaluator } from '../permission-guard.js';
+import {
+  getApprovedPermissions,
+  recordSessionGuard,
+} from '../session-telemetry.js';
+import {
+  classifyQuotaError,
+  clearModelCooldown,
+  parseFallbackModels,
+  recordModelCooldown,
+} from '../quota-handler.js';
 import {
   applyModelSwitch,
   buildQuotaFailurePayload,
@@ -25,6 +34,7 @@ import {
   parsePolicy,
   parseWaitSeconds,
   requireNonEmptyString,
+  resolveSessionGuard,
   sessionDir,
 } from './shared.js';
 
@@ -51,6 +61,12 @@ export default async function commandTool(args = {}, context = {}) {
   const permissionPolicy = parsePolicy(a.permissionPolicy);
   const limits = parseLimitOptions(a);
   const outputOptions = parseOutputOptions(a);
+  const guard = resolveSessionGuard(sessionID, a);
+  recordSessionGuard(sessionID, guard);
+  const permissionEvaluator = createPermissionEvaluator(guard, {
+    dir: sessionDir(sessionID),
+    fallbackPolicy: permissionPolicy,
+  });
 
   const modelArg = a.model === undefined || a.model === null ? null : a.model;
   if (modelArg !== null) parseModel(modelArg);
@@ -63,7 +79,7 @@ export default async function commandTool(args = {}, context = {}) {
   if (delivery !== undefined) commandPayload.delivery = delivery;
 
   const candidateState = createCandidateState(modelArg, fallbackModels);
-  const fallbackAttempts = [];
+  const fallbackAttempts = candidateState.attempts;
 
   const quotaFailure = (info, extra = {}) => {
     const payload = buildQuotaFailurePayload(info, {
@@ -100,6 +116,12 @@ export default async function commandTool(args = {}, context = {}) {
         });
         markCandidateFailed(candidateState, canon);
         if (candidateState.candidateIdx < candidateState.candidates.length) continue;
+        if (candidate.raw) {
+          recordModelCooldown(candidate.raw, {
+            retryAfterSeconds: info.retryAfterSeconds,
+            kind: info.kind,
+          });
+        }
         return quotaFailure(info, { model: candidate.raw ?? null, error: info.message });
       }
       throw err;
@@ -119,6 +141,12 @@ export default async function commandTool(args = {}, context = {}) {
         });
         markCandidateFailed(candidateState, canon);
         if (candidateState.candidateIdx < candidateState.candidates.length) continue;
+        if (candidate.raw) {
+          recordModelCooldown(candidate.raw, {
+            retryAfterSeconds: info.retryAfterSeconds,
+            kind: info.kind,
+          });
+        }
         return quotaFailure(info, { model: candidate.raw ?? null, error: info.message });
       }
       throw err;
@@ -130,6 +158,7 @@ export default async function commandTool(args = {}, context = {}) {
       sinceBySession: { [sessionID]: baseline },
       waitSeconds,
       permissionPolicy,
+      permissionEvaluator,
       limits,
       onProgress: context?.onProgress,
       signal: context?.signal,
@@ -175,8 +204,9 @@ export default async function commandTool(args = {}, context = {}) {
           result.retryAfterSeconds ?? classified.retryAfterSeconds ?? null,
         message: result.error ?? classified.message,
       };
+      const quotaModel = candidate.raw ?? payload.model ?? null;
       fallbackAttempts.push({
-        model: candidate.raw ?? payload.model ?? null,
+        model: quotaModel,
         sessionID,
         error: result.error ?? info.message,
         errorCode: info.kind,
@@ -184,9 +214,16 @@ export default async function commandTool(args = {}, context = {}) {
       });
       markCandidateFailed(candidateState, canon);
       if (candidateState.candidateIdx < candidateState.candidates.length) continue;
+      if (quotaModel) {
+        recordModelCooldown(quotaModel, {
+          retryAfterSeconds: info.retryAfterSeconds,
+          kind: info.kind,
+        });
+      }
       return quotaFailure(info, { model: candidate.raw ?? null, error: result.error ?? info.message });
     }
 
+    if (candidate.raw) clearModelCooldown(candidate.raw);
     if (fallbackAttempts.length > 0) {
       payload.fallbackUsed = true;
       payload.fallbackAttempts = fallbackAttempts.map((entry) => ({ ...entry }));

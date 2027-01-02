@@ -145,7 +145,7 @@ async function setup(t, options = {}) {
     limits: options.limits,
   });
   const started = await service.ensureCoordinator({ sessionID: options.sessionID ?? 'ses-owner' });
-  return { backend, service, space: started.space.id, records, rateLimiter };
+  return { backend, wakeEngine, service, space: started.space.id, records, rateLimiter };
 }
 
 function seedPeer(backend, space, name, addedBy = 'coordinator') {
@@ -628,4 +628,123 @@ test('swarmWait parked false clips previews and bounds bytes before cursor advan
   });
   assert.deepEqual(second.messages.map((message) => message.seq), [2]);
   assert.equal(byteSetup.backend.roster(byteSetup.space).get('peer1').lastReadSeq, 2);
+});
+
+test('perChannelReadCursorsKeepOtherChannelUnreadAndSwarmWaitReturnsIt', async (t) => {
+  const { backend, wakeEngine, service, space } = await setup(t);
+  seedPeer(backend, space, 'peer1');
+  const channelStore = backend.channels(space);
+  channelStore.create('alerts', { createdBy: 'coordinator' });
+  channelStore.create('noise', { createdBy: 'coordinator' });
+  channelStore.subscribe('alerts', 'peer1', 0);
+  const peerSession = `ses-${space}-peer1`;
+  assert.ok(wakeEngine.resolveSession(peerSession));
+
+  backend.transaction(() => {
+    for (let i = 1; i <= 64; i += 1) {
+      backend.log(space).append({
+        kind: 'POST',
+        from: 'coordinator',
+        text: `filler ${i}`,
+        channel: 'main',
+        time: 1000 + i,
+      });
+    }
+    backend.log(space).append({
+      kind: 'POST',
+      from: 'coordinator',
+      text: '@peer1 main unread',
+      channel: 'main',
+      time: 2000,
+    });
+    for (let i = 66; i <= 79; i += 1) {
+      backend.log(space).append({
+        kind: 'POST',
+        from: 'coordinator',
+        text: `noise ${i}`,
+        channel: 'noise',
+        time: 2000 + i,
+      });
+    }
+    backend.log(space).append({
+      kind: 'POST',
+      from: 'coordinator',
+      text: 'alerts news',
+      channel: 'alerts',
+      time: 3000,
+    });
+  });
+
+  const alertsPage = await service.readBoard(space, 'peer1', {
+    channel: 'alerts',
+    since: 0,
+  });
+  assert.equal(alertsPage.messages.length, 1);
+  assert.equal(alertsPage.messages[0].seq, 80);
+  assert.equal(alertsPage.messages[0].channel, 'alerts');
+  assert.equal(backend.roster(space).get('peer1').lastReadSeq, 80);
+  assert.deepEqual(channelStore.getReads('peer1'), { alerts: 80 });
+
+  const unread = wakeEngine.unreadHead(peerSession);
+  assert.ok(unread, 'main channel remains unread after reading alerts');
+  assert.equal(unread.channel, 'main');
+  assert.equal(unread.headSeq, 65);
+  assert.equal(unread.seenSeq, 0);
+
+  const waited = await service.swarmWait(space, 'peer1', { since: 80 });
+  assert.equal(waited.parked, false);
+  assert.ok(waited.messages.some((message) => message.seq === 65 && message.channel === 'main'));
+  assert.equal(channelStore.getReads('peer1').main, 65);
+  assert.equal(channelStore.getReads('peer1').alerts, 80);
+  assert.equal(backend.roster(space).get('peer1').lastReadSeq, 80);
+  assert.equal(wakeEngine.unreadHead(peerSession), null);
+});
+
+test('readBoardSeqsDoesNotLeakUnsubscribedChannelMessages', async (t) => {
+  const { backend, service, space } = await setup(t);
+  seedPeer(backend, space, 'peer1');
+  const channelStore = backend.channels(space);
+  channelStore.create('secret', { createdBy: 'coordinator' });
+  let secret;
+  let main;
+  backend.transaction(() => {
+    secret = backend.log(space).append({
+      kind: 'POST',
+      from: 'coordinator',
+      text: 'top secret',
+      channel: 'secret',
+      time: 1001,
+    });
+    main = backend.log(space).append({
+      kind: 'POST',
+      from: 'coordinator',
+      text: 'public',
+      channel: 'main',
+      time: 1002,
+    });
+  });
+
+  const hidden = await service.readBoard(space, 'peer1', {
+    seqs: [secret.seq, main.seq],
+  });
+  assert.deepEqual(hidden.messages.map((message) => message.seq), [main.seq]);
+
+  const wildcard = await service.readBoard(space, 'peer1', {
+    seqs: [secret.seq, main.seq],
+    channel: '*',
+  });
+  assert.deepEqual(
+    wildcard.messages.map((message) => message.seq),
+    [secret.seq, main.seq],
+  );
+
+  // Subscribed after the message seq still does not reveal older channel history.
+  channelStore.subscribe('secret', 'peer1', secret.seq);
+  const stillHidden = await service.readBoard(space, 'peer1', { seqs: [secret.seq] });
+  assert.equal(stillHidden.messages.length, 0);
+
+  channelStore.subscribe('secret', 'peer1', 0);
+  const visible = await service.readBoard(space, 'peer1', { seqs: [secret.seq] });
+  assert.equal(visible.messages.length, 1);
+  assert.equal(visible.messages[0].seq, secret.seq);
 });

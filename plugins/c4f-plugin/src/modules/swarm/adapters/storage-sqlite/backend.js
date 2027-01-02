@@ -3,11 +3,13 @@ import { BusError, StoreError } from '../../contract/domain-errors.js';
 import { SPACE_STATE } from '../../contract/constants.js';
 import { LIMITS, validateSpaceId } from '../../contract/board-schemas.js';
 import { resolveClock } from '../../core/helpers.js';
-import { BOARD_SCHEMA, openBoardDatabase } from './database.js';
+import { BOARD_SCHEMA, openBoardDatabase, persistErrorDetails } from './database.js';
 import { SqliteSpaceStore } from './space-store.js';
 import { SqliteRosterStore, rowToMember } from './roster.js';
 import { SqliteChannelStore } from './channels.js';
 import { SqliteMessageLogStore } from './message-log.js';
+import { SqliteDeliveryStore } from './deliveries.js';
+import { SqliteTaskStore } from './tasks.js';
 
 export { BOARD_SCHEMA };
 
@@ -15,9 +17,7 @@ const MAX_CACHED_STATEMENTS = 128;
 
 function mapError(err) {
   if (err instanceof BusError || err instanceof StoreError) return err;
-  return new StoreError('PERSIST_FAILED', {
-    cause: err?.code ?? String(err?.message ?? err),
-  });
+  return new StoreError('PERSIST_FAILED', persistErrorDetails(err));
 }
 
 export function createSqliteBoardBackend({ root, limits = {}, clock, diagnostics } = {}) {
@@ -46,14 +46,13 @@ export function createSqliteBoardBackend({ root, limits = {}, clock, diagnostics
     }
     throw new StoreError('PERSIST_FAILED', {
       file,
-      cause: err?.code ?? String(err?.message ?? err),
+      ...persistErrorDetails(err),
     });
   }
 
   let closed = false;
   let txDepth = 0;
   const statementCache = new Map();
-  const spaceStats = new Map();
 
   function assertOpen() {
     if (closed) throw new StoreError('PERSIST_FAILED', { cause: 'CLOSED' });
@@ -105,8 +104,6 @@ export function createSqliteBoardBackend({ root, limits = {}, clock, diagnostics
         } catch {
           // best effort
         }
-        // Rolled back writes may have advanced cached space statistics.
-        spaceStats.clear();
       }
       txDepth = 0;
       throw mapError(err);
@@ -130,6 +127,29 @@ export function createSqliteBoardBackend({ root, limits = {}, clock, diagnostics
     return row;
   }
 
+  let lastDataVersion = 0;
+  try {
+    lastDataVersion = Number(stmt('PRAGMA data_version').get()?.data_version ?? 0);
+  } catch {
+    lastDataVersion = 0;
+  }
+
+  /**
+   * Detect writes committed by another connection/process since the previous
+   * check. Wave 2 calls this only from SQL-bearing entrypoints, never hooks.
+   */
+  function checkExternalChanges() {
+    return guard(() => {
+      const row = stmt('PRAGMA data_version').get();
+      const current = Number(row?.data_version ?? 0);
+      if (current !== lastDataVersion) {
+        lastDataVersion = current;
+        return true;
+      }
+      return false;
+    });
+  }
+
   const ctx = {
     db,
     file,
@@ -141,7 +161,6 @@ export function createSqliteBoardBackend({ root, limits = {}, clock, diagnostics
     requireOpenSpace,
     mapError,
     stmt,
-    spaceStats,
   };
 
   const spaceStore = new SqliteSpaceStore(ctx);
@@ -163,6 +182,18 @@ export function createSqliteBoardBackend({ root, limits = {}, clock, diagnostics
     validateSpaceId(space);
     requireSpace(space);
     return new SqliteMessageLogStore(ctx, space);
+  }
+
+  function deliveries(space) {
+    validateSpaceId(space);
+    requireSpace(space);
+    return new SqliteDeliveryStore(ctx, space);
+  }
+
+  function tasks(space) {
+    validateSpaceId(space);
+    requireSpace(space);
+    return new SqliteTaskStore(ctx, space);
   }
 
   function resolveSession(sessionID) {
@@ -194,7 +225,6 @@ export function createSqliteBoardBackend({ root, limits = {}, clock, diagnostics
     if (closed) return;
     closed = true;
     statementCache.clear();
-    spaceStats.clear();
     try {
       db.close();
     } catch {
@@ -207,7 +237,10 @@ export function createSqliteBoardBackend({ root, limits = {}, clock, diagnostics
     roster,
     channels,
     log,
+    deliveries,
+    tasks,
     resolveSession,
+    checkExternalChanges,
     transaction,
     meta,
     limits: merged,

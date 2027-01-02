@@ -9,16 +9,21 @@ Works on Linux, macOS, and Windows using only the Python standard library.
 from __future__ import annotations
 
 import argparse
-import filecmp
+import contextlib
+import hashlib
 import json
 import os
 import re
 import shutil
 import sys
 import tempfile
+import time
 import unicodedata
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 try:
     import tomllib
@@ -64,6 +69,7 @@ def harness_targets(home: Path) -> list[Harness]:
     antigravity_root = _env_path(
         "ANTIGRAVITY_CONFIG_DIR", home / ".gemini" / "config"
     )
+    cursor_root = _env_path("CURSOR_CONFIG_DIR", home / ".cursor")
     return [
         Harness(
             "claude",
@@ -84,6 +90,13 @@ def harness_targets(home: Path) -> list[Harness]:
             "Antigravity",
             antigravity_root / "skills",
             mcp_config=antigravity_root / "mcp_config.json",
+            mcp_format="json",
+        ),
+        Harness(
+            "cursor",
+            "Cursor",
+            cursor_root / "skills",
+            mcp_config=cursor_root / "mcp.json",
             mcp_format="json",
         ),
     ]
@@ -117,39 +130,294 @@ def _remove_path(path: Path) -> None:
         path.unlink()
 
 
+# ---------------------------------------------------------------------------
+# Manifest, Hashing & Drift Detection
+# ---------------------------------------------------------------------------
+
+MANIFEST_VERSION = 1
+EXCLUDED_ARTIFACT_NAMES = frozenset(
+    {".git", "node_modules", "__pycache__", ".DS_Store"}
+)
+EXCLUDED_ARTIFACT_SUFFIXES = (".pyc",)
+_COPY_IGNORE = shutil.ignore_patterns(
+    ".git", "node_modules", "__pycache__", ".DS_Store", "*.pyc"
+)
+
+
+def _is_excluded_artifact(name: str) -> bool:
+    return name in EXCLUDED_ARTIFACT_NAMES or name.endswith(
+        EXCLUDED_ARTIFACT_SUFFIXES
+    )
+
+
+def manifest_path(home: Path, override: Path | str | None = None) -> Path:
+    """Resolve the cross-harness state manifest path."""
+    if override is not None and str(override).strip():
+        return Path(override).expanduser()
+    raw = os.environ.get("OPENCODE_CROSS_HARNESS_MANIFEST", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else home / ".local" / "state"
+    return base / "opencode" / "cross-harness-manifest.json"
+
+
+default_manifest_path = manifest_path
+
+
+def _empty_manifest() -> dict[str, object]:
+    return {"version": MANIFEST_VERSION, "harnesses": {}}
+
+
+def load_manifest(path: Path) -> dict[str, object]:
+    if not path.is_file():
+        return _empty_manifest()
+    raw = path.read_text(encoding="utf-8")
+    if not raw.strip():
+        return _empty_manifest()
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid cross-harness manifest {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid cross-harness manifest {path}: expected object.")
+    if not isinstance(data.get("harnesses"), dict):
+        data["harnesses"] = {}
+    data.setdefault("version", MANIFEST_VERSION)
+    return data
+
+
+def save_manifest(path: Path, manifest: dict[str, object]) -> None:
+    rendered = json.dumps(manifest, indent=2, ensure_ascii=False, sort_keys=False)
+    _atomic_write_text(path, rendered + "\n")
+
+
+def _manifest_harness_bucket(
+    manifest: dict[str, object], harness_key: str, *, create: bool = True
+) -> dict[str, object] | None:
+    harnesses = manifest.setdefault("harnesses", {}) if create else manifest.get(
+        "harnesses", {}
+    )
+    if not isinstance(harnesses, dict):
+        return None
+    bucket = harnesses.get(harness_key)
+    if bucket is None:
+        if not create:
+            return None
+        bucket = {"skills": {}}
+        harnesses[harness_key] = bucket
+    if not isinstance(bucket, dict):
+        if not create:
+            return None
+        bucket = {"skills": {}}
+        harnesses[harness_key] = bucket
+    if not isinstance(bucket.get("skills"), dict):
+        bucket["skills"] = {}
+    return bucket
+
+
+def _manifest_skill_hash(
+    manifest: dict[str, object], harness_key: str, skill_name: str
+) -> str | None:
+    bucket = _manifest_harness_bucket(manifest, harness_key, create=False)
+    if not bucket:
+        return None
+    skills = bucket.get("skills")
+    if not isinstance(skills, dict):
+        return None
+    record = skills.get(skill_name)
+    if isinstance(record, dict):
+        value = record.get("hash")
+        return value if isinstance(value, str) else None
+    if isinstance(record, str):
+        return record
+    return None
+
+
+def _manifest_skill_names(
+    manifest: dict[str, object], harness_key: str
+) -> dict[str, str | None]:
+    bucket = _manifest_harness_bucket(manifest, harness_key, create=False)
+    if not bucket:
+        return {}
+    skills = bucket.get("skills")
+    if not isinstance(skills, dict):
+        return {}
+    names: dict[str, str | None] = {}
+    for name in skills:
+        if isinstance(name, str):
+            names[name] = _manifest_skill_hash(manifest, harness_key, name)
+    return names
+
+
+def _iter_tree_entries(root: Path) -> list[tuple[str, str, str | Path]]:
+    """Return sorted (relative_path, kind, data) entries ignoring artifacts.
+
+    kind is one of 'D' (directory), 'F' (regular file) or 'L' (symlink).
+    Symlinks are recorded with their raw link target and never followed.
+    """
+    entries: list[tuple[str, str, str | Path]] = []
+
+    def walk(directory: Path, prefix: str) -> None:
+        try:
+            children = sorted(directory.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for child in children:
+            name = child.name
+            if _is_excluded_artifact(name):
+                continue
+            rel = f"{prefix}{name}" if not prefix else f"{prefix}/{name}"
+            try:
+                is_link = child.is_symlink()
+            except OSError:
+                is_link = False
+            if is_link:
+                try:
+                    target = os.readlink(child)
+                except OSError:
+                    target = ""
+                entries.append((rel, "L", target))
+                continue
+            try:
+                is_dir = child.is_dir()
+            except OSError:
+                is_dir = False
+            if is_dir:
+                entries.append((rel, "D", ""))
+                walk(child, rel)
+            else:
+                try:
+                    is_file = child.is_file()
+                except OSError:
+                    is_file = False
+                if is_file:
+                    entries.append((rel, "F", child))
+
+    if root.is_symlink() or not root.is_dir():
+        return entries
+    walk(root, "")
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def _validate_skill_symlinks(root: Path) -> None:
+    """Reject symlinks that escape the skill directory or are absolute.
+
+    Only relative symlinks resolving strictly inside ``root.resolve()`` are
+    allowed. This prevents a malicious source skill from smuggling links to
+    arbitrary host files (e.g. ``/etc/passwd``) into harness skill folders.
+    """
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        return
+    root_resolved = root.resolve()
+    for rel, kind, data in _iter_tree_entries(root):
+        if kind != "L":
+            continue
+        link_path = root / rel
+        raw_target = str(data) if data else ""
+        if not raw_target:
+            raise ValueError(
+                f"Refusing symlink with unreadable target: {link_path}"
+            )
+        if os.path.isabs(raw_target):
+            raise ValueError(
+                f"Refusing absolute symlink '{rel}' -> '{raw_target}' in skill "
+                f"{root}: only relative symlinks that resolve inside the skill "
+                "directory are allowed."
+            )
+        try:
+            resolved = (link_path.parent / raw_target).resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(
+                f"Refusing unresolvable symlink '{rel}' -> '{raw_target}' in "
+                f"skill {root}: {exc}"
+            ) from exc
+        try:
+            resolved.relative_to(root_resolved)
+        except ValueError:
+            raise ValueError(
+                f"Refusing symlink '{rel}' -> '{raw_target}' in skill {root}: "
+                f"target resolves outside the skill directory ({resolved})."
+            ) from None
+        if resolved == root_resolved:
+            raise ValueError(
+                f"Refusing symlink '{rel}' -> '{raw_target}' in skill {root}: "
+                "target must resolve strictly inside the skill directory."
+            )
+
+
+def tree_hash(root: Path) -> str:
+    """Deterministic SHA-256 hash of a skill tree (artifacts ignored)."""
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        return ""
+    _validate_skill_symlinks(root)
+    digest = hashlib.sha256()
+    for rel, kind, data in _iter_tree_entries(root):
+        digest.update(kind.encode("ascii"))
+        digest.update(b"\0")
+        digest.update(rel.encode("utf-8", "surrogateescape"))
+        digest.update(b"\0")
+        if kind == "L":
+            digest.update(str(data).encode("utf-8", "surrogateescape"))
+        elif kind == "F":
+            assert isinstance(data, Path)
+            try:
+                with data.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+            except OSError as exc:
+                digest.update(f"<unreadable:{exc.errno}>".encode("ascii"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+skill_tree_hash = tree_hash
+compute_tree_hash = tree_hash
+
+
 def trees_equal(src: Path, dst: Path) -> bool:
     if dst.is_symlink() or not dst.is_dir():
         return False
-    src_entries = {p.relative_to(src) for p in src.rglob("*")}
-    dst_entries = {p.relative_to(dst) for p in dst.rglob("*")}
-    if src_entries != dst_entries:
+    if src.is_symlink() or not src.is_dir():
         return False
-    for rel in src_entries:
-        left = src / rel
-        right = dst / rel
-        if left.is_dir() != right.is_dir():
-            return False
-        if left.is_file() and not filecmp.cmp(left, right, shallow=False):
-            return False
-    return True
+    _validate_skill_symlinks(src)
+    return tree_hash(src) == tree_hash(dst)
 
 
-def sync_skill(src: Path, dst: Path) -> str:
+def sync_skill(src: Path, dst: Path, *, dry_run: bool = False) -> str:
     """Mirror one skill folder into a target directory.
 
-    Returns one of: created, updated, up-to-date.
+    Returns one of: created, updated, up-to-date (or would-create /
+    would-update when dry_run is set).
     """
+    _validate_skill_symlinks(src)
     if _exists_any(dst) and trees_equal(src, dst):
         return "up-to-date"
 
-    action = "updated" if _exists_any(dst) else "created"
+    exists = _exists_any(dst)
+    if dry_run:
+        return "would-update" if exists else "would-create"
+
+    action = "updated" if exists else "created"
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(
         tempfile.mkdtemp(prefix=f".{dst.name}.tmp-", dir=str(dst.parent))
     )
     backup: Path | None = None
     try:
-        shutil.copytree(src, tmp_dir, dirs_exist_ok=True)
+        shutil.copytree(
+            src,
+            tmp_dir,
+            dirs_exist_ok=True,
+            symlinks=True,
+            ignore=_COPY_IGNORE,
+        )
         if _exists_any(dst):
             backup = Path(
                 tempfile.mkdtemp(prefix=f".{dst.name}.bak-", dir=str(dst.parent))
@@ -171,20 +439,175 @@ def sync_skill(src: Path, dst: Path) -> str:
     return action
 
 
+def _skill_record(hash_value: str, source_value: str) -> dict[str, str]:
+    record: dict[str, str] = {"hash": hash_value}
+    if source_value:
+        record["source"] = source_value
+    return record
+
+
 def run_sync(
-    skills: list[Path], harnesses: list[Harness]
+    skills: list[Path],
+    harnesses: list[Harness],
+    *,
+    manifest: dict[str, object] | None = None,
+    home: Path | None = None,
+    manifest_file: Path | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+    prune: bool = False,
+    source: Path | None = None,
 ) -> list[SyncOutcome]:
+    base_home = home if home is not None else Path.home()
+    mpath = manifest_path(base_home, manifest_file)
+    manifest_obj = (
+        manifest if manifest is not None else load_manifest(mpath)
+    )
+    manifest_dirty = False
     outcomes: list[SyncOutcome] = []
+    source_names = {skill.name for skill in skills}
+    if source is not None:
+        source_resolved: Path | None = Path(source).resolve()
+    elif skills:
+        source_resolved = skills[0].parent.resolve()
+    else:
+        source_resolved = None
+    source_str = str(source_resolved) if source_resolved is not None else ""
+
     for harness in harnesses:
+        bucket = _manifest_harness_bucket(manifest_obj, harness.key, create=True)
+        assert bucket is not None
+        if source_str and not dry_run and bucket.get("source") != source_str:
+            bucket["source"] = source_str
+            manifest_dirty = True
+        skill_records = bucket["skills"]
+        assert isinstance(skill_records, dict)
+
+        if prune:
+            for name in sorted(
+                n for n in list(skill_records.keys()) if isinstance(n, str)
+            ):
+                if name in source_names:
+                    continue
+                dst = harness.skills_dir / name
+                record = skill_records.get(name)
+                recorded_hash = _manifest_skill_hash(
+                    manifest_obj, harness.key, name
+                )
+                recorded_source = (
+                    record.get("source") if isinstance(record, dict) else None
+                )
+                source_mismatch = bool(
+                    recorded_source
+                    and source_str
+                    and recorded_source != source_str
+                )
+                try:
+                    if source_mismatch and not force:
+                        outcomes.append(
+                            SyncOutcome(
+                                harness.key,
+                                name,
+                                "conflict",
+                                dst,
+                                "tracked skill came from a different source "
+                                f"({recorded_source}); use --force to prune anyway",
+                            )
+                        )
+                        continue
+                    if _exists_any(dst):
+                        dst_hash = tree_hash(dst)
+                        if not force and (
+                            not recorded_hash
+                            or not dst_hash
+                            or dst_hash != recorded_hash
+                        ):
+                            outcomes.append(
+                                SyncOutcome(
+                                    harness.key,
+                                    name,
+                                    "conflict",
+                                    dst,
+                                    "local modifications detected; "
+                                    "use --force to prune anyway",
+                                )
+                            )
+                            continue
+                        if dry_run:
+                            outcomes.append(
+                                SyncOutcome(
+                                    harness.key, name, "would-remove", dst
+                                )
+                            )
+                        else:
+                            _remove_path(dst)
+                            outcomes.append(
+                                SyncOutcome(harness.key, name, "removed", dst)
+                            )
+                    if not dry_run:
+                        skill_records.pop(name, None)
+                        manifest_dirty = True
+                except Exception as exc:
+                    outcomes.append(
+                        SyncOutcome(
+                            harness.key, name, "failed", dst, str(exc)
+                        )
+                    )
+
         for skill in skills:
             dst = harness.skills_dir / skill.name
+            recorded = _manifest_skill_hash(manifest_obj, harness.key, skill.name)
             try:
-                action = sync_skill(skill, dst)
-                outcomes.append(SyncOutcome(harness.key, skill.name, action, dst))
+                src_hash = tree_hash(skill)
+                if _exists_any(dst) and trees_equal(skill, dst):
+                    outcomes.append(
+                        SyncOutcome(harness.key, skill.name, "up-to-date", dst)
+                    )
+                    if not dry_run:
+                        new_record = _skill_record(src_hash, source_str)
+                        if skill_records.get(skill.name) != new_record:
+                            skill_records[skill.name] = new_record
+                            manifest_dirty = True
+                    continue
+
+                dst_exists = _exists_any(dst)
+                dst_hash = tree_hash(dst) if dst_exists else ""
+                if (
+                    dst_exists
+                    and recorded
+                    and dst_hash
+                    and dst_hash != recorded
+                    and dst_hash != src_hash
+                    and not force
+                ):
+                    outcomes.append(
+                        SyncOutcome(harness.key, skill.name, "conflict", dst)
+                    )
+                    continue
+
+                action = sync_skill(skill, dst, dry_run=dry_run)
+                outcomes.append(
+                    SyncOutcome(harness.key, skill.name, action, dst)
+                )
+                if not dry_run and action in ("created", "updated", "up-to-date"):
+                    skill_records[skill.name] = _skill_record(
+                        src_hash, source_str
+                    )
+                    manifest_dirty = True
             except Exception as exc:
                 outcomes.append(
                     SyncOutcome(harness.key, skill.name, "failed", dst, str(exc))
                 )
+
+    if manifest_dirty and not dry_run:
+        try:
+            save_manifest(mpath, manifest_obj)
+        except OSError as exc:
+            outcomes.append(
+                SyncOutcome(
+                    "manifest", "manifest", "failed", mpath, str(exc)
+                )
+            )
     return outcomes
 
 
@@ -539,7 +962,7 @@ def _build_header(outer_w: int, inner: int, compact_h: bool) -> list[str]:
     ]
     if not compact_h and inner >= 24:
         sub = _truncate_end(
-            "Sync skills into Claude Code, Codex, and Antigravity",
+            "Sync skills into Claude Code, Codex, Antigravity, and Cursor",
             max(0, inner - 3),
         )
         rows.append(([("   " + sub, S_SUB)], ""))
@@ -768,6 +1191,23 @@ def render(
 # App Loop & CLI
 # ---------------------------------------------------------------------------
 
+def initial_selection(harnesses: list[Harness]) -> list[bool]:
+    """Pre-select harnesses whose root directory already exists.
+
+    If none of the harness roots exist yet, select default core harnesses
+    (keeping opt-in harnesses like cursor deselected unless installed).
+    """
+    roots_exist = [
+        _exists_any(harness.skills_dir.parent) for harness in harnesses
+    ]
+    if any(roots_exist):
+        return roots_exist
+    return [harness.key != "cursor" for harness in harnesses]
+
+
+_initial_selection = initial_selection
+
+
 def run_tui(
     source: Path,
     home: Path,
@@ -776,7 +1216,7 @@ def run_tui(
 ) -> list[Harness] | None:
     if not harnesses:
         return None
-    selected = [True] * len(harnesses)
+    selected = initial_selection(harnesses)
     cursor = 0
     message = ""
     with TerminalSession() as terminal:
@@ -811,7 +1251,11 @@ def run_tui(
                 return chosen
 
 
-def _mcp_state_file(home: Path) -> Path:
+def _mcp_state_file(
+    home: Path, override: Path | str | None = None
+) -> Path:
+    if override is not None and str(override).strip():
+        return Path(override).expanduser()
     raw = os.environ.get("OPENCODE_MCP_STATE_FILE", "").strip()
     if raw:
         return Path(raw).expanduser()
@@ -831,9 +1275,11 @@ def _mcp_proxy_path() -> Path:
     return here.parent / "plugins" / "opencode-mcp" / "bin" / "mcp-stdio.js"
 
 
-def _mcp_values(home: Path) -> dict[str, str]:
+def _mcp_values(
+    home: Path, state_file_override: Path | str | None = None
+) -> dict[str, str]:
     """Return live url/token/port from mcp-server.json (or env), else placeholders."""
-    state_file = _mcp_state_file(home)
+    state_file = _mcp_state_file(home, state_file_override)
     url = ""
     token = ""
     port = ""
@@ -860,9 +1306,7 @@ def _mcp_values(home: Path) -> dict[str, str]:
     if not port and url:
         # best-effort parse host:port from url
         try:
-            from urllib.parse import urlparse
-
-            parsed = urlparse(url)
+            parsed = urlsplit(url)
             if parsed.port:
                 port = str(parsed.port)
         except ValueError:
@@ -883,8 +1327,10 @@ def _mcp_values(home: Path) -> dict[str, str]:
     }
 
 
-def print_mcp_config(home: Path) -> int:
-    vals = _mcp_values(home)
+def print_mcp_config(
+    home: Path, state_file: Path | str | None = None
+) -> int:
+    vals = _mcp_values(home, state_file)
     url = vals["url"]
     token = vals["token"]
     state_file = vals["state_file"]
@@ -1012,11 +1458,20 @@ def print_mcp_config(home: Path) -> int:
 # ---------------------------------------------------------------------------
 
 def _assert_not_opencode_config(path: Path) -> None:
-    name = path.name.lower()
-    if name in ("opencode.json", "opencode.jsonc"):
-        raise ValueError(
-            f"Refusing to write opencode MCP into {path} (self-recursion guard)."
-        )
+    candidates = [path]
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
+        resolved = None
+    if resolved is not None:
+        candidates.append(resolved)
+    for candidate in candidates:
+        name = candidate.name.lower()
+        if name in ("opencode.json", "opencode.jsonc"):
+            raise ValueError(
+                f"Refusing to write opencode MCP into {path} "
+                f"(resolves to {candidate}; self-recursion guard)."
+            )
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -1111,19 +1566,147 @@ def _render_toml_mcp_block(server_name: str, entry: dict[str, object]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def sync_mcp_json(
-    path: Path, server_name: str, entry: dict[str, object]
-) -> str:
-    """Safely merge mcpServers.<server_name> into a JSON config file."""
-    _assert_not_opencode_config(path)
-    target = path.resolve() if path.is_symlink() else path
-    existed = target.is_file()
-    if existed:
-        raw = target.read_text(encoding="utf-8")
-        if raw.strip():
-            data = json.loads(raw)
+LOCK_FILENAME = ".opencode-sync.lock"
+LOCK_TIMEOUT_SECONDS = 5.0
+LOCK_STALE_SECONDS = 30.0
+
+
+def _locks_dir(home: Path | None = None) -> Path:
+    """Return the state-directory directory that holds advisory lock files."""
+    base_home = home if home is not None else Path.home()
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else base_home / ".local" / "state"
+    return base / "opencode" / "locks"
+
+
+def lock_path_for(target: Path, home: Path | None = None) -> Path:
+    key = hashlib.sha256(
+        str(Path(target).resolve()).encode("utf-8", "surrogateescape")
+    ).hexdigest()[:16]
+    return _locks_dir(home) / f"{key}.lock"
+
+
+def _try_lock_fd(fd: int) -> bool:
+    """Attempt a non-blocking exclusive kernel lock on ``fd``."""
+    if os.name == "nt":
+        import msvcrt
+
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except (BlockingIOError, InterruptedError):
+        return False
+    except OSError as exc:
+        if exc.errno in (11, 35):  # EAGAIN / EWOULDBLOCK (some platforms)
+            return False
+        raise
+
+
+def _unlock_fd(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
-            data = {}
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def file_lock(
+    target: Path,
+    *,
+    timeout: float = LOCK_TIMEOUT_SECONDS,
+    stale_after: float = LOCK_STALE_SECONDS,
+    home: Path | None = None,
+):
+    """Kernel advisory lock protecting config read-modify-write cycles.
+
+    Lock files live in ``$XDG_STATE_HOME/opencode/locks`` (never next to the
+    target config or in ``$HOME``) and are held with ``flock`` / ``msvcrt``
+    locks, which the OS releases automatically if the holder dies. We never
+    unlink a lock file, so an active process's lock can never be deleted.
+    """
+    del stale_after  # Kernel locks are released automatically on process exit.
+    lock_path = lock_path_for(target, home)
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    deadline = time.monotonic() + timeout
+    acquired = False
+    try:
+        try:
+            if os.fstat(fd).st_size == 0:
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, b"\0")
+        except OSError:
+            pass
+        while True:
+            if _try_lock_fd(fd):
+                acquired = True
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting for config lock {lock_path}"
+                )
+            time.sleep(0.05)
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        except OSError:
+            pass
+        yield lock_path
+    finally:
+        if acquired:
+            _unlock_fd(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+_file_lock = file_lock
+
+
+def _dry_action(action: str) -> str:
+    if action == "updated":
+        return "would-update"
+    if action == "created":
+        return "would-create"
+    return action
+
+
+def _merge_json_text(
+    path: Path,
+    existing_text: str,
+    existed: bool,
+    server_name: str,
+    entry: dict[str, object],
+) -> tuple[str, str]:
+    if existed and existing_text.strip():
+        raw = existing_text.lstrip("\ufeff")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"{path} is not valid JSON ({exc.msg} at line {exc.lineno}, "
+                f"column {exc.colno}). If it contains comments or trailing "
+                "commas (JSONC), remove them or register the server manually; "
+                "refusing to rewrite to avoid corrupting the file."
+            ) from exc
         if not isinstance(data, dict):
             raise ValueError(f"{path} must contain a JSON object at top level.")
     else:
@@ -1138,75 +1721,271 @@ def sync_mcp_json(
 
     had_key = server_name in servers
     if had_key and servers[server_name] == entry:
-        return "up-to-date"
+        return "up-to-date", existing_text
 
     servers[server_name] = entry
-    rendered = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    _atomic_write_text(path, rendered)
-    return "updated" if (existed and had_key) else "created"
+    rendered = (
+        json.dumps(data, indent=2, ensure_ascii=False, sort_keys=False) + "\n"
+    )
+    return ("updated" if (existed and had_key) else "created"), rendered
 
 
-_TOML_SECTION_RE = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
-
-
-def _toml_section_matches(header: str, server_name: str) -> bool:
-    parts = [p.strip().strip('"').strip("'") for p in header.split(".")]
-    return parts == ["mcp_servers", server_name]
-
-
-def sync_mcp_toml(
-    path: Path, server_name: str, entry: dict[str, object]
+def sync_mcp_json(
+    path: Path,
+    server_name: str,
+    entry: dict[str, object],
+    dry_run: bool = False,
 ) -> str:
-    """Safely merge [mcp_servers.<server_name>] into a TOML config file."""
+    """Safely merge mcpServers.<server_name> into a JSON config file."""
     _assert_not_opencode_config(path)
     target = path.resolve() if path.is_symlink() else path
-    existed = target.is_file()
-    existing_text = target.read_text(encoding="utf-8") if existed else ""
+    if dry_run:
+        existed = target.is_file()
+        existing_text = target.read_text(encoding="utf-8") if existed else ""
+        action, _ = _merge_json_text(
+            path, existing_text, existed, server_name, entry
+        )
+        return _dry_action(action)
 
-    if existing_text.strip() and tomllib is not None:
-        parsed = tomllib.loads(existing_text)
-        current = (parsed.get("mcp_servers") or {}).get(server_name)
-        if current == entry:
+    with file_lock(target):
+        existed = target.is_file()
+        existing_text = target.read_text(encoding="utf-8") if existed else ""
+        action, rendered = _merge_json_text(
+            path, existing_text, existed, server_name, entry
+        )
+        if action == "up-to-date":
             return "up-to-date"
+        _atomic_write_text(path, rendered)
+    return action
+
+
+def _split_toml_dotted_key(text: str) -> list[str] | None:
+    s = text.strip()
+    if not s:
+        return None
+    parts: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if quote:
+            if quote == '"' and ch == "\\":
+                if i + 1 >= len(s):
+                    return None
+                buf.append(s[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            continue
+        if ch == ".":
+            key = "".join(buf).strip()
+            if not key:
+                return None
+            parts.append(key)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if quote:
+        return None
+    key = "".join(buf).strip()
+    if not key:
+        return None
+    parts.append(key)
+    return parts
+
+
+def _split_toml_header(line: str) -> list[str] | None:
+    """Parse a TOML table header into key parts, honoring quoted keys."""
+    s = line.strip()
+    if not s.startswith("["):
+        return None
+    is_array = s.startswith("[[")
+    open_len = 2 if is_array else 1
+    quote: str | None = None
+    i = open_len
+    content: str | None = None
+    rest = ""
+    while i < len(s):
+        ch = s[i]
+        if quote:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            continue
+        if ch == "]":
+            if is_array:
+                if s[i : i + 2] != "]]":
+                    return None
+                content = s[open_len:i]
+                rest = s[i + 2 :].strip()
+            else:
+                if s[i : i + 2] == "]]":
+                    return None
+                content = s[open_len:i]
+                rest = s[i + 1 :].strip()
+            break
+        i += 1
+    if content is None or quote is not None:
+        return None
+    if rest and not rest.startswith("#"):
+        return None
+    return _split_toml_dotted_key(content)
+
+
+def _toml_section_matches(header: str | list[str], server_name: str) -> bool:
+    if isinstance(header, str):
+        if header.strip().startswith("["):
+            parts = _split_toml_header(header)
+        else:
+            parts = _split_toml_dotted_key(header)
+    else:
+        parts = header
+    if not parts or len(parts) < 2:
+        return False
+    return parts[0] == "mcp_servers" and parts[1] == server_name
+
+
+def _merge_toml_text(
+    path: Path,
+    existing_text: str,
+    existed: bool,
+    server_name: str,
+    entry: dict[str, object],
+) -> tuple[str, str]:
+    current: object | None = None
+    current_present = False
+    if existing_text.strip() and tomllib is not None:
+        try:
+            parsed = tomllib.loads(existing_text)
+        except Exception as exc:
+            raise ValueError(
+                f"{path}: existing TOML could not be parsed ({exc}); "
+                "refusing to rewrite."
+            ) from exc
+        mcp_servers = parsed.get("mcp_servers")
+        if isinstance(mcp_servers, dict) and server_name in mcp_servers:
+            current_present = True
+            current = mcp_servers.get(server_name)
 
     block = _render_toml_mcp_block(server_name, entry)
     lines = existing_text.splitlines(keepends=True)
 
-    start_idx: int | None = None
-    end_idx: int | None = None
+    headers: list[tuple[int, list[str]]] = []
     for idx, line in enumerate(lines):
-        m = _TOML_SECTION_RE.match(line)
-        if not m:
-            continue
-        if start_idx is None:
-            if _toml_section_matches(m.group(1), server_name):
-                start_idx = idx
-        else:
-            end_idx = idx
-            break
+        parts = _split_toml_header(line)
+        if parts is not None:
+            headers.append((idx, parts))
 
-    had_section = start_idx is not None
-    if start_idx is not None:
-        if end_idx is None:
-            end_idx = len(lines)
-        trim_end = end_idx
-        while trim_end > start_idx + 1 and lines[trim_end - 1].strip() == "":
-            trim_end -= 1
-        new_lines = lines[:start_idx] + [block] + lines[trim_end:]
-        new_text = "".join(new_lines)
+    matching_ranges: list[tuple[int, int]] = []
+    for pos, (idx, parts) in enumerate(headers):
+        if _toml_section_matches(parts, server_name):
+            end = (
+                headers[pos + 1][0] if pos + 1 < len(headers) else len(lines)
+            )
+            trim = end
+            while trim > idx + 1 and lines[trim - 1].strip() == "":
+                trim -= 1
+            matching_ranges.append((idx, trim))
+
+    if current_present and not matching_ranges:
+        raise ValueError(
+            f"{path}: 'mcp_servers.{server_name}' already exists but was "
+            "defined using dotted-key or inline-table syntax (for example "
+            f"'mcp_servers.{server_name}.url = ...' or "
+            f"'{server_name} = {{ ... }}' under [mcp_servers]). Refusing to "
+            "append a duplicate section. Convert it to a standard "
+            f"[mcp_servers.{server_name}] table header and re-run."
+        )
+
+    if current_present and current == entry:
+        return "up-to-date", existing_text
+
+    had_section = bool(matching_ranges)
+    if matching_ranges:
+        range_by_start = {start: end for start, end in matching_ranges}
+        result: list[str] = []
+        inserted = False
+        idx = 0
+        while idx < len(lines):
+            if idx in range_by_start:
+                if not inserted:
+                    result.append(block)
+                    inserted = True
+                idx = max(range_by_start[idx], idx + 1)
+                continue
+            result.append(lines[idx])
+            idx += 1
+        new_text = "".join(result)
         if new_text == existing_text:
-            return "up-to-date"
+            return "up-to-date", existing_text
     else:
-        if existing_text and not existing_text.endswith("\n"):
-            existing_text += "\n"
-        sep = "\n" if existing_text.strip() else ""
-        new_text = existing_text + sep + block
+        base = existing_text
+        if base and not base.endswith("\n"):
+            base += "\n"
+        sep = "\n" if base.strip() else ""
+        new_text = base + sep + block
 
     if tomllib is not None:
-        tomllib.loads(new_text)
+        try:
+            tomllib.loads(new_text)
+        except Exception as exc:
+            raise ValueError(
+                f"{path}: refusing to write invalid TOML ({exc})."
+            ) from exc
 
-    _atomic_write_text(path, new_text)
-    return "updated" if (existed and had_section) else "created"
+    return ("updated" if (existed and had_section) else "created"), new_text
+
+
+def sync_mcp_toml(
+    path: Path,
+    server_name: str,
+    entry: dict[str, object],
+    dry_run: bool = False,
+) -> str:
+    """Safely merge [mcp_servers.<server_name>] into a TOML config file."""
+    _assert_not_opencode_config(path)
+    target = path.resolve() if path.is_symlink() else path
+    if dry_run:
+        existed = target.is_file()
+        existing_text = (
+            target.read_text(encoding="utf-8") if existed else ""
+        )
+        action, _ = _merge_toml_text(
+            path, existing_text, existed, server_name, entry
+        )
+        return _dry_action(action)
+
+    with file_lock(target):
+        existed = target.is_file()
+        existing_text = (
+            target.read_text(encoding="utf-8") if existed else ""
+        )
+        action, new_text = _merge_toml_text(
+            path, existing_text, existed, server_name, entry
+        )
+        if action == "up-to-date":
+            return "up-to-date"
+        _atomic_write_text(path, new_text)
+    return action
 
 
 def run_mcp_sync(
@@ -1214,8 +1993,10 @@ def run_mcp_sync(
     home: Path,
     transport: str = "stdio",
     server_name: str = "opencode",
+    dry_run: bool = False,
+    state_file: Path | str | None = None,
 ) -> list[SyncOutcome]:
-    vals = _mcp_values(home)
+    vals = _mcp_values(home, state_file)
     outcomes: list[SyncOutcome] = []
     for harness in harnesses:
         if harness.mcp_config is None:
@@ -1223,9 +2004,13 @@ def run_mcp_sync(
         try:
             entry = _mcp_entry_for_harness(harness.key, vals, transport=transport)
             if harness.mcp_format == "toml":
-                action = sync_mcp_toml(harness.mcp_config, server_name, entry)
+                action = sync_mcp_toml(
+                    harness.mcp_config, server_name, entry, dry_run=dry_run
+                )
             else:
-                action = sync_mcp_json(harness.mcp_config, server_name, entry)
+                action = sync_mcp_json(
+                    harness.mcp_config, server_name, entry, dry_run=dry_run
+                )
             outcomes.append(
                 SyncOutcome(harness.key, f"mcp:{server_name}", action, harness.mcp_config)
             )
@@ -1261,11 +2046,553 @@ def _select_harnesses_cli(
     return chosen
 
 
+@dataclass
+class DriftItem:
+    category: str
+    harness: str
+    target: str
+    status: str
+    detail: str = ""
+
+
+def collect_skill_drift(
+    skills: list[Path],
+    harnesses: list[Harness],
+    manifest: dict[str, object],
+) -> list[DriftItem]:
+    items: list[DriftItem] = []
+    source_names = {skill.name for skill in skills}
+    for harness in harnesses:
+        tracked = _manifest_skill_names(manifest, harness.key)
+        for skill in skills:
+            dst = harness.skills_dir / skill.name
+            recorded = tracked.get(skill.name)
+            try:
+                src_hash = tree_hash(skill)
+            except ValueError as exc:
+                items.append(
+                    DriftItem(
+                        "skills",
+                        harness.key,
+                        skill.name,
+                        "invalid",
+                        str(exc),
+                    )
+                )
+                continue
+            if not _exists_any(dst):
+                items.append(
+                    DriftItem(
+                        "skills",
+                        harness.key,
+                        skill.name,
+                        "missing",
+                        _pretty_path(dst, Path.home()),
+                    )
+                )
+                continue
+            if trees_equal(skill, dst):
+                continue
+            dst_hash = tree_hash(dst)
+            if (
+                recorded
+                and dst_hash
+                and dst_hash != recorded
+                and dst_hash != src_hash
+            ):
+                items.append(
+                    DriftItem(
+                        "skills",
+                        harness.key,
+                        skill.name,
+                        "conflict",
+                        "local modifications detected",
+                    )
+                )
+            else:
+                items.append(
+                    DriftItem(
+                        "skills",
+                        harness.key,
+                        skill.name,
+                        "drift",
+                        "destination differs from source",
+                    )
+                )
+        for name in sorted(tracked):
+            if name in source_names:
+                continue
+            dst = harness.skills_dir / name
+            if _exists_any(dst):
+                items.append(
+                    DriftItem(
+                        "skills",
+                        harness.key,
+                        name,
+                        "orphan",
+                        "removed from source (prune candidate)",
+                    )
+                )
+    return items
+
+
+def _read_mcp_config_entry(
+    path: Path, fmt: str, server_name: str = "opencode"
+) -> tuple[str, object | None, str]:
+    if not path.is_file():
+        return "missing", None, ""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return "invalid", None, str(exc)
+    if fmt == "toml":
+        if tomllib is None:
+            return "invalid", None, "tomllib is unavailable"
+        try:
+            parsed = tomllib.loads(text)
+        except Exception as exc:
+            return "invalid", None, f"invalid TOML: {exc}"
+        container = (
+            parsed.get("mcp_servers") if isinstance(parsed, dict) else None
+        )
+    else:
+        raw = text.lstrip("\ufeff")
+        if not raw.strip():
+            return "missing", None, ""
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            return (
+                "invalid",
+                None,
+                f"invalid JSON ({exc.msg} at line {exc.lineno}, column {exc.colno})",
+            )
+        container = (
+            parsed.get("mcpServers") if isinstance(parsed, dict) else None
+        )
+    if not isinstance(container, dict):
+        return "missing", None, ""
+    entry = container.get(server_name)
+    if entry is None:
+        return "missing", None, ""
+    return "ok", entry, ""
+
+
+def collect_mcp_drift(
+    harnesses: list[Harness],
+    home: Path,
+    transport: str = "stdio",
+    server_name: str = "opencode",
+    state_file: Path | str | None = None,
+) -> list[DriftItem]:
+    vals = _mcp_values(home, state_file)
+    items: list[DriftItem] = []
+    for harness in harnesses:
+        if harness.mcp_config is None:
+            continue
+        try:
+            expected = _mcp_entry_for_harness(
+                harness.key, vals, transport=transport
+            )
+        except Exception as exc:
+            items.append(
+                DriftItem(
+                    "mcp",
+                    harness.key,
+                    f"mcp:{server_name}",
+                    "error",
+                    str(exc),
+                )
+            )
+            continue
+        status, current, err = _read_mcp_config_entry(
+            harness.mcp_config, harness.mcp_format, server_name
+        )
+        if status == "missing":
+            items.append(
+                DriftItem(
+                    "mcp",
+                    harness.key,
+                    f"mcp:{server_name}",
+                    "missing",
+                    "no opencode MCP entry configured",
+                )
+            )
+        elif status == "invalid":
+            items.append(
+                DriftItem(
+                    "mcp",
+                    harness.key,
+                    f"mcp:{server_name}",
+                    "invalid",
+                    err,
+                )
+            )
+        elif current != expected:
+            items.append(
+                DriftItem(
+                    "mcp",
+                    harness.key,
+                    f"mcp:{server_name}",
+                    "drift",
+                    f"differs from expected ({transport})",
+                )
+            )
+    return items
+
+
+def run_check(
+    skills: list[Path],
+    harnesses: list[Harness],
+    home: Path,
+    manifest_file: Path,
+    transport: str = "stdio",
+    do_skills: bool = True,
+    do_mcp: bool = True,
+    state_file: Path | str | None = None,
+) -> int:
+    try:
+        manifest = load_manifest(manifest_file)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    issues: list[DriftItem] = []
+    if do_skills:
+        issues.extend(collect_skill_drift(skills, harnesses, manifest))
+    if do_mcp:
+        issues.extend(
+            collect_mcp_drift(
+                harnesses,
+                home,
+                transport=transport,
+                state_file=state_file,
+            )
+        )
+    if not issues:
+        print("Everything is up to date.")
+        return 0
+    for item in issues:
+        detail = f" ({item.detail})" if item.detail else ""
+        print(
+            f"DRIFT [{item.category}] {item.harness}/{item.target}: "
+            f"{item.status}{detail}"
+        )
+    print(f"Drift detected: {len(issues)} issue(s).")
+    return 2
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _health_url(url: str) -> str | None:
+    if not url or "<" in url:
+        return None
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    if parsed.scheme not in ("http", "https"):
+        return None
+    return urlunsplit((parsed.scheme, parsed.netloc, "/health", "", ""))
+
+
+def _probe_health(health_url: str, timeout: float = 2.0) -> tuple[bool, str]:
+    request = urllib.request.Request(
+        health_url, method="GET", headers={"User-Agent": "opencode-doctor"}
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            status = getattr(response, "status", None)
+            if status is None:
+                status = response.getcode()
+            try:
+                response.read(2048)
+            except Exception:
+                pass
+            code = int(status)
+            return (200 <= code < 300), f"HTTP {code}"
+    except urllib.error.HTTPError as exc:
+        return False, f"HTTP {exc.code}"
+    except urllib.error.URLError as exc:
+        return False, f"unreachable ({exc.reason})"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _entry_transport_kind(entry: object) -> str:
+    if isinstance(entry, dict) and (
+        "url" in entry or "serverUrl" in entry
+    ):
+        return "http"
+    return "stdio"
+
+
+def run_doctor(
+    home: Path,
+    harnesses: list[Harness],
+    skills: list[Path],
+    manifest_file: Path,
+    state_file: Path | str | None = None,
+    timeout: float = 2.0,
+    explicit_harnesses: bool = False,
+) -> int:
+    lines: list[str] = []
+    issues: list[str] = []
+    warnings: list[str] = []
+
+    def ok(msg: str) -> None:
+        lines.append(f"  [ok] {msg}")
+
+    def warn(msg: str) -> None:
+        warnings.append(msg)
+        lines.append(f"  [warn] {msg}")
+
+    def fail(msg: str) -> None:
+        issues.append(msg)
+        lines.append(f"  [fail] {msg}")
+
+    def info(msg: str) -> None:
+        lines.append(f"  [info] {msg}")
+
+    resolved_state = _mcp_state_file(home, state_file)
+    lines.append("OpenCode MCP doctor")
+    lines.append(f"State file: {resolved_state}")
+
+    state_data: dict[str, object] | None = None
+    if not resolved_state.is_file():
+        fail(f"state file not found: {resolved_state}")
+    else:
+        try:
+            raw = resolved_state.read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise ValueError("expected a JSON object")
+            state_data = parsed
+            ok("state file parses cleanly")
+        except Exception as exc:
+            fail(f"state file is invalid: {exc}")
+
+    live_url = ""
+    live_token = ""
+    if state_data is not None:
+        url_val = state_data.get("url")
+        token_val = state_data.get("token")
+        pid_val = state_data.get("pid")
+        if isinstance(url_val, str) and url_val.strip():
+            live_url = url_val.strip()
+            ok(f"url: {live_url}")
+        else:
+            fail("state file is missing a valid 'url'")
+        if isinstance(token_val, str) and token_val.strip():
+            live_token = token_val.strip()
+            ok("token: present")
+        else:
+            fail("state file is missing a valid 'token'")
+        if pid_val is None:
+            warn("state file has no 'pid' entry")
+        else:
+            pid_int: int | None = None
+            if isinstance(pid_val, int) and not isinstance(pid_val, bool):
+                pid_int = pid_val
+            elif isinstance(pid_val, str) and pid_val.strip().isdigit():
+                pid_int = int(pid_val.strip())
+            if pid_int is None:
+                fail(f"state file has an invalid 'pid': {pid_val!r}")
+            elif _pid_alive(pid_int):
+                ok(f"pid {pid_int} is alive")
+            else:
+                fail(f"pid {pid_int} is not running (stale state file)")
+
+    if not live_url:
+        env_url = os.environ.get("OPENCODE_MCP_URL", "").strip()
+        if env_url:
+            live_url = env_url
+    if not live_token:
+        env_token = os.environ.get("OPENCODE_MCP_TOKEN", "").strip()
+        if env_token:
+            live_token = env_token
+
+    if live_url:
+        health = _health_url(live_url)
+        if health is None:
+            warn(f"cannot derive health URL from {live_url!r}")
+        else:
+            healthy, detail = _probe_health(health, timeout=timeout)
+            if healthy:
+                ok(f"health probe {health}: {detail}")
+            else:
+                fail(f"health probe {health} failed: {detail}")
+    else:
+        fail("no live MCP server url available for health probe")
+
+    lines.append("")
+    lines.append("Harnesses:")
+    inspected_harnesses: list[Harness] = []
+    for harness in harnesses:
+        lines.append(f"  {harness.key} ({harness.label})")
+        root_dir = harness.skills_dir.parent
+        installed = _exists_any(root_dir) or (
+            harness.mcp_config is not None
+            and _exists_any(harness.mcp_config)
+        )
+        if not explicit_harnesses and not installed:
+            info(f"{harness.key}: not installed (skipped)")
+            continue
+        inspected_harnesses.append(harness)
+        if harness.mcp_config is None:
+            lines.append("    MCP config: (none)")
+        else:
+            lines.append(f"    MCP config: {harness.mcp_config}")
+            status, entry, err = _read_mcp_config_entry(
+                harness.mcp_config, harness.mcp_format, "opencode"
+            )
+            if status == "missing":
+                warn(f"{harness.key}: opencode MCP entry is missing")
+            elif status == "invalid":
+                fail(f"{harness.key}: MCP config parse error: {err}")
+            elif isinstance(entry, dict):
+                kind = _entry_transport_kind(entry)
+                ok(f"{harness.key}: opencode configured as {kind}")
+                if kind == "http":
+                    entry_url = entry.get("url") or entry.get("serverUrl")
+                    if not isinstance(entry_url, str) or not entry_url:
+                        fail(
+                            f"{harness.key}: opencode HTTP entry is missing a URL"
+                        )
+                    elif live_url and entry_url != live_url:
+                        fail(
+                            f"{harness.key}: HTTP URL drift "
+                            f"(config {entry_url} != live {live_url})"
+                        )
+                    elif live_url:
+                        ok(f"{harness.key}: HTTP URL matches live server")
+                    if "bearer_token_env_var" in entry:
+                        env_name = entry.get("bearer_token_env_var")
+                        if not isinstance(env_name, str) or not env_name:
+                            fail(
+                                f"{harness.key}: bearer_token_env_var is invalid"
+                            )
+                        else:
+                            env_value = os.environ.get(env_name, "").strip()
+                            if not env_value:
+                                fail(
+                                    f"{harness.key}: environment variable "
+                                    f"'{env_name}' is unset; export the token "
+                                    "or use the stdio proxy "
+                                    "(re-run with --mcp-transport stdio)"
+                                )
+                            elif live_token and env_value != live_token:
+                                fail(
+                                    f"{harness.key}: token in environment "
+                                    f"variable '{env_name}' differs from the "
+                                    "live token"
+                                )
+                            elif live_token:
+                                ok(
+                                    f"{harness.key}: environment variable "
+                                    f"'{env_name}' matches live token"
+                                )
+                            else:
+                                warn(
+                                    f"{harness.key}: environment variable "
+                                    f"'{env_name}' is set but no live token "
+                                    "is available to verify"
+                                )
+                    else:
+                        headers = entry.get("headers")
+                        auth = None
+                        if isinstance(headers, dict):
+                            for key, value in headers.items():
+                                if (
+                                    isinstance(key, str)
+                                    and key.lower() == "authorization"
+                                ):
+                                    auth = value
+                                    break
+                        if not isinstance(auth, str) or not auth.strip():
+                            fail(
+                                f"{harness.key}: opencode HTTP entry has no "
+                                "Authorization header"
+                            )
+                        else:
+                            bearer = auth.strip()
+                            token = (
+                                bearer[7:].strip()
+                                if bearer.lower().startswith("bearer ")
+                                else bearer
+                            )
+                            if not live_token:
+                                warn(
+                                    f"{harness.key}: no live token available "
+                                    "to verify Authorization header"
+                                )
+                            elif token != live_token:
+                                fail(
+                                    f"{harness.key}: HTTP Bearer token drift "
+                                    "(config token differs from live token)"
+                                )
+                            else:
+                                ok(
+                                    f"{harness.key}: Authorization Bearer "
+                                    "token matches live token"
+                                )
+
+    lines.append("")
+    lines.append("Skills:")
+    lines.append(f"  Source skills: {len(skills)}")
+    try:
+        manifest = load_manifest(manifest_file)
+    except ValueError as exc:
+        fail(f"manifest error: {exc}")
+        manifest = _empty_manifest()
+    skill_drift = collect_skill_drift(skills, inspected_harnesses, manifest)
+    if skill_drift:
+        warnings.append(f"{len(skill_drift)} skill drift issue(s)")
+        lines.append(
+            f"  [warn] {len(skill_drift)} drift issue(s) vs manifest/source"
+        )
+        for item in skill_drift[:10]:
+            lines.append(
+                f"    - {item.harness}/{item.target}: {item.status}"
+            )
+        if len(skill_drift) > 10:
+            lines.append(f"    ... and {len(skill_drift) - 10} more")
+    else:
+        lines.append("  [ok] all skills in sync with source")
+
+    lines.append("")
+    if issues:
+        lines.append(
+            f"Summary: unhealthy — {len(issues)} critical issue(s), "
+            f"{len(warnings)} warning(s)."
+        )
+    else:
+        suffix = f" ({len(warnings)} warning(s))" if warnings else ""
+        lines.append(f"Summary: healthy{suffix}.")
+    print("\n".join(lines))
+    return 1 if issues else 0
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Sync cross-harness skill folders and OpenCode MCP server config "
-            "into Claude Code, Codex, and Antigravity (Linux/macOS/Windows)."
+            "into Claude Code, Codex, Antigravity, and Cursor "
+            "(Linux/macOS/Windows)."
         )
     )
     parser.add_argument(
@@ -1332,6 +2659,67 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Does not require a TTY and never writes files."
         ),
     )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help=(
+            "Override the cross-harness state manifest path (default: "
+            "$XDG_STATE_HOME/opencode/cross-harness-manifest.json)."
+        ),
+    )
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=None,
+        help=(
+            "Override the OpenCode MCP state file path (default: "
+            "$OPENCODE_MCP_STATE_FILE or $XDG_STATE_HOME/opencode/mcp-server.json)."
+        ),
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Discover, detect drift/conflicts, and preview skill, prune, and MCP "
+            "changes without writing any files or modifying the manifest."
+        ),
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help=(
+            "Report skill or MCP config drift across selected harnesses without "
+            "writing. Exits 0 when up to date, 2 when drift/missing/stale/conflict "
+            "is found."
+        ),
+    )
+    parser.add_argument(
+        "--prune",
+        action="store_true",
+        help=(
+            "Remove skills previously installed by sync.py (tracked in the "
+            "manifest) that are no longer present in the source folder. Never "
+            "removes untracked user skills."
+        ),
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "Overwrite destination skills even when local manual edits are "
+            "detected (manifest-hash conflict)."
+        ),
+    )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help=(
+            "Run read-only MCP/skill health diagnostics (state file, PID, /health "
+            "probe, harness configs and token drift). Exits 0 when healthy, 1 when "
+            "critical issues are found."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -1340,16 +2728,47 @@ def main(argv: list[str] | None = None) -> int:
     source = args.source.expanduser().resolve()
     home = args.home.expanduser().resolve() if args.home else Path.home()
     if args.print_mcp:
-        return print_mcp_config(home)
+        return print_mcp_config(home, state_file=args.state_file)
     harnesses = harness_targets(home)
     skills = discover_skills(source)
+    manifest_file = manifest_path(home, args.manifest)
 
-    non_interactive = bool(args.mcp_only or args.sync_all or args.harnesses)
+    if args.doctor:
+        doctor_harnesses = harnesses
+        explicit_harnesses = False
+        if args.harnesses:
+            try:
+                doctor_harnesses = _select_harnesses_cli(
+                    harnesses, args.harnesses
+                )
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+            explicit_harnesses = True
+        return run_doctor(
+            home,
+            doctor_harnesses,
+            skills,
+            manifest_file,
+            state_file=args.state_file,
+            explicit_harnesses=explicit_harnesses,
+        )
+
+    non_interactive = bool(
+        args.mcp_only
+        or args.sync_all
+        or args.harnesses
+        or args.check
+        or args.dry_run
+    )
     if non_interactive:
+        raw = args.harnesses
+        if args.sync_all or (
+            raw is None and (args.check or args.dry_run)
+        ):
+            raw = "all"
         try:
-            chosen = _select_harnesses_cli(
-                harnesses, "all" if args.sync_all else args.harnesses
-            )
+            chosen = _select_harnesses_cli(harnesses, raw)
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -1360,7 +2779,7 @@ def main(argv: list[str] | None = None) -> int:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             print(
                 "error: this script needs an interactive terminal (TTY) for the TUI "
-                "(or pass --all / --harnesses / --sync-mcp).",
+                "(or pass --all / --harnesses / --sync-mcp / --check / --doctor).",
                 file=sys.stderr,
             )
             return 2
@@ -1372,8 +2791,31 @@ def main(argv: list[str] | None = None) -> int:
             print("Sync cancelled.")
             return 0
 
+    if args.check:
+        return run_check(
+            skills,
+            chosen,
+            home,
+            manifest_file,
+            transport=args.mcp_transport,
+            do_skills=not args.mcp_only,
+            do_mcp=not args.no_mcp,
+            state_file=args.state_file,
+        )
+
+    try:
+        manifest = load_manifest(manifest_file)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
     do_skills = not args.mcp_only
     do_mcp = not args.no_mcp
+
+    if args.dry_run:
+        print(
+            _paint("  DRY RUN — no files will be written.", S_YELLOW)
+        )
 
     outcomes: list[SyncOutcome] = []
     if do_skills:
@@ -1384,7 +2826,19 @@ def main(argv: list[str] | None = None) -> int:
             + _paint(str(len(chosen)), S_ACCENT)
             + _paint(" harness folder(s)...", S_SUB)
         )
-        outcomes.extend(run_sync(skills, chosen))
+        outcomes.extend(
+            run_sync(
+                skills,
+                chosen,
+                manifest=manifest,
+                home=home,
+                manifest_file=manifest_file,
+                force=args.force,
+                dry_run=args.dry_run,
+                prune=args.prune,
+                source=source,
+            )
+        )
 
     if do_mcp:
         print(
@@ -1394,23 +2848,48 @@ def main(argv: list[str] | None = None) -> int:
             + _paint(str(len(chosen)), S_ACCENT)
             + _paint(" harness config(s)...", S_SUB)
         )
-        outcomes.extend(run_mcp_sync(chosen, home, transport=args.mcp_transport))
+        outcomes.extend(
+            run_mcp_sync(
+                chosen,
+                home,
+                transport=args.mcp_transport,
+                dry_run=args.dry_run,
+                state_file=args.state_file,
+            )
+        )
 
     failures = 0
+    conflicts = 0
     action_styles = {
         "created": (_CHECK, S_GREEN_B),
         "updated": (_DOT, S_ACCENT),
         "up-to-date": (_DOT, S_SUB),
         "failed": (_CROSS, S_RED),
+        "conflict": (_CROSS, S_YELLOW),
+        "removed": ("-", S_YELLOW),
+        "would-create": (_CHECK, S_GREEN_B),
+        "would-update": (_DOT, S_ACCENT),
+        "would-remove": ("-", S_YELLOW),
     }
     print()
     for outcome in outcomes:
         icon, style = action_styles.get(outcome.action, ("?", S_SUB))
         label = f"{outcome.harness}/{outcome.skill}"
-        badge = _paint(f"  {icon} {outcome.action.upper():<10}", style)
+        badge = _paint(f"  {icon} {outcome.action.upper():<12}", style)
         if outcome.action == "failed":
             failures += 1
             print(f"{badge} {label}: {outcome.error}")
+        elif outcome.action == "conflict":
+            conflicts += 1
+            reason = outcome.error or (
+                "local edits detected; use --force to overwrite"
+            )
+            print(
+                f"{badge} {_paint(label, S_WHITE_B)} "
+                f"{_paint('->', S_BORDER)} "
+                f"{_paint(_pretty_path(outcome.path, home), S_SUB)} "
+                f"{_paint(f'({reason})', S_YELLOW)}"
+            )
         else:
             print(
                 f"{badge} {_paint(label, S_WHITE_B)} "
@@ -1424,7 +2903,20 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    print(_paint("  Sync complete.", S_GREEN_B))
+    if conflicts:
+        print(
+            _paint(
+                f"  Finished with {conflicts} conflict(s) skipped "
+                "(use --force to overwrite).",
+                S_YELLOW,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    if args.dry_run:
+        print(_paint("  Dry run complete — no files written.", S_GREEN_B))
+    else:
+        print(_paint("  Sync complete.", S_GREEN_B))
     return 0
 
 

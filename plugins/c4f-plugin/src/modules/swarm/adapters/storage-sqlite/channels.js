@@ -232,7 +232,7 @@ export class SqliteChannelStore {
     return ctx.guard(() => {
       const rows = ctx
         .stmt(
-          `SELECT member_id, channel, subscribed_at_seq
+          `SELECT member_id, channel, subscribed_at_seq, is_home
              FROM channel_subscriptions
             WHERE space = ?
             ORDER BY member_id ASC, channel ASC`,
@@ -240,9 +240,85 @@ export class SqliteChannelStore {
         .all(this.space);
       return rows.map((row) => ({
         member: row.member_id,
+        memberId: row.member_id,
         channel: row.channel,
         subscribedAtSeq: Number(row.subscribed_at_seq) || 0,
+        isHome: Boolean(row.is_home),
       }));
+    });
+  }
+
+  getReads(memberId) {
+    const ctx = this.ctx;
+    return ctx.guard(() => {
+      const rows = ctx
+        .stmt(
+          `SELECT channel, last_read_seq FROM channel_reads
+            WHERE space = ? AND member_id = ?`,
+        )
+        .all(this.space, memberId);
+      const reads = {};
+      for (const row of rows) {
+        reads[row.channel] = Number(row.last_read_seq) || 0;
+      }
+      return reads;
+    });
+  }
+
+  getReadSeq(memberId, channel) {
+    const ctx = this.ctx;
+    return ctx.guard(() => {
+      const row = ctx
+        .stmt(
+          `SELECT last_read_seq FROM channel_reads
+            WHERE space = ? AND member_id = ? AND channel = ?`,
+        )
+        .get(this.space, memberId, channel);
+      return Number(row?.last_read_seq) || 0;
+    });
+  }
+
+  advanceRead(memberId, channel, seq, ts) {
+    const ctx = this.ctx;
+    const space = this.space;
+    const seqRaw = Number(seq);
+    const lastReadSeq = Number.isFinite(seqRaw) ? Math.max(0, Math.floor(seqRaw)) : 0;
+    const updatedAt = ts !== undefined && ts !== null && Number.isFinite(Number(ts))
+      ? Number(ts)
+      : ctx.clock();
+    return ctx.transaction(() => {
+      ctx.requireOpenSpace(space);
+      ctx
+        .stmt(
+          `INSERT INTO channel_reads(space, member_id, channel, last_read_seq, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(space, member_id, channel) DO UPDATE SET
+             last_read_seq = MAX(last_read_seq, excluded.last_read_seq),
+             updated_at = excluded.updated_at`,
+        )
+        .run(space, memberId, channel, lastReadSeq, updatedAt);
+      const row = ctx
+        .stmt(
+          `SELECT last_read_seq, updated_at FROM channel_reads
+            WHERE space = ? AND member_id = ? AND channel = ?`,
+        )
+        .get(space, memberId, channel);
+      return {
+        channel,
+        lastReadSeq: Number(row.last_read_seq) || 0,
+        updatedAt: Number(row.updated_at) || 0,
+      };
+    });
+  }
+
+  removeMemberReads(memberId) {
+    const ctx = this.ctx;
+    const space = this.space;
+    return ctx.transaction(() => {
+      ctx.requireOpenSpace(space);
+      ctx
+        .stmt('DELETE FROM channel_reads WHERE space = ? AND member_id = ?')
+        .run(space, memberId);
     });
   }
 
@@ -268,7 +344,8 @@ export class SqliteChannelStore {
           `SELECT a.space, a.id, a.description, a.session_id, a.model,
                   a.wake_mode, a.state, a.wait_since, a.last_read_seq,
                   a.last_nudged_seq, a.killed, a.added_by, a.workspace,
-                  a.workspace_path, a.updated_at
+                  a.workspace_path, a.cleanup_state, a.cleanup_error,
+                  a.updated_at
              FROM agents a
              JOIN channel_subscriptions s
                ON s.space = a.space AND s.member_id = a.id
@@ -287,6 +364,9 @@ export class SqliteChannelStore {
       ctx.requireOpenSpace(space);
       ctx
         .stmt('DELETE FROM channel_subscriptions WHERE space = ? AND member_id = ?')
+        .run(space, memberId);
+      ctx
+        .stmt('DELETE FROM channel_reads WHERE space = ? AND member_id = ?')
         .run(space, memberId);
     });
   }

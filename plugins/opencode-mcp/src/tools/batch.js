@@ -23,6 +23,7 @@ import {
 import { parseOutputOptions, applyOutputFormatting } from '../output-formatter.js';
 import {
   classifyQuotaError,
+  clearModelCooldown,
   parseFallbackModels,
 } from '../quota-handler.js';
 import {
@@ -31,6 +32,7 @@ import {
   canonicalModelRef,
   copyExtraFields,
   createCandidateState,
+  interruptOrphanedSession,
   markCandidateFailed,
   mergeLimitOptions,
   nextCandidate,
@@ -412,9 +414,13 @@ export default async function batchTool(args = {}, context = {}) {
         if (state.candidateIdx >= state.candidates.length) {
           return finalizeQuotaLaunchFailure(desc, out, state);
         }
+        if (desc.fallbackModels.length > 0) {
+          interruptOrphanedSession(bridge, out.sessionID);
+        }
         continue;
       }
       if (canon) state.tried.add(canon);
+      if (cand.raw) clearModelCooldown(cand.raw);
       state.usedFallback =
         state.usedFallback || usedFallback || index > 0;
       return {
@@ -617,6 +623,7 @@ export default async function batchTool(args = {}, context = {}) {
         });
         markCandidateFailed(state, canonicalModelRef(l.modelArg));
         if (state.candidateIdx < state.candidates.length) {
+          interruptOrphanedSession(bridge, l.sessionID);
           nextPendingJobs.push(l);
           continue;
         }

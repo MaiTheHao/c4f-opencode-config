@@ -36,6 +36,14 @@ const WRITE_ACTIONS = new Set([
   'rename',
   'multiedit',
   'notebook_edit',
+  'write_file',
+  'create_file',
+  'edit_file',
+  'delete_file',
+  'str_replace_editor',
+  'apply_diff',
+  'unlink',
+  'rmdir',
 ]);
 
 /** Permission actions that only read data. */
@@ -61,6 +69,114 @@ const COMMAND_ACTIONS = new Set(['bash', 'shell', 'command', 'exec', 'run', 'ter
 /** Permission actions that execute arbitrary code/API calls outside the shell model. */
 const PRIVILEGED_ACTIONS = new Set(['execute', 'opencode_api']);
 
+/**
+ * Shell metacharacters / chaining constructs that can smuggle a second command
+ * or output redirection past a read-only command allowlist.
+ */
+export const SHELL_METACHAR_PATTERNS = [
+  /&/, // background chaining (&), &&, &>
+  /\|\|/, // command chaining
+  /;/, // command separator
+  /\|/, // pipeline
+  /`/, // command substitution
+  /\$\(/, // command substitution
+  /\$\{/, // parameter expansion
+  /<\(/, // process substitution
+  />\(/, // process substitution
+  /</, // input/here-doc redirection: <, <<, <<<
+  /\n/, // newline command separator
+  /\r/, // carriage-return command separator
+  />/, // covers >, >>, 1>, 2>, N>
+  /(?:^|\s)git\s+(?:[^\n]*\s)?-c\s/, // git -c <key>=<val> config injection RCE
+];
+
+/**
+ * Check whether a `git branch ...` invocation is mutating.
+ *
+ * Only read-only listing flags are accepted; any mutating flag or bare
+ * positional argument (branch creation) makes the command mutating.
+ */
+function hasMutatingGitBranch(command) {
+  if (typeof command !== 'string') return false;
+  const tokens = command.trim().split(/\s+/);
+  const branchIndexes = [];
+  for (let i = 0; i < tokens.length - 1; i += 1) {
+    if (tokens[i] === 'git' && tokens[i + 1] === 'branch') branchIndexes.push(i + 2);
+  }
+  if (branchIndexes.length === 0) return false;
+
+  const simpleReadOnlyFlags = new Set([
+    '-a',
+    '--all',
+    '-r',
+    '--remotes',
+    '-v',
+    '-vv',
+    '--verbose',
+    '--list',
+    '--show-current',
+    '--no-contains',
+    '--contains',
+    '--merged',
+    '--no-merged',
+    '--no-color',
+  ]);
+  const valueTakingFlags = new Set([
+    '--contains',
+    '--no-contains',
+    '--merged',
+    '--no-merged',
+    '--sort',
+    '--format',
+  ]);
+  const prefixedReadOnly = /^--(?:sort|format|color|abbrev)(?:=.*)?$/;
+
+  for (const start of branchIndexes) {
+    let consumedAsValue = false;
+    let listMode = false;
+    for (let i = start; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (consumedAsValue) {
+        consumedAsValue = false;
+        continue;
+      }
+      if (!token) continue;
+      // `git branch --list <pattern>` takes positional glob patterns; without
+      // --list a bare positional argument creates a new branch.
+      if (!token.startsWith('-')) {
+        if (listMode) continue;
+        return true;
+      }
+      if (simpleReadOnlyFlags.has(token)) {
+        if (token === '--list') listMode = true;
+        if (valueTakingFlags.has(token)) consumedAsValue = true;
+        continue;
+      }
+      if (prefixedReadOnly.test(token)) {
+        if (!token.includes('=') && (token === '--sort' || token === '--format')) {
+          consumedAsValue = true;
+        }
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+const CURL_MUTATING_FLAG_RE =
+  /\bcurl\b[\s\S]*(?:^|\s)(?:(?:-F|-T|-X|-d|-o|-O|-D|-c|-K)\S*|--(?:form|form-string|upload-file|json|request|data[\w-]*|output|remote-name|dump-header|cookie-jar|trace|trace-ascii|config)(?:=|\s|$))/;
+const CURL_PRIVATE_HOST_RE =
+  /\bcurl\b[\s\S]*(?:\/\/|\s|^)(?:localhost\b|127\.|0\.0\.0\.0|\[::1\]|169\.254\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/i;
+const CURL_FILE_SCHEME_RE = /\bcurl\b[\s\S]*\bfile:\/\//i;
+
+/**
+ * Strict positive allowlist for read-only `curl` invocations: only benign
+ * status/header flags against non-loopback/non-private HTTP(S) URLs.
+ */
+const CURL_READONLY_PATTERN =
+  /^curl(\s+(-[sSILf]+|--silent|--show-error|--head|--location|--fail))*\s+https?:\/\/(?!localhost\b|127\.|0\.0\.0\.0|\[::1\]|169\.254\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)\S+$/;
+
 /** Shell constructs that write, escalate or otherwise mutate state. */
 const MUTATING_SHELL_PATTERNS = [
   />/, // covers > and >>
@@ -75,14 +191,54 @@ const MUTATING_SHELL_PATTERNS = [
   /\bmkfs\b/,
   /\bsudo\b/,
   /\bgit\s+(push|commit|reset|checkout|clean|rebase|merge)\b/,
+  /\bfind\b[\s\S]*\s-(delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)\b/,
+  /\brg\b[\s\S]*\s--pre(?:-glob)?(?:=|\s|$)/,
+  /\bgit\s+(diff|log|show)\b[\s\S]*--output(?:=|\s|$)/,
+  /\bgit\s+(stash\s+(drop|clear|pop)|tag\s+-d|remote\s+(add|remove|set-url))\b/,
+  CURL_MUTATING_FLAG_RE,
+  CURL_PRIVATE_HOST_RE,
+  CURL_FILE_SCHEME_RE,
 ];
 
 /**
  * Conservative allowlist for read-only shell commands, used when the caller did
- * not supply `commandAllowlist` but enabled the readonly profile.
+ * not supply `commandAllowlist` but enabled the readonly profile. `curl` is
+ * validated separately with CURL_READONLY_PATTERN.
  */
 const SAFE_SHELL_COMMAND =
-  /^(ls|cat|head|tail|grep|rg|find|git\s+(status|log|diff|show|branch)|pwd|whoami|uname|df|du|ps|ss|curl\s+(-[sSILf]+\s+)*https?:\/\/\S*|journalctl|systemctl\s+status|node\s+-v|npm\s+-v)(\s|$)/;
+  /^(ls|cat|head|tail|grep|rg|find|git\s+(status|log|diff|show|branch)|pwd|whoami|uname|df|du|ps|ss|journalctl|systemctl\s+status|node\s+-v|npm\s+-v)(\s|$)/;
+
+function isSafeReadonlyShellCommand(resource) {
+  if (typeof resource !== 'string') return false;
+  if (CURL_READONLY_PATTERN.test(resource)) return true;
+  return SAFE_SHELL_COMMAND.test(resource);
+}
+
+/**
+ * Heuristic ReDoS/unsafe-regex detection for user-supplied commandAllowlist
+ * patterns: nested quantifiers (including bounded ones) and repeated
+ * overlapping alternations.
+ */
+function looksLikeUnsafeRegex(pattern) {
+  if (/(?:[+*?]|\{\d+(?:,\d*)?\})\s*\)\s*(?:[+*?{]|\{\d)/.test(pattern)) return true;
+  const groupRe = /\(([^()]+)\)\s*(?:[+*?]|\{\d)/g;
+  let m;
+  while ((m = groupRe.exec(pattern)) !== null) {
+    const inner = m[1];
+    if (!inner.includes('|')) continue;
+    const branches = inner.split('|').map((b) => b.replace(/\\s/g, '').trim());
+    for (let i = 0; i < branches.length; i += 1) {
+      for (let j = 0; j < branches.length; j += 1) {
+        if (i === j) continue;
+        const a = branches[i];
+        const b = branches[j];
+        if (!a || !b) continue;
+        if (a.startsWith(b) || b.startsWith(a)) return true;
+      }
+    }
+  }
+  return false;
+}
 
 /** Permission rule list injected into a session when readonly is requested. */
 const READONLY_DENY_ACTIONS = [
@@ -93,6 +249,16 @@ const READONLY_DENY_ACTIONS = [
   'apply_patch',
   'execute',
   'opencode_api',
+  'multiedit',
+  'notebook_edit',
+  'write_file',
+  'edit_file',
+  'create_file',
+  'delete_file',
+  'str_replace_editor',
+  'apply_diff',
+  'unlink',
+  'rmdir',
 ];
 const READONLY_ALLOW_ACTIONS = ['read', 'glob', 'grep', 'list'];
 
@@ -180,6 +346,16 @@ export function parseGuardOptions(args = {}, { allowAll = false } = {}) {
   let compiledCommandAllowlist = null;
   if (commandAllowlist) {
     compiledCommandAllowlist = commandAllowlist.map((pattern) => {
+      if (pattern.length > 512) {
+        throw new TypeError(
+          `commandAllowlist pattern is too long (${pattern.length} chars, maximum 512)`,
+        );
+      }
+      if (looksLikeUnsafeRegex(pattern)) {
+        throw new TypeError(
+          `commandAllowlist pattern "${pattern}" looks unsafe (nested quantifier / ReDoS risk)`,
+        );
+      }
       try {
         return new RegExp(pattern);
       } catch (error) {
@@ -349,10 +525,19 @@ export function isPathAllowed(resourcePath, allowedWritePaths, baseDir) {
   });
 }
 
-function hasMutatingShellCommand(resources) {
-  return resources.some((resource) =>
-    MUTATING_SHELL_PATTERNS.some((pattern) => pattern.test(resource)),
+export function hasMutatingShellCommand(resources) {
+  const list = Array.isArray(resources) ? resources : [resources];
+  return list.some(
+    (resource) =>
+      typeof resource === 'string' &&
+      (MUTATING_SHELL_PATTERNS.some((pattern) => pattern.test(resource)) ||
+        hasMutatingGitBranch(resource)),
   );
+}
+
+export function hasShellChainingOrSubshell(cmd) {
+  if (typeof cmd !== 'string' || cmd === '') return false;
+  return SHELL_METACHAR_PATTERNS.some((pattern) => pattern.test(cmd));
 }
 
 /**
@@ -396,7 +581,10 @@ export function createPermissionEvaluator(guard, { dir, fallbackPolicy = 'ask' }
       }
 
       if (isCommandAction(action)) {
-        if (hasMutatingShellCommand(resources)) {
+        if (
+          hasMutatingShellCommand(resources) ||
+          resources.some((resource) => hasShellChainingOrSubshell(resource))
+        ) {
           return {
             decision: 'reject',
             reason: 'mutating shell command blocked by readonly profile',
@@ -417,7 +605,7 @@ export function createPermissionEvaluator(guard, { dir, fallbackPolicy = 'ask' }
         }
 
         const allSafe =
-          resources.length > 0 && resources.every((resource) => SAFE_SHELL_COMMAND.test(resource));
+          resources.length > 0 && resources.every((resource) => isSafeReadonlyShellCommand(resource));
         if (!allSafe) {
           return {
             decision: 'reject',

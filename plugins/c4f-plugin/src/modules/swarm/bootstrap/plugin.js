@@ -276,6 +276,9 @@ export function createSwarmPlugin(opts = {}, deps = {}) {
             diagnostics,
           });
         }
+        if (!disposed && typeof created.deliveryPump?.start === 'function') {
+          created.deliveryPump.start();
+        }
         return created;
       }
 
@@ -340,6 +343,11 @@ export function createSwarmPlugin(opts = {}, deps = {}) {
         },
         isSpaceOpen(space) {
           return openSpaces.has(space);
+        },
+        deliveries(space) {
+          return container && typeof container.backend?.deliveries === 'function'
+            ? container.backend.deliveries(space)
+            : null;
         },
         async ensureCoordinator(opts = {}) {
           await ensureReady();
@@ -521,6 +529,11 @@ export function createSwarmPlugin(opts = {}, deps = {}) {
           }
           await disposeAll(registrations);
           if (container) {
+            try {
+              container.deliveryPump?.stop?.();
+            } catch (error) {
+              record('dispose', 'delivery-pump-dispose-failed', error);
+            }
             try {
               await safeDispose(container.backend);
             } catch (error) {

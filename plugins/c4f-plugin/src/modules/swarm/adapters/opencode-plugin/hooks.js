@@ -6,7 +6,7 @@
  */
 
 import { MEMBER_STATE } from '../../contract/constants.js';
-import { deliverWakeWithRetry } from '../../core/wake-dispatch.js';
+import { createCircuitBreaker, deliverWakeWithRetry } from '../../core/wake-dispatch.js';
 import { createBoundedLru, disposeAll } from '../../../../shared/index.js';
 import { registerExperimentalHook } from '../../../../shared/experimental-capability.js';
 import * as defaultPrompts from './prompts.js';
@@ -115,6 +115,7 @@ export function registerHooks(
   const roleInstructions = instructions ?? createRoleInstructions(ctx, { prompts: hookPrompts });
   const lastStepNotice = createBoundedLru({ max: 1000 });
   const skipWarned = createBoundedLru({ max: 500 });
+  const wakeCircuitBreaker = createCircuitBreaker({ threshold: 3 });
   const handles = [];
   let stepHandle;
 
@@ -145,6 +146,32 @@ export function registerHooks(
 
   function roleOf(resolved) {
     return resolved?.member?.addedBy === null ? 'owner' : 'peer';
+  }
+
+  function resolveDeliveryStore(space) {
+    if (!boardService) return null;
+    const candidates = [
+      boardService.deliveries,
+      boardService.deliveryStore,
+      boardService.backend?.deliveries,
+      boardService._backend?.deliveries,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate === 'function') {
+        try {
+          const store = candidate.call(boardService.backend ?? boardService, space);
+          if (store && (typeof store.enqueue === 'function' || typeof store.claimOne === 'function')) {
+            return store;
+          }
+        } catch {
+          // Fall through to the next candidate.
+        }
+      } else if (candidate && typeof candidate === 'object'
+        && (typeof candidate.enqueue === 'function' || typeof candidate.claimOne === 'function')) {
+        return candidate;
+      }
+    }
+    return null;
   }
 
   function swarmPromptPart(resolved) {
@@ -193,7 +220,7 @@ export function registerHooks(
         lastStepNotice.delete(sessionID);
         return;
       }
-      const marker = `${unread.headSeq}:${unread.seenSeq}`;
+      const marker = `${unread.headSeq}:${unread.seenSeq}:${unread.channel ?? ''}`;
       if (lastStepNotice.get(sessionID) === marker) return;
       const notice = hookPrompts.formatHeadNotice({
         headSeq: unread.headSeq,
@@ -270,7 +297,7 @@ export function registerHooks(
         lastStepNotice.delete(sessionID);
         return true;
       }
-      const marker = `${unread.headSeq}:${unread.seenSeq}`;
+      const marker = `${unread.headSeq}:${unread.seenSeq}:${unread.channel ?? ''}`;
       if (lastStepNotice.get(sessionID) === marker) return true;
       const notice = hookPrompts.formatHeadNotice({
         headSeq: unread.headSeq,
@@ -282,6 +309,7 @@ export function registerHooks(
           'c4f.swarm.head-notice': {
             headSeq: unread.headSeq,
             seenSeq: unread.seenSeq,
+            ...(unread.channel ? { channel: unread.channel } : {}),
           },
         },
       });
@@ -330,16 +358,77 @@ export function registerHooks(
       const target = result.target;
       if (!target) return true;
       const fallback = result.fallback;
+      const wakeMember = (t) => runtime?.wakeMember?.(t);
+      const recoverWakeFailure = (sp, memberName, opts) =>
+        boardService.recoverWakeFailure?.(sp, memberName, opts);
+      const hasSeq = target.seq !== undefined && target.seq !== null;
+      const deliveryKey = hasSeq ? `msg:${target.seq}` : null;
+      const deliveryStore = hasSeq ? resolveDeliveryStore(space) : null;
 
-      await deliverWakeWithRetry({
-        wakeMember: (t) => runtime?.wakeMember?.(t),
-        recoverWakeFailure: (sp, memberName, opts) => boardService.recoverWakeFailure?.(sp, memberName, opts),
-        space,
-        name,
-        target,
-        seq: target.seq,
-        fallback,
-      });
+      let outcome;
+      if (deliveryStore) {
+        // Enqueue is INSERT OR IGNORE: an existing dead/in_flight row is never
+        // resurrected, so the idle hook cannot retry a dead delivery forever.
+        if (deliveryKey && typeof deliveryStore.enqueue === 'function') {
+          try {
+            deliveryStore.enqueue({
+              seq: target.seq,
+              deliveryKey,
+              memberId: name,
+              kind: 'wake',
+              payload: {
+                seq: target.seq,
+                channel: target.channel,
+                from: target.from,
+                text: target.text,
+              },
+            });
+          } catch {
+            // Best effort enqueue; claimOne below still gates delivery.
+          }
+        }
+        outcome = await deliverWakeWithRetry({
+          wakeMember,
+          recoverWakeFailure,
+          space,
+          name,
+          target,
+          seq: target.seq,
+          fallback,
+          deliveries: deliveryStore,
+          deliveryKey,
+          memberId: name,
+          circuitBreaker: wakeCircuitBreaker,
+          lockOwner: `${space}:idle:${sessionID}`,
+        });
+      } else if (typeof boardService.deliverWake === 'function') {
+        outcome = await boardService.deliverWake({
+          space,
+          name,
+          target,
+          seq: target.seq,
+          fallback,
+          wakeMember,
+          recoverWakeFailure,
+        });
+      } else {
+        outcome = await deliverWakeWithRetry({
+          wakeMember,
+          recoverWakeFailure,
+          space,
+          name,
+          target,
+          seq: target.seq,
+          fallback,
+        });
+      }
+      if (!outcome?.woken) {
+        record(
+          'idle',
+          'wake-delivery-failed',
+          outcome?.warning?.reason ?? outcome?.reason ?? 'wake_failed',
+        );
+      }
       return true;
     } catch (error) {
       // Idle hook errors are swallowed; never break the host.

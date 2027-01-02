@@ -4,7 +4,7 @@ export function negotiateProtocolVersion(requested) {
   if (typeof requested === 'string' && SUPPORTED_PROTOCOL_VERSIONS.includes(requested)) {
     return requested;
   }
-  return '2025-03-26';
+  return SUPPORTED_PROTOCOL_VERSIONS[0];
 }
 
 const SERVER_INFO = { name: 'opencode-mcp', version: '1.0.0' };

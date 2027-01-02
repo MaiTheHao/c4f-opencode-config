@@ -24,7 +24,7 @@ const EXPECTED_SCHEMAS = {
     properties: {
       action: {
         type: 'string',
-        enum: ['status', 'models', 'title', 'add', 'kill', 'model', 'channel'],
+        enum: ['status', 'models', 'title', 'add', 'kill', 'model', 'channel', 'task', 'inspect'],
       },
       name: { type: 'string' },
       n: { type: 'integer', minimum: 1 },
@@ -41,6 +41,14 @@ const EXPECTED_SCHEMAS = {
         type: 'string',
         enum: ['create', 'archive', 'subscribe', 'unsubscribe', 'list'],
       },
+      task_op: {
+        type: 'string',
+        enum: [
+          'create', 'accept', 'list', 'get', 'claim', 'complete',
+          'approve', 'reject', 'fail', 'release', 'cancel', 'land',
+        ],
+      },
+      task: { type: 'object' },
       channel: { type: 'string' },
       topic: { type: 'string' },
       title: { type: 'string' },
@@ -191,6 +199,7 @@ test('toolSpecBudgetStaysUnder3KBAndAtLeast55PercentSmallerThanBaseline', (t) =>
     + ` perTool=${JSON.stringify(byName)}`,
   );
   assert.ok(total <= 3072, `total ${total} bytes exceeds 3072-byte budget`);
+  assert.ok(total <= 2951, `total ${total} bytes exceeds v4 2951-byte budget`);
   assert.ok(reduction >= 0.55, `reduction ${(reduction * 100).toFixed(2)}% is below 55%`);
 });
 
@@ -227,7 +236,7 @@ test('toolSchemasPreserveEveryPropertyEnumTypeAndRequiredField', () => {
 
   const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
   assert.deepEqual(byName.swarm.input.properties.action.enum, [
-    'status', 'models', 'title', 'add', 'kill', 'model', 'channel',
+    'status', 'models', 'title', 'add', 'kill', 'model', 'channel', 'task', 'inspect',
   ]);
   assert.deepEqual(
     byName.swarm.input.properties.workspace.enum,
@@ -236,6 +245,11 @@ test('toolSchemasPreserveEveryPropertyEnumTypeAndRequiredField', () => {
   assert.deepEqual(byName.swarm.input.properties.op.enum, [
     'create', 'archive', 'subscribe', 'unsubscribe', 'list',
   ]);
+  assert.deepEqual(byName.swarm.input.properties.task_op.enum, [
+    'create', 'accept', 'list', 'get', 'claim', 'complete',
+    'approve', 'reject', 'fail', 'release', 'cancel', 'land',
+  ]);
+  assert.deepEqual(byName.swarm.input.properties.task, { type: 'object' });
 });
 
 test('toolDescriptionsAndPromptExportsContainNoPointerPhrasesOrHiddenHelpMentions', () => {
@@ -294,6 +308,9 @@ test('swarmToolReferenceIsExportedEmbeddedInRolePromptsAndCoversAllEnums', () =>
   }
   for (const op of swarm.input.properties.op.enum) {
     assert.match(reference, wordPattern(op), `reference missing channel op ${op}`);
+  }
+  for (const taskOp of swarm.input.properties.task_op.enum) {
+    assert.match(reference, wordPattern(taskOp), `reference missing task_op ${taskOp}`);
   }
 });
 
@@ -392,7 +409,11 @@ test('promptBudgetsAreSlimmedAndCriticalRulesRemain', () => {
   const owner = prompts.swarmSystemPrompt({ role: 'owner' });
   const peer = prompts.swarmSystemPrompt({ role: 'peer' });
   const task = prompts.swarmTaskPrompt({ task: 'ship it', space: 'sw-1' });
-  assert.ok(reference.length <= 1600, `SWARM_TOOL_REFERENCE ${reference.length} > 1600`);
+  // v4 adds the task{task_op, task?} + inspect{name} lines (2 compact lines
+  // covering 11 task ops, the authz matrix, and diff/mergeable precheck) to
+  // SWARM_TOOL_REFERENCE, so the reference/role prompt ceilings move from
+  // 1600/3200/3200 to 1850/3500/3500 while the task prompt stays <= 700.
+  assert.ok(reference.length <= 1850, `SWARM_TOOL_REFERENCE ${reference.length} > 1850`);
   assert.ok(owner.length <= 3200, `owner prompt ${owner.length} > 3200`);
   assert.ok(peer.length <= 3200, `peer prompt ${peer.length} > 3200`);
   assert.ok(task.length <= 700, `task prompt ${task.length} > 700`);

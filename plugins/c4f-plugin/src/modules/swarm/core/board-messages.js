@@ -63,9 +63,30 @@ export function createMessageActions({
             time: now(),
           });
           const wake = wakeEngine.onPost(space, message, { parsedMentions });
+          const targets = wake?.targets ?? [];
+          if (targets.length > 0 && typeof backend.deliveries === 'function') {
+            const deliveryStore = backend.deliveries(space);
+            if (deliveryStore && typeof deliveryStore.enqueue === 'function') {
+              for (const target of targets) {
+                deliveryStore.enqueue({
+                  seq: message.seq,
+                  deliveryKey: `msg:${message.seq}`,
+                  memberId: target.name,
+                  kind: 'wake',
+                  payload: {
+                    seq: message.seq,
+                    channel: message.channel,
+                    from: message.from,
+                    text: message.text,
+                  },
+                  now: now(),
+                });
+              }
+            }
+          }
           return {
             message,
-            targets: wake?.targets ?? [],
+            targets,
             warnings: wake?.warnings ?? [],
             wakeWarning: wake?.wakeWarning ?? null,
           };
@@ -83,12 +104,23 @@ export function createMessageActions({
     try {
       const summary = await schedule(space, async () => {
         try {
+          let deliveryStore = null;
+          if (typeof backend.deliveries === 'function') {
+            try {
+              deliveryStore = backend.deliveries(space);
+            } catch {
+              deliveryStore = null;
+            }
+          }
           return await dispatchWakes({
             space,
             message,
             targets,
             wakeMember: (target) => peerRuntime.wakeMember(target),
             recoverWakeFailure,
+            deliveries: deliveryStore,
+            clock: now,
+            lockOwner: `${space}:dispatch`,
           });
         } catch (err) {
           return {
@@ -162,6 +194,20 @@ export function createMessageActions({
         messages = logStore.readBySeqs(parsed.seqs);
         if (explicitChannel) {
           messages = messages.filter((message) => message.channel === explicitChannel);
+        } else if (parsed.channel !== '*') {
+          // Never leak unsubscribed channel messages via guessed seqs.
+          const subByChannel = new Map(
+            subscriptions.map((sub) => [sub.channel, sub]),
+          );
+          messages = messages.filter((message) => {
+            if (!message) return false;
+            const channel = message.channel ?? 'main';
+            if (channel === 'main') return true;
+            const sub = subByChannel.get(channel);
+            if (!sub) return false;
+            const seq = Number(message.seq) || 0;
+            return seq > (Number(sub.subscribedAtSeq) || 0);
+          });
         }
         messages.sort((a, b) => Number(a.seq) - Number(b.seq));
       } else {
@@ -260,11 +306,29 @@ export function createMessageActions({
         && !doNotAdvance
         && kept.length > 0
       ) {
-        const updated = backend.transaction(() => backend.roster(space).update(callerMember.name, {
-          lastReadSeq: nextLastRead,
-          updatedAt: now(),
-        }));
-        wakeEngine.noteRead(space, callerMember.name, nextLastRead);
+        const maxSeqByChannel = new Map();
+        for (const message of kept) {
+          if (!message) continue;
+          const channel = message.channel ?? 'main';
+          const seq = Number(message.seq) || 0;
+          const previous = maxSeqByChannel.get(channel) ?? 0;
+          if (seq > previous) maxSeqByChannel.set(channel, seq);
+        }
+        const ts = now();
+        const updated = backend.transaction(() => {
+          if (typeof channelStore.advanceRead === 'function') {
+            for (const [channel, maxSeq] of maxSeqByChannel.entries()) {
+              channelStore.advanceRead(callerMember.name, channel, maxSeq, ts);
+            }
+          }
+          return backend.roster(space).update(callerMember.name, {
+            lastReadSeq: nextLastRead,
+            updatedAt: ts,
+          });
+        });
+        for (const [channel, maxSeq] of maxSeqByChannel.entries()) {
+          wakeEngine.noteRead(space, callerMember.name, maxSeq, channel);
+        }
         wakeEngine.noteMember(updated);
       }
 

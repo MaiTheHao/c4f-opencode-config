@@ -7,7 +7,12 @@ import { createSqliteBoardBackend } from '../../src/modules/swarm/adapters/stora
 import { createWakeEngine } from '../../src/modules/swarm/core/wake-engine.js';
 import { createBoardService } from '../../src/modules/swarm/core/board-service.js';
 import { findLatestUndeliveredCandidate } from '../../src/modules/swarm/core/board-support.js';
-import { deliverWakeWithRetry } from '../../src/modules/swarm/core/wake-dispatch.js';
+import {
+  createCircuitBreaker,
+  createDeliveryPump,
+  deliverWakeWithRetry,
+} from '../../src/modules/swarm/core/wake-dispatch.js';
+import { createBoardLifecycle } from '../../src/modules/swarm/core/board-lifecycle.js';
 import { createSwarmPlugin } from '../../src/modules/swarm/bootstrap/plugin.js';
 import { registerTools } from '../../src/modules/swarm/adapters/opencode-plugin/tools.js';
 import { createDiagnostics } from '../../src/shared/diagnostics.js';
@@ -660,4 +665,314 @@ test('noteAppend ignores CONTROL and BRIEF for unreadHead', async (t) => {
   assert.equal(unread.headSeq, post.seq);
   assert.equal(unread.seenSeq, 1);
   assert.equal(spaceGetCalls, 0);
+});
+
+test('postMessageEnqueuesWakeOutboxRowAndMarksDelivered', async (t) => {
+  const { backend, service, space, records } = await setup(t);
+  seedPeer(backend, space, 'peer1', { sessionID: 'ses-peer1' });
+  records.woken.length = 0;
+  const posted = await service.postMessage(space, 'coordinator', { text: '@peer1 hello' });
+  assert.deepEqual(posted.woken, ['peer1']);
+  const store = backend.deliveries(space);
+  const delivered = store.listByState('delivered');
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].seq, posted.seq);
+  assert.equal(delivered[0].memberId, 'peer1');
+  assert.equal(delivered[0].deliveryKey, `msg:${posted.seq}`);
+  assert.equal(delivered[0].payload.text, '@peer1 hello');
+});
+
+test('deliverWakeWithRetryClaimsAtomicallyPreventingDoubleDelivery', async (t) => {
+  const { backend, space } = await setup(t);
+  const store = backend.deliveries(space);
+  store.enqueue({
+    seq: 50,
+    memberId: 'peer1',
+    deliveryKey: 'msg:50',
+    payload: { seq: 50 },
+    now: 100,
+  });
+  let wakeCalls = 0;
+  const options = {
+    wakeMember: async () => { wakeCalls += 1; },
+    recoverWakeFailure: async () => ({ retryTarget: null }),
+    space,
+    name: 'peer1',
+    target: { name: 'peer1', sessionID: 'ses-atomic' },
+    seq: 50,
+    fallback: {},
+    deliveries: store,
+    deliveryKey: 'msg:50',
+    lockOwner: 'worker-a',
+  };
+  const first = await deliverWakeWithRetry(options);
+  const second = await deliverWakeWithRetry({ ...options, lockOwner: 'worker-b' });
+  assert.equal(first.woken, true);
+  assert.equal(second.woken, false);
+  assert.equal(second.skipped, true);
+  assert.equal(wakeCalls, 1);
+  assert.equal(store.listByState('delivered').length, 1);
+});
+
+test('deliverWakeWithRetryUsesBoundedBackoffAndDeadLettersAfterMaxAttempts', async (t) => {
+  const { backend, space } = await setup(t);
+  const store = backend.deliveries(space);
+  let nowValue = 1000;
+  const clock = () => nowValue;
+  store.enqueue({
+    seq: 51,
+    memberId: 'peer1',
+    deliveryKey: 'msg:51',
+    payload: { seq: 51 },
+    now: 1000,
+  });
+  const common = {
+    wakeMember: async () => { throw new Error('temporary network timeout'); },
+    recoverWakeFailure: async () => ({ retryTarget: null }),
+    space,
+    name: 'peer1',
+    target: { name: 'peer1', sessionID: 'ses-backoff' },
+    seq: 51,
+    fallback: {},
+    deliveries: store,
+    deliveryKey: 'msg:51',
+    maxAttempts: 3,
+    baseDelayMs: 100,
+    circuitThreshold: 10,
+    clock,
+  };
+  const first = await deliverWakeWithRetry(common);
+  assert.equal(first.woken, false);
+  let pending = store.listByState('pending');
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].attempts, 1);
+  assert.ok(pending[0].nextAttemptAt >= 1100, `nextAttemptAt ${pending[0].nextAttemptAt}`);
+  assert.equal(store.listPending({ now: pending[0].nextAttemptAt - 1 }).length, 0);
+
+  nowValue = pending[0].nextAttemptAt;
+  const second = await deliverWakeWithRetry(common);
+  assert.equal(second.woken, false);
+  pending = store.listByState('pending');
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].attempts, 2);
+  assert.ok(pending[0].nextAttemptAt >= nowValue + 200);
+
+  nowValue = pending[0].nextAttemptAt;
+  const third = await deliverWakeWithRetry(common);
+  assert.equal(third.woken, false);
+  assert.equal(third.warning.dead, true);
+  assert.equal(store.listByState('pending').length, 0);
+  const dead = store.listByState('dead');
+  assert.equal(dead.length, 1);
+  assert.equal(dead[0].attempts, 3);
+});
+
+test('circuitBreakerTripsPerSessionAndDeadLettersFollowingDeliveries', async (t) => {
+  const { backend, space } = await setup(t);
+  const store = backend.deliveries(space);
+  const breaker = createCircuitBreaker({ threshold: 3 });
+  let nowValue = 2000;
+  const clock = () => { nowValue += 1; return nowValue; };
+  const wakeMember = async () => { throw new Error('ECONNRESET network down'); };
+  const recoverWakeFailure = async () => ({ retryTarget: null });
+  for (let i = 0; i < 3; i += 1) {
+    const seq = 100 + i;
+    store.enqueue({
+      seq,
+      memberId: 'peerX',
+      deliveryKey: `msg:${seq}`,
+      payload: { seq },
+      now: nowValue,
+    });
+    const outcome = await deliverWakeWithRetry({
+      wakeMember,
+      recoverWakeFailure,
+      space,
+      name: 'peerX',
+      target: { name: 'peerX', sessionID: 'ses-x' },
+      seq,
+      fallback: {},
+      deliveries: store,
+      deliveryKey: `msg:${seq}`,
+      maxAttempts: 10,
+      baseDelayMs: 10,
+      circuitThreshold: 3,
+      circuitBreaker: breaker,
+      clock,
+    });
+    if (i < 2) assert.equal(outcome.warning.dead, undefined);
+    else assert.equal(outcome.warning.dead, true);
+  }
+  assert.equal(breaker.isOpen('ses-x'), true);
+  assert.equal(store.listByState('dead').length, 1);
+
+  let wakeCalls = 0;
+  store.enqueue({
+    seq: 200,
+    memberId: 'peerX',
+    deliveryKey: 'msg:200',
+    payload: { seq: 200 },
+    now: nowValue,
+  });
+  const outcome = await deliverWakeWithRetry({
+    wakeMember: async () => { wakeCalls += 1; },
+    recoverWakeFailure,
+    space,
+    name: 'peerX',
+    target: { name: 'peerX', sessionID: 'ses-x' },
+    seq: 200,
+    fallback: {},
+    deliveries: store,
+    deliveryKey: 'msg:200',
+    maxAttempts: 10,
+    circuitThreshold: 3,
+    circuitBreaker: breaker,
+    clock,
+  });
+  assert.equal(outcome.woken, false);
+  assert.equal(outcome.warning.reason, 'circuit_open');
+  assert.equal(wakeCalls, 0);
+  assert.equal(store.listByState('dead').length, 2);
+});
+
+test('deliveryPumpDrainsDueRowsAndUnrefsTimer', async (t) => {
+  const { backend, space } = await setup(t);
+  seedPeer(backend, space, 'peer1', { sessionID: 'ses-pump-peer' });
+  const store = backend.deliveries(space);
+  store.enqueue({
+    seq: 300,
+    memberId: 'peer1',
+    deliveryKey: 'msg:300',
+    payload: { seq: 300, channel: 'main', from: 'coordinator', text: '@peer1 pump' },
+    now: 1,
+  });
+  const woken = [];
+  const pump = createDeliveryPump({
+    backend,
+    peerRuntime: { async wakeMember(target) { woken.push(target); } },
+    recoverWakeFailure: async () => ({ retryTarget: null }),
+    clock: () => 100000,
+    circuitBreaker: createCircuitBreaker({ threshold: 3 }),
+  });
+  const summary = await pump.drainSpace(space);
+  assert.equal(summary.delivered, 1);
+  assert.equal(woken.length, 1);
+  assert.equal(woken[0].name, 'peer1');
+  assert.equal(store.listByState('delivered').length, 1);
+
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+  let captured = null;
+  globalThis.setInterval = (fn, ms) => {
+    captured = {
+      fn,
+      ms,
+      unrefed: false,
+      cleared: false,
+      unref() { this.unrefed = true; },
+    };
+    return captured;
+  };
+  globalThis.clearInterval = (timer) => {
+    if (timer && typeof timer === 'object' && 'cleared' in timer) {
+      timer.cleared = true;
+      return;
+    }
+    originalClearInterval(timer);
+  };
+  try {
+    const timed = createDeliveryPump({
+      backend,
+      peerRuntime: { async wakeMember() {} },
+      recoverWakeFailure: async () => ({ retryTarget: null }),
+      intervalMs: 1234,
+    });
+    timed.start();
+    assert.equal(captured.ms, 1234);
+    assert.equal(captured.unrefed, true);
+    assert.equal(timed.running, true);
+    timed.stop();
+    assert.equal(captured.cleared, true);
+    assert.equal(timed.running, false);
+  } finally {
+    globalThis.setInterval = originalSetInterval;
+    globalThis.clearInterval = originalClearInterval;
+  }
+});
+
+test('reconcileBootResetsDeliveriesReleasesTasksAndDrainsCleanup', async (t) => {
+  const { backend, wakeEngine, space } = await setup(t);
+  seedPeer(backend, space, 'stopped-peer', { sessionID: 'ses-stopped' });
+  seedPeer(backend, space, 'gone-peer', {
+    sessionID: 'ses-gone',
+    killed: true,
+    state: MEMBER_STATE.KILLED,
+  });
+  seedPeer(backend, space, 'fail-peer', {
+    sessionID: 'ses-fail',
+    killed: true,
+    state: MEMBER_STATE.KILLED,
+  });
+  backend.roster(space).update('gone-peer', {
+    cleanupState: 'pending',
+    workspace: 'share',
+    workspacePath: '/tmp/ws/gone',
+  });
+  backend.roster(space).update('fail-peer', {
+    cleanupState: 'failed',
+    cleanupError: 'old failure',
+    workspace: 'share',
+    workspacePath: '/tmp/ws/fail',
+  });
+
+  const taskStore = backend.tasks(space);
+  const task = taskStore.create({ title: 'owned work', createdBy: 'coordinator' });
+  const claimed = taskStore.claim(task.id, { member: 'stopped-peer' });
+  assert.equal(claimed.status, 'in_progress');
+
+  const store = backend.deliveries(space);
+  store.enqueue({
+    seq: 1,
+    memberId: 'stopped-peer',
+    deliveryKey: 'msg:999',
+    payload: { seq: 999 },
+    now: 1,
+  });
+  const locked = store.claimOne('msg:999', { now: 1, lockOwner: 'crashed-process' });
+  assert.ok(locked);
+  assert.equal(store.listByState('in_flight').length, 1);
+
+  const cleaned = [];
+  const workspaceManager = {
+    async cleanup(input) {
+      cleaned.push(input);
+      if (input.name === 'fail-peer') throw new Error('cleanup boom');
+      return { removed: true };
+    },
+  };
+  const lifecycle = createBoardLifecycle({
+    backend,
+    wakeEngine,
+    now: () => 5000,
+    root: '/tmp/root',
+    enqueue: async (_key, fn) => fn(),
+    workspaceManager,
+  });
+  const result = await lifecycle.reconcileBoot();
+  assert.ok(result.repaired >= 1);
+  assert.equal(result.resetDeliveries, 1);
+  assert.equal(result.releasedTasks, 1);
+  assert.equal(result.cleanedWorkspaces, 1);
+
+  const stopped = backend.roster(space).get('stopped-peer');
+  assert.equal(stopped.state, MEMBER_STATE.STOPPED);
+  assert.equal(backend.tasks(space).get(task.id).status, 'ready');
+  assert.equal(backend.tasks(space).get(task.id).owner, null);
+  assert.equal(store.listByState('in_flight').length, 0);
+  assert.equal(store.listByState('pending').length, 1);
+  assert.equal(backend.roster(space).get('gone-peer').cleanupState, 'done');
+  const failed = backend.roster(space).get('fail-peer');
+  assert.equal(failed.cleanupState, 'failed');
+  assert.match(failed.cleanupError, /cleanup boom/);
+  assert.equal(cleaned.length, 2);
 });

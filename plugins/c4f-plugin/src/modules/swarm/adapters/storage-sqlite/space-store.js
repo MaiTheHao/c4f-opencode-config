@@ -7,7 +7,7 @@ import {
   validateTitle,
 } from '../../contract/board-schemas.js';
 
-const SPACE_COLS = 'id, state, description, title, created_at, closed_at, next_seq';
+const SPACE_COLS = 'id, state, description, title, created_at, closed_at, next_seq, next_task_number';
 
 function spaceRow(row) {
   if (!row) return null;
@@ -19,31 +19,8 @@ function spaceRow(row) {
     createdAt: Number(row.created_at),
     closedAt: row.closed_at === null || row.closed_at === undefined ? null : Number(row.closed_at),
     nextSeq: Number(row.next_seq),
+    nextTaskNumber: Number(row.next_task_number ?? 1),
   };
-}
-
-function pruneOldestTo(ctx, keepAtMost) {
-  const totalRow = ctx.stmt('SELECT COUNT(*) AS n FROM spaces').get();
-  let total = Number(totalRow.n) || 0;
-  if (total <= keepAtMost) return [];
-  const rows = ctx
-    .stmt(
-      `SELECT id FROM spaces
-        ORDER BY created_at ASC, id ASC`,
-    )
-    .all();
-  const pruned = [];
-  const deleteSpace = ctx.stmt('DELETE FROM spaces WHERE id = ?');
-  let idx = 0;
-  while (total > keepAtMost && idx < rows.length) {
-    const id = rows[idx].id;
-    deleteSpace.run(id);
-    ctx.spaceStats.delete(id);
-    pruned.push(id);
-    total -= 1;
-    idx += 1;
-  }
-  return pruned;
 }
 
 function pruneClosedTo(ctx, keepAtMost) {
@@ -52,9 +29,10 @@ function pruneClosedTo(ctx, keepAtMost) {
   if (total <= keepAtMost) return [];
   const closedRows = ctx
     .stmt(
-      `SELECT id FROM spaces
-        WHERE state = 'closed'
-        ORDER BY COALESCE(closed_at, 0) ASC, created_at ASC, id ASC`,
+      `SELECT s.id FROM spaces s
+        WHERE s.state = 'closed'
+          AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.space = s.id)
+        ORDER BY COALESCE(s.closed_at, 0) ASC, s.created_at ASC, s.id ASC`,
     )
     .all();
   const pruned = [];
@@ -63,7 +41,6 @@ function pruneClosedTo(ctx, keepAtMost) {
   while (total > keepAtMost && idx < closedRows.length) {
     const id = closedRows[idx].id;
     deleteSpace.run(id);
-    ctx.spaceStats.delete(id);
     pruned.push(id);
     total -= 1;
     idx += 1;
@@ -92,15 +69,48 @@ export class SqliteSpaceStore {
       }
 
       const maxSpaces = ctx.limits.maxSpaces ?? LIMITS.maxSpaces;
-      const pruned = pruneOldestTo(ctx, Math.max(0, maxSpaces - 1));
+      // Only closed spaces may be pruned; open spaces are never deleted.
+      const pruned = pruneClosedTo(ctx, Math.max(0, maxSpaces - 1));
+
+      const totalRow = ctx.stmt('SELECT COUNT(*) AS n FROM spaces').get();
+      const total = Number(totalRow.n) || 0;
+      if (total >= maxSpaces) {
+        const openRows = ctx
+          .stmt(
+            `SELECT s.id AS id, s.title AS title,
+                    (SELECT COUNT(*) FROM agents a
+                      WHERE a.space = s.id
+                        AND a.added_by IS NOT NULL
+                        AND a.killed = 0
+                        AND a.state != 'killed') AS live_peers
+               FROM spaces s
+              WHERE s.state = 'open'
+              ORDER BY s.created_at ASC, s.id ASC`,
+          )
+          .all();
+        const openList = openRows.map((row) => ({
+          id: row.id,
+          title: row.title ?? null,
+          livePeers: Number(row.live_peers) || 0,
+        }));
+        const ids = openList.map((item) => item.id).join(', ');
+        throw new StoreError('SPACE_LIMIT', {
+          maxSpaces,
+          openSpaces: openList.length,
+          spaces: openList,
+          message: ids.length > 0
+            ? `All swarm space slots are open (${ids}); close an inactive space with /swarm-close before creating a new one`
+            : 'All swarm space slots are open; close an inactive space with /swarm-close before creating a new one',
+        });
+      }
 
       const createdAt = attrs.createdAt !== undefined ? attrs.createdAt : ctx.clock();
       const description = attrs.description ?? '';
       const title = attrs.title ?? null;
       ctx
         .stmt(
-          `INSERT INTO spaces(id, state, description, title, created_at, closed_at, next_seq)
-           VALUES (?, 'open', ?, ?, ?, NULL, 1)`,
+          `INSERT INTO spaces(id, state, description, title, created_at, closed_at, next_seq, next_task_number)
+           VALUES (?, 'open', ?, ?, ?, NULL, 1, 1)`,
         )
         .run(space, description, title, createdAt);
       const created = ctx
@@ -183,7 +193,6 @@ export class SqliteSpaceStore {
       const row = ctx.stmt('SELECT id FROM spaces WHERE id = ?').get(space);
       if (!row) throw new StoreError('UNKNOWN_SPACE', { space });
       ctx.stmt('DELETE FROM spaces WHERE id = ?').run(space);
-      ctx.spaceStats.delete(space);
     });
   }
 
@@ -207,6 +216,21 @@ export class SqliteSpaceStore {
       const seq = Number(row.next_seq);
       ctx.stmt('UPDATE spaces SET next_seq = ? WHERE id = ?').run(seq + 1, space);
       return seq;
+    });
+  }
+
+  allocateTaskNumber(space) {
+    validateSpaceId(space);
+    const ctx = this.ctx;
+    return ctx.transaction(() => {
+      const row = ctx
+        .stmt('SELECT state, next_task_number FROM spaces WHERE id = ?')
+        .get(space);
+      if (!row) throw new StoreError('UNKNOWN_SPACE', { space });
+      if (row.state !== SPACE_STATE.OPEN) throw new StoreError('SPACE_CLOSED', { space });
+      const number = Number(row.next_task_number ?? 1);
+      ctx.stmt('UPDATE spaces SET next_task_number = ? WHERE id = ?').run(number + 1, space);
+      return number;
     });
   }
 }

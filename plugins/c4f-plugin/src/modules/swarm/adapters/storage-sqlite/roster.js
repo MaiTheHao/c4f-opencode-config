@@ -1,9 +1,9 @@
 import { StoreError } from '../../contract/domain-errors.js';
-import { MEMBER_STATE } from '../../contract/constants.js';
+import { CLEANUP_STATE, MEMBER_STATE } from '../../contract/constants.js';
 
 const MEMBER_COLS = `space, id, description, session_id, model, wake_mode, state,
   wait_since, last_read_seq, last_nudged_seq, killed, added_by, workspace,
-  workspace_path, updated_at`;
+  workspace_path, cleanup_state, cleanup_error, updated_at`;
 
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 
@@ -36,6 +36,8 @@ export function rowToMember(row) {
     addedBy: row.added_by ?? null,
     workspace: row.workspace,
     workspacePath: row.workspace_path ?? null,
+    cleanupState: row.cleanup_state ?? CLEANUP_STATE.NONE,
+    cleanupError: row.cleanup_error ?? null,
     updatedAt: Number(row.updated_at) || 0,
   };
 }
@@ -57,6 +59,8 @@ function coerceMember(space, name, fields) {
     addedBy: fields.addedBy ?? null,
     workspace: fields.workspace ?? 'inherit',
     workspacePath: fields.workspacePath ?? null,
+    cleanupState: fields.cleanupState ?? CLEANUP_STATE.NONE,
+    cleanupError: fields.cleanupError ?? null,
     updatedAt: toNumber(fields.updatedAt, 0),
   };
 }
@@ -134,6 +138,8 @@ export class SqliteRosterStore {
         addedBy: null,
         workspace: 'inherit',
         workspacePath: null,
+        cleanupState: CLEANUP_STATE.NONE,
+        cleanupError: null,
       };
       const merged = { ...base };
       for (const key of Object.keys(base)) {
@@ -151,8 +157,9 @@ export class SqliteRosterStore {
         .stmt(
           `INSERT INTO agents(space, id, description, session_id, model, wake_mode,
                               state, wait_since, last_read_seq, last_nudged_seq, killed,
-                              added_by, workspace, workspace_path, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              added_by, workspace, workspace_path, cleanup_state,
+                              cleanup_error, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(space, id) DO UPDATE SET
              description = excluded.description,
              session_id = excluded.session_id,
@@ -166,6 +173,8 @@ export class SqliteRosterStore {
              added_by = excluded.added_by,
              workspace = excluded.workspace,
              workspace_path = excluded.workspace_path,
+             cleanup_state = excluded.cleanup_state,
+             cleanup_error = excluded.cleanup_error,
              updated_at = excluded.updated_at`,
         )
         .run(
@@ -183,6 +192,8 @@ export class SqliteRosterStore {
           record.addedBy,
           record.workspace,
           record.workspacePath,
+          record.cleanupState,
+          record.cleanupError,
           record.updatedAt,
         );
 
@@ -207,7 +218,7 @@ export class SqliteRosterStore {
       const fields = [
         'sessionID', 'model', 'wakeMode', 'state', 'waitSince',
         'lastReadSeq', 'lastNudgedSeq', 'killed', 'addedBy', 'workspace',
-        'workspacePath',
+        'workspacePath', 'cleanupState', 'cleanupError',
       ];
       for (const key of fields) {
         if (patch[key] !== undefined) merged[key] = patch[key];
@@ -225,7 +236,8 @@ export class SqliteRosterStore {
           `UPDATE agents SET
              description = ?, session_id = ?, model = ?, wake_mode = ?,
              state = ?, wait_since = ?, last_read_seq = ?, last_nudged_seq = ?,
-             killed = ?, added_by = ?, workspace = ?, workspace_path = ?, updated_at = ?
+             killed = ?, added_by = ?, workspace = ?, workspace_path = ?,
+             cleanup_state = ?, cleanup_error = ?, updated_at = ?
            WHERE space = ? AND id = ?`,
         )
         .run(
@@ -241,6 +253,8 @@ export class SqliteRosterStore {
           record.addedBy,
           record.workspace,
           record.workspacePath,
+          record.cleanupState,
+          record.cleanupError,
           record.updatedAt,
           space,
           name,
@@ -283,6 +297,21 @@ export class SqliteRosterStore {
         )
         .get(this.space, MEMBER_STATE.KILLED);
       return Number(row.n) || 0;
+    });
+  }
+
+  listCleanupPending() {
+    const ctx = this.ctx;
+    return ctx.guard(() => {
+      const rows = ctx
+        .stmt(
+          `SELECT ${MEMBER_COLS} FROM agents
+            WHERE space = ? AND killed = 1
+              AND cleanup_state IN ('pending', 'failed')
+            ORDER BY rowid ASC`,
+        )
+        .all(this.space);
+      return rows.map(rowToMember);
     });
   }
 }

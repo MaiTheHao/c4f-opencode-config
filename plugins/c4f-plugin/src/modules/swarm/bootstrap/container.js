@@ -3,6 +3,7 @@ import { LIMITS } from '../contract/board-schemas.js';
 import { BusError } from '../contract/domain-errors.js';
 import { createRateLimiter } from '../core/rate-limiter.js';
 import { createWakeEngine } from '../core/wake-engine.js';
+import { createDeliveryPump } from '../core/wake-dispatch.js';
 import { createBoardService } from '../core/board-service.js';
 import { createSqliteBoardBackend } from '../adapters/storage-sqlite/backend.js';
 import { createWorkspaceManager } from '../adapters/workspace-git/workspace.js';
@@ -117,10 +118,19 @@ export function createSwarmContainer(opts = {}) {
     sessionHooks,
   });
 
+  const deliveryPump = createDeliveryPump({
+    backend,
+    peerRuntime: runtime,
+    recoverWakeFailure: boardService.recoverWakeFailure,
+    clock,
+    diagnostics,
+  });
+
   return {
     backend,
     wakeEngine,
     boardService,
+    deliveryPump,
     workspaceManager,
     runtime,
     rateLimiter,

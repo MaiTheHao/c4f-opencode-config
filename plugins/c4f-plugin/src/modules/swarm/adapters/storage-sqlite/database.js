@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS spaces (
   title TEXT,
   created_at INTEGER NOT NULL,
   closed_at INTEGER,
-  next_seq INTEGER NOT NULL
+  next_seq INTEGER NOT NULL,
+  next_task_number INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS agents (
   space TEXT NOT NULL,
@@ -37,6 +38,8 @@ CREATE TABLE IF NOT EXISTS agents (
   added_by TEXT,
   workspace TEXT NOT NULL DEFAULT 'inherit',
   workspace_path TEXT,
+  cleanup_state TEXT NOT NULL DEFAULT 'none',
+  cleanup_error TEXT,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY(space, id),
   FOREIGN KEY(space) REFERENCES spaces(id) ON DELETE CASCADE
@@ -63,6 +66,15 @@ CREATE TABLE IF NOT EXISTS channel_subscriptions (
   PRIMARY KEY(space, channel, member_id),
   FOREIGN KEY(space) REFERENCES spaces(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS channel_reads (
+  space TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  last_read_seq INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(space, member_id, channel),
+  FOREIGN KEY(space) REFERENCES spaces(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS messages (
   space TEXT NOT NULL,
   seq INTEGER NOT NULL,
@@ -78,7 +90,118 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_channel_seq
   ON messages(space, channel, seq);
+CREATE TABLE IF NOT EXISTS wake_deliveries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  space TEXT NOT NULL,
+  seq INTEGER,
+  delivery_key TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'wake',
+  state TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL DEFAULT 0,
+  locked_at INTEGER,
+  locked_by TEXT,
+  last_error TEXT,
+  payload_json TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  delivered_at INTEGER,
+  UNIQUE(space, delivery_key, member_id),
+  FOREIGN KEY(space) REFERENCES spaces(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_wake_deliveries_state
+  ON wake_deliveries(space, state, next_attempt_at);
+CREATE TABLE IF NOT EXISTS tasks (
+  space TEXT NOT NULL,
+  id TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'ready',
+  priority TEXT NOT NULL DEFAULT 'normal',
+  labels_json TEXT NOT NULL DEFAULT '[]',
+  acceptance_criteria TEXT NOT NULL DEFAULT '',
+  depends_on_json TEXT NOT NULL DEFAULT '[]',
+  owner TEXT,
+  created_by TEXT,
+  accepted_by TEXT,
+  accepted_at INTEGER,
+  claimed_at INTEGER,
+  completed_at INTEGER,
+  branch TEXT,
+  commit_sha TEXT,
+  result_json TEXT,
+  version INTEGER NOT NULL DEFAULT 1,
+  source TEXT NOT NULL DEFAULT 'local',
+  external_ref TEXT,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  blocked_reason TEXT,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(space, id),
+  UNIQUE(space, number),
+  FOREIGN KEY(space) REFERENCES spaces(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_status
+  ON tasks(space, status, number);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_external
+  ON tasks(space, source, external_ref)
+  WHERE external_ref IS NOT NULL;
+CREATE TABLE IF NOT EXISTS task_deps (
+  space TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  depends_on_id TEXT NOT NULL,
+  PRIMARY KEY(space, task_id, depends_on_id),
+  FOREIGN KEY(space, task_id) REFERENCES tasks(space, id) ON DELETE CASCADE,
+  FOREIGN KEY(space, depends_on_id) REFERENCES tasks(space, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_task_deps_reverse
+  ON task_deps(space, depends_on_id, task_id);
+CREATE TABLE IF NOT EXISTS task_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  space TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  actor TEXT,
+  actor_type TEXT NOT NULL DEFAULT 'peer',
+  payload_json TEXT,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY(space) REFERENCES spaces(id) ON DELETE CASCADE,
+  FOREIGN KEY(space, task_id) REFERENCES tasks(space, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_task_events_task
+  ON task_events(space, task_id, id);
 `;
+
+const REQUIRED_TABLES = [
+  'spaces',
+  'agents',
+  'channels',
+  'channel_subscriptions',
+  'messages',
+  'channel_reads',
+  'wake_deliveries',
+  'tasks',
+  'task_deps',
+  'task_events',
+];
+
+const DROP_TABLES = [
+  'task_events',
+  'task_deps',
+  'tasks',
+  'wake_deliveries',
+  'channel_reads',
+  'messages',
+  'agents',
+  'channel_subscriptions',
+  'channels',
+  'spaces',
+  'meta',
+];
 
 const SYNCHRONOUS_MODES = new Set(['OFF', 'NORMAL', 'FULL', 'EXTRA']);
 const SYNCHRONOUS_BY_NUMBER = ['OFF', 'NORMAL', 'FULL', 'EXTRA'];
@@ -95,10 +218,37 @@ function synchronousMode(limits) {
   return 'NORMAL';
 }
 
+/**
+ * Extract informative persistence error details, preserving node:sqlite
+ * `errcode`/`errstr` so BUSY/LOCKED retries keep working.
+ */
+export function persistErrorDetails(err) {
+  const errcode = err?.errcode ?? null;
+  const errstr = err?.errstr ?? null;
+  const message = err?.message ? String(err.message) : null;
+  let cause;
+  if (err?.code === 'ERR_SQLITE_ERROR') {
+    if (errstr && message && errstr !== message) cause = `${errstr}: ${message}`;
+    else cause = errstr || message || 'ERR_SQLITE_ERROR';
+  } else {
+    const parts = [];
+    const add = (value) => {
+      if (value === null || value === undefined) return;
+      const text = String(value);
+      if (text.length > 0 && !parts.includes(text)) parts.push(text);
+    };
+    add(err?.code);
+    add(errstr);
+    add(message);
+    cause = parts.join(': ') || String(err);
+  }
+  return { errcode, errstr, message, cause };
+}
+
 function failPersist(err, details = {}) {
   return new StoreError('PERSIST_FAILED', {
     ...details,
-    cause: err?.code ?? String(err?.message ?? err),
+    ...persistErrorDetails(err),
   });
 }
 
@@ -108,10 +258,6 @@ function tableNames(db) {
     .all()
     .map((row) => row.name)
     .filter((name) => !name.startsWith('sqlite_'));
-}
-
-function tableColumns(db, table) {
-  return db.prepare(`PRAGMA table_info(${table})`).all().map((row) => row.name);
 }
 
 function readMeta(db) {
@@ -126,7 +272,7 @@ function readMeta(db) {
 function createFreshSchema(db) {
   db.exec('BEGIN IMMEDIATE');
   try {
-    for (const table of ['messages', 'agents', 'channel_subscriptions', 'channels', 'spaces', 'meta']) {
+    for (const table of DROP_TABLES) {
       db.exec(`DROP TABLE IF EXISTS ${table}`);
     }
     db.exec(SCHEMA_DDL);
@@ -143,7 +289,30 @@ function createFreshSchema(db) {
   }
 }
 
-function ensureSchema(db) {
+function backupBeforeReset(db, { file, schemaValue, diagnostics } = {}) {
+  if (typeof file !== 'string' || file.length === 0 || file === ':memory:') return;
+  const suffix = schemaValue === null || schemaValue === undefined || schemaValue === ''
+    ? 'old'
+    : schemaValue;
+  const bakFile = `${file}.v${suffix}.bak`;
+  if (existsSync(bakFile)) return;
+  try {
+    db.exec(`VACUUM INTO '${bakFile.replace(/'/g, "''")}'`);
+  } catch (err) {
+    try {
+      diagnostics?.record?.({
+        module: 'swarm',
+        phase: 'database',
+        code: 'db-backup-failed',
+        message: `failed to back up board database to ${bakFile}: ${err?.message ?? String(err)}`,
+      });
+    } catch {
+      // Diagnostics must never break database opening.
+    }
+  }
+}
+
+function ensureSchema(db, { file, diagnostics } = {}) {
   const tables = tableNames(db);
   if (tables.length === 0) {
     createFreshSchema(db);
@@ -152,11 +321,29 @@ function ensureSchema(db) {
 
   const schemaRow = readMeta(db).find((row) => row.key === 'schema');
   const schemaValue = schemaRow === undefined ? null : String(schemaRow.value);
-  const agentCols = tableColumns(db, 'agents');
-  const hasRole = agentCols.includes('role');
-  if (schemaValue === String(BOARD_SCHEMA) && !hasRole) return;
+  const schemaNumber = schemaValue === null ? 0 : Number(schemaValue);
+  if (Number.isFinite(schemaNumber)) {
+    if (schemaNumber > BOARD_SCHEMA) {
+      throw new StoreError('LEGACY_STATE', {
+        message: 'database schema is newer than supported version',
+        schema: schemaNumber,
+        supported: BOARD_SCHEMA,
+      });
+    }
+    if (schemaNumber === BOARD_SCHEMA) {
+      const present = new Set(tables);
+      const missing = REQUIRED_TABLES.filter((name) => !present.has(name));
+      if (missing.length === 0) return;
+      // A partially created v4 database (e.g. crash mid-reset) is rebuilt.
+      backupBeforeReset(db, { file, schemaValue, diagnostics });
+      createFreshSchema(db);
+      return;
+    }
+  }
 
-  // Pre-production board data is not migrated; outdated schemas are reset hard.
+  // Pre-production board data is not migrated; outdated schemas are reset hard
+  // to the current schema version (v4 redesign is explicitly approved).
+  backupBeforeReset(db, { file, schemaValue, diagnostics });
   createFreshSchema(db);
 }
 
@@ -230,7 +417,7 @@ export function openBoardDatabase({ root, limits = {}, diagnostics } = {}) {
     db.exec(`PRAGMA synchronous = ${synchronousMode(limits)}`);
     db.exec('PRAGMA foreign_keys = ON');
     db.exec('PRAGMA temp_store = MEMORY');
-    ensureSchema(db);
+    ensureSchema(db, { file, diagnostics });
   } catch (err) {
     try {
       db.close();

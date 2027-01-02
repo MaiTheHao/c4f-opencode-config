@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as prompts from '../../src/modules/swarm/adapters/opencode-plugin/prompts.js';
-import { registerEventRecovery } from '../../src/modules/swarm/adapters/opencode-plugin/hooks.js';
+import {
+  registerEventRecovery,
+  registerHooks,
+} from '../../src/modules/swarm/adapters/opencode-plugin/hooks.js';
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -259,4 +262,146 @@ test('eventRecoveryIgnoresNonMemberSessionsWithoutDbWork', async (t) => {
   ]);
   assert.deepEqual(markCalls, [{ sessionID: 'ses-active', reason: 'boom' }]);
   await cleanup();
+});
+
+function hookCaptureCtx() {
+  const hooks = {};
+  const ctx = {
+    session: {
+      hook: async (name, callback) => {
+        hooks[name] = callback;
+        return { dispose: async () => {} };
+      },
+    },
+  };
+  return { ctx, hooks };
+}
+
+test('idleHookDoesNotRetryAlreadyDeadDeliveryRow', async () => {
+  const { ctx, hooks } = hookCaptureCtx();
+  const row = {
+    deliveryKey: 'msg:1',
+    memberId: 'builder',
+    state: 'dead',
+    attempts: 3,
+  };
+  const store = {
+    enqueue() { return { ...row }; },
+    claimOne() { return row.state === 'pending' ? { ...row, state: 'in_flight' } : null; },
+    markDelivered() { row.state = 'delivered'; return { ...row }; },
+    recordAttemptFailure() { row.attempts += 1; return { ...row }; },
+  };
+  const records = [];
+  let wakeCalls = 0;
+  const registration = registerHooks(ctx, {
+    boardService: {
+      resolveSession: () => ({
+        space: 'sw-1',
+        member: { name: 'builder', addedBy: 'coordinator', state: 'working' },
+      }),
+      isSpaceOpen: () => true,
+      recoverWakeFailure: async () => ({ restored: true, retryTarget: null }),
+      deliveries: () => store,
+    },
+    wakeEngine: {
+      unreadHead: () => null,
+      parkOnStop: () => ({
+        parked: false,
+        target: {
+          name: 'builder',
+          seq: 1,
+          channel: 'main',
+          from: 'coordinator',
+          text: '@builder hi',
+        },
+        fallback: { state: 'waiting', wakeMode: 'mentions' },
+      }),
+    },
+    runtime: {
+      wakeMember: async () => { wakeCalls += 1; },
+      peekPrimaryAgents: () => [],
+    },
+    prompts,
+    diagnostics: { record: (entry) => records.push(entry) },
+  });
+  await registration.ready;
+  for (let i = 0; i < 3; i += 1) {
+    await hooks['experimental.idle']({ sessionID: 'ses-builder' });
+  }
+  assert.equal(wakeCalls, 0);
+  assert.equal(row.state, 'dead');
+  const failures = records.filter((entry) => entry.code === 'wake-delivery-failed');
+  assert.equal(failures.length, 3);
+  assert.ok(failures.every((entry) => typeof entry.message === 'string' && entry.message.length > 0));
+  await registration.dispose();
+});
+
+test('idleHookRecordsWakeDeliveryFailureAndStopsRetryingDeadRow', async () => {
+  const { ctx, hooks } = hookCaptureCtx();
+  const row = {
+    deliveryKey: 'msg:2',
+    memberId: 'builder',
+    state: 'pending',
+    attempts: 0,
+  };
+  const store = {
+    enqueue() { return { ...row }; },
+    claimOne() {
+      if (row.state !== 'pending') return null;
+      row.state = 'in_flight';
+      return { ...row };
+    },
+    markDelivered() { row.state = 'delivered'; return { ...row }; },
+    recordAttemptFailure(_key, options = {}) {
+      row.attempts += 1;
+      row.state = options.dead ? 'dead' : 'pending';
+      return { ...row };
+    },
+  };
+  const records = [];
+  let wakeCalls = 0;
+  const registration = registerHooks(ctx, {
+    boardService: {
+      resolveSession: () => ({
+        space: 'sw-1',
+        member: { name: 'builder', addedBy: 'coordinator', state: 'working' },
+      }),
+      isSpaceOpen: () => true,
+      recoverWakeFailure: async () => ({ restored: true, retryTarget: null }),
+      deliveries: () => store,
+    },
+    wakeEngine: {
+      unreadHead: () => null,
+      parkOnStop: () => ({
+        parked: false,
+        target: {
+          name: 'builder',
+          seq: 2,
+          channel: 'main',
+          from: 'coordinator',
+          text: '@builder retry',
+        },
+        fallback: { state: 'waiting', wakeMode: 'mentions' },
+      }),
+    },
+    runtime: {
+      wakeMember: async () => {
+        wakeCalls += 1;
+        throw new Error('channel transport boom');
+      },
+      peekPrimaryAgents: () => [],
+    },
+    prompts,
+    diagnostics: { record: (entry) => records.push(entry) },
+  });
+  await registration.ready;
+  for (let i = 0; i < 5; i += 1) {
+    await hooks['experimental.idle']({ sessionID: 'ses-builder' });
+  }
+  assert.equal(row.state, 'dead');
+  assert.equal(row.attempts, 3);
+  assert.equal(wakeCalls, 3);
+  const failures = records.filter((entry) => entry.code === 'wake-delivery-failed');
+  assert.ok(failures.some((entry) => /channel transport boom/.test(entry.message)));
+  await registration.dispose();
 });

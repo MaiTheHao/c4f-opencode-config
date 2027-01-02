@@ -91,13 +91,24 @@ export function createWakeEngine({ backend, clock } = {}) {
       markNegative(sessionID);
       return null;
     }
+    const channelStore = backend.channels(resolved.space);
     const subscriptions = normalizeSubscriptions(
-      backend.channels(resolved.space).listForMember(resolved.member.name),
+      channelStore.listForMember(resolved.member.name),
     );
+    let channelReads = {};
+    if (typeof channelStore.getReads === 'function') {
+      try {
+        const reads = channelStore.getReads(resolved.member.name);
+        if (reads && typeof reads === 'object') channelReads = { ...reads };
+      } catch {
+        channelReads = {};
+      }
+    }
     const entry = {
       space: resolved.space,
       member: { ...resolved.member },
       subscriptions,
+      channelReads,
     };
     negative.delete(sessionID);
     sessions.set(sessionID, entry);
@@ -109,6 +120,7 @@ export function createWakeEngine({ backend, clock } = {}) {
       space: entry.space,
       member: { ...entry.member },
       subscriptions: entry.subscriptions.map((sub) => ({ ...sub })),
+      channelReads: { ...(entry.channelReads ?? {}) },
     };
   }
 
@@ -193,7 +205,7 @@ export function createWakeEngine({ backend, clock } = {}) {
     }
   }
 
-  function noteRead(space, name, seq) {
+  function noteRead(space, name, seq, channel = null) {
     const value = Number(seq);
     if (!Number.isFinite(value)) return;
     const cached = findCachedBySpaceName(space, name);
@@ -201,6 +213,11 @@ export function createWakeEngine({ backend, clock } = {}) {
     const current = Number(cached.entry.member.lastReadSeq) || 0;
     if (value > current) {
       cached.entry.member = { ...cached.entry.member, lastReadSeq: value };
+    }
+    if (channel) {
+      const reads = cached.entry.channelReads ?? (cached.entry.channelReads = {});
+      const existing = Number(reads[channel]) || 0;
+      if (value > existing) reads[channel] = value;
     }
   }
 
@@ -247,7 +264,11 @@ export function createWakeEngine({ backend, clock } = {}) {
     }
 
     const member = entry.member;
-    const seenSeq = Math.max(
+    const reads = entry.channelReads && typeof entry.channelReads === 'object'
+      ? entry.channelReads
+      : {};
+    const hasChannelReads = Object.keys(reads).length > 0;
+    const legacySeen = Math.max(
       Number(member.lastReadSeq) || 0,
       Number(member.lastNudgedSeq) || 0,
     );
@@ -261,15 +282,28 @@ export function createWakeEngine({ backend, clock } = {}) {
       }
       throw err;
     }
-    let visibleHead = 0;
+    const candidates = [];
     for (const sub of entry.subscriptions) {
       const head = heads.get(sub.channel) ?? 0;
-      if (head > sub.subscribedAtSeq && head > visibleHead) visibleHead = head;
+      if (!(head > sub.subscribedAtSeq)) continue;
+      const seenSeq = hasChannelReads
+        ? Math.max(Number(sub.subscribedAtSeq) || 0, Number(reads[sub.channel]) || 0)
+        : legacySeen;
+      if (head > seenSeq) {
+        candidates.push({ channel: sub.channel, headSeq: head, seenSeq });
+      }
     }
-    if (visibleHead > seenSeq) {
-      return { space: entry.space, name: member.name, headSeq: visibleHead, seenSeq };
-    }
-    return null;
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => b.headSeq - a.headSeq);
+    const chosen = candidates[0];
+    return {
+      space: entry.space,
+      name: member.name,
+      headSeq: chosen.headSeq,
+      seenSeq: chosen.seenSeq,
+      channel: chosen.channel,
+      unreadChannels: candidates.map((candidate) => ({ ...candidate })),
+    };
   }
 
   function onPost(space, message, opts = {}) {
@@ -473,10 +507,10 @@ export function createWakeEngine({ backend, clock } = {}) {
     return result;
   }
 
-  function readVisibleCandidates(space, subscriptions, since, limit) {
+  function readVisibleCandidates(space, subscriptions, since, limit, channelMinSeqOverride) {
     if (subscriptions.length === 0) return [];
     const channels = subscriptions.map((sub) => sub.channel);
-    const channelMinSeq = channelMinSeqFor(subscriptions);
+    const channelMinSeq = channelMinSeqOverride ?? channelMinSeqFor(subscriptions);
     return backend.log(space).readFiltered({
       since,
       channels,
@@ -502,9 +536,20 @@ export function createWakeEngine({ backend, clock } = {}) {
     };
   }
 
+  function readChannelReads(channelStore, name) {
+    if (!channelStore || typeof channelStore.getReads !== 'function') return {};
+    try {
+      const reads = channelStore.getReads(name);
+      return reads && typeof reads === 'object' ? reads : {};
+    } catch {
+      return {};
+    }
+  }
+
   function park(space, name, opts = {}) {
     let updatedMember = null;
     let nextReadSeq = null;
+    const readAdvances = [];
     const result = backend.transaction(() => {
       const spaceRecord = backend.spaces.get(space);
       if (spaceRecord.state !== SPACE_STATE.OPEN) throw new BusError('SPACE_CLOSED', { space });
@@ -524,6 +569,32 @@ export function createWakeEngine({ backend, clock } = {}) {
       const rawSince = Number(opts?.since);
       const since = Number.isFinite(rawSince) ? rawSince : 0;
       const effectiveSince = Math.min(Math.max(0, since), headSeq);
+      const channelReads = readChannelReads(channelStore, name);
+      const channelReadEntries = Object.entries(channelReads);
+      const hasChannelReads = channelReadEntries.length > 0;
+
+      // Per-channel minimum cursor: a scalar `since` from reading one channel
+      // must never hide unread messages in another subscribed channel.
+      const channelMinSeq = {};
+      for (const sub of subscriptions) {
+        const ch = sub.channel;
+        const readSeq = hasChannelReads ? (Number(channelReads[ch]) || 0) : 0;
+        const subMin = Number(sub.subscribedAtSeq) || 0;
+        let base = effectiveSince;
+        if (hasChannelReads) {
+          const otherReadPastSince = channelReadEntries.some(([otherCh, value]) => (
+            otherCh !== ch && (Number(value) || 0) >= effectiveSince
+          ));
+          if (otherReadPastSince && readSeq < effectiveSince) {
+            base = readSeq;
+          }
+        }
+        channelMinSeq[ch] = Math.max(subMin, base, readSeq);
+      }
+      const scanStart = subscriptions.length > 0
+        ? Math.min(...Object.values(channelMinSeq))
+        : effectiveSince;
+
       const mentionsOnly = opts?.mentionsOnly !== false;
       const limit = opts?.limit === undefined
         ? LIMITS.defaultReadLimit
@@ -539,11 +610,23 @@ export function createWakeEngine({ backend, clock } = {}) {
       const nowTs = now();
 
       const matching = [];
-      let cursor = effectiveSince;
+      let cursor = scanStart;
       for (;;) {
-        const page = readVisibleCandidates(space, subscriptions, cursor, pageSize);
+        const page = readVisibleCandidates(
+          space,
+          subscriptions,
+          cursor,
+          pageSize,
+          channelMinSeq,
+        );
         if (!Array.isArray(page) || page.length === 0) break;
         for (const candidate of page) {
+          const candidateSeq = Number(candidate?.seq);
+          const candidateChannel = candidate?.channel ?? 'main';
+          if (Number.isFinite(candidateSeq)
+            && candidateSeq <= (channelMinSeq[candidateChannel] ?? 0)) {
+            continue;
+          }
           if (candidate.from === name) continue;
           if (mentionsOnly
             && !messageMentionsMember(candidate, name, null, subscriptionChannels)) {
@@ -567,6 +650,21 @@ export function createWakeEngine({ backend, clock } = {}) {
         const kept = truncatedResult.messages;
         const truncated = Boolean(hasMoreByLimit || truncatedResult.truncated);
         const lastKeptSeq = kept.length > 0 ? Number(kept[kept.length - 1].seq) || 0 : effectiveSince;
+        const maxSeqByChannel = new Map();
+        for (const message of kept) {
+          if (!message) continue;
+          const channel = message.channel ?? 'main';
+          const seq = Number(message.seq) || 0;
+          if (seq > (maxSeqByChannel.get(channel) ?? 0)) {
+            maxSeqByChannel.set(channel, seq);
+          }
+        }
+        if (typeof channelStore.advanceRead === 'function') {
+          for (const [channel, maxSeq] of maxSeqByChannel.entries()) {
+            channelStore.advanceRead(name, channel, maxSeq, nowTs);
+            readAdvances.push({ channel, seq: maxSeq });
+          }
+        }
         nextReadSeq = Math.max(Number(member.lastReadSeq) || 0, lastKeptSeq);
         updatedMember = roster.update(name, {
           lastReadSeq: nextReadSeq,
@@ -591,6 +689,9 @@ export function createWakeEngine({ backend, clock } = {}) {
     });
 
     if (updatedMember) noteMember(updatedMember);
+    for (const advance of readAdvances) {
+      noteRead(space, name, advance.seq, advance.channel);
+    }
     if (nextReadSeq !== null) noteRead(space, name, nextReadSeq);
     return result;
   }
@@ -615,14 +716,27 @@ export function createWakeEngine({ backend, clock } = {}) {
       const subscriptions = normalizeSubscriptions(channelStore.listForMember(name));
       syncCachedSubscriptions(space, name, subscriptions);
       const subscriptionChannels = new Set(subscriptions.map((sub) => sub.channel));
+      const channelReads = readChannelReads(channelStore, name);
+      const hasChannelReads = Object.keys(channelReads).length > 0;
+      const channelMinSeq = {};
+      for (const sub of subscriptions) {
+        const ch = sub.channel;
+        const subMin = Number(sub.subscribedAtSeq) || 0;
+        const readSeq = hasChannelReads ? (Number(channelReads[ch]) || 0) : 0;
+        channelMinSeq[ch] = hasChannelReads ? Math.max(subMin, readSeq) : subMin;
+      }
+      const baseSince = hasChannelReads
+        ? Math.min(...Object.values(channelMinSeq))
+        : seenSeq;
       const nowTs = now();
 
       const latest = findLatestMatchingMessage(backend.log(space), {
-        since: seenSeq,
+        since: baseSince,
         channels: subscriptions.map((sub) => sub.channel),
-        channelMinSeq: channelMinSeqFor(subscriptions),
+        channelMinSeq,
         matches: (candidate) => (
-          candidate.from !== name
+          Number(candidate?.seq) > (channelMinSeq[candidate?.channel ?? 'main'] ?? 0)
+          && candidate.from !== name
           && messageMentionsMember(candidate, name, null, subscriptionChannels)
         ),
       });

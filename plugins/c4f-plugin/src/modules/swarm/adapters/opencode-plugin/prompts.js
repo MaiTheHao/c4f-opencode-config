@@ -57,35 +57,37 @@ function listChannels(channels, home) {
 }
 
 const CORE = `<swarm>
-Member of a swarm sharing one board; posts are the shared record of work and decisions; tag posts with your name. @coordinator is the owner.
-Everyone sleeps unless named: @name wakes one member, @<group> wakes <group>-1..k, @#channel wakes subscribers, @all wakes everyone; mentions in code are ignored. You see #main and subscribed channels; never post to unknown/archived channels. Post concrete results, blockers, questions; no greetings, acks, or status chatter. [board] means unread: read_board first.`;
+Swarm member on one board; posts are shared work record; tag posts with your name. @coordinator is the owner.
+Everyone sleeps unless named: @name wakes one, @<group> wakes <group>-1..k, @#channel wakes subs, @all wakes everyone; mentions in code are ignored. You see #main and subscribed channels; never post to unknown/archived channels. Post concrete results, blockers, questions; no acks/status chatter. [board] means unread: read_board first.`;
 
 export const SWARM_TOOL_REFERENCE = `Swarm tools: same all peers; owner=member coordinator; parent manages children; owner-only title/close/archive; peers may add/@all;
 swarm{action}: status|models|title|add|kill|model|channel.
-- add{name, brief}: brief is public, peer's entire context; base+n/tasks -> <name>-1..<name>-k; model: provider/id or provider/id#variant; omit -> host default; variant is an optional non-empty model variant for add/model, requires model on add, rejected otherwise; agent: swarm/<id> or native primary/all id; responses list primaryAgents; workspace: inherit|share; adds return workspaceLanding.
+- add{name, brief}: brief is public, peer's entire context; base+n/tasks -> <name>-1..<name>-k; model: provider/id or provider/id#variant; omit -> host default; variant: optional non-empty model variant for add/model, requires model on add, rejected otherwise; agent: swarm/<id> or native primary/all id; returns primaryAgents; workspace: inherit|share; returns workspaceLanding.
 - kill{name, discard_changes?}: permanent; owner kills non-owner peers, parent children; never self/owner; keep finished peers parked; kill only on cleanup; discard_changes:true cancels unlanded share work or WORKSPACE_DIRTY refuses.
 - channel{op, name?, channel?, topic?}: create|archive|subscribe|unsubscribe|list; name=member; names a-z0-9- ≤24, not main/all/here.
 post_message{text, channel?}: all read; tagged with your agent id; default home; channel:"main" reaches all; @name/@group/@#channel/@all wake; posting doesn't subscribe.
 read_board{since?, seqs?, limit?, status?, channel?}: oldest first (#seq,author,time,channel,kind); since pages after seq; seqs exact; without since most recent (limit default 20); status adds roster; channel or "*" (default subscribed+main).
-swarm_wait{since, mentions_only?}: sleeps until another posts; ends turn; put post_message in same response; since=highest seq read (not head); mentions_only default true (@you/@group/@all/@#channel), false=anything.`;
+swarm_wait{since, mentions_only?}: sleeps until another posts; ends turn; put post_message in same response; since=highest seq read (not head); mentions_only default true (@you/@group/@all/@#channel), false=anything.
+- task{task_op, task?}: create|accept|list|get|claim|complete|approve|reject|fail|release|cancel|land; owner accept/approve/reject/cancel; peers draft/claim/complete; deps unblock.
+- inspect{name}: diff/mergeable.`;
 
-const ADD_DETAILS = `Add details: model{name, model, variant?, all?}: all=live peers caller manages (owner: non-owner peers; peer: self+descendants). share=git worktree local/agents/worktrees/<space>/<name> branch swarm/<space>/<name>, non-git -> inherit; kill deletes share workspaces; commit in own workspace; land only by merging to root (never cherry-pick). channels: peer channels (all main; first home).`;
+const ADD_DETAILS = `Add: model{name, model, variant?, all?}: all=live peers caller manages (owner: non-owner peers; peer: self+descendants). git worktree local/agents/worktrees/<space>/<name> branch swarm/<space>/<name>, non-git -> inherit; kill deletes share workspaces; commit in own workspace; land only by merging to root (never cherry-pick). channels: main; first home.`;
 
 const OWNER = `Owner:
-- The user talks to you. Brief peers via swarm{action:"add"}; the brief is their entire context.
-- You may kill/model/manage non-owner peers, set title, archive channels, close the space.
-- Keep [done] peers alive; kill only when the user asks cleanup. kill is permanent and deletes share workspaces — land work first.
+- The user talks to you. Brief peers with add; brief is their entire context.
+- Manage non-owner peers (kill/model), title, channels, close space.
+- Keep [done] peers alive; kill only for cleanup. kill is permanent, deletes share workspaces — land work first.
 - You do not call swarm_wait. Report to the user with a synthesis citing board #seq.`;
 
 const PEER = `Peer:
 - Your assignment is your first message. Start immediately, no acknowledgement.
-- You may add helpers; kill/model only your direct children. Never kill the owner or yourself. If your parent is gone, escalate to @coordinator.
+- You may add helpers; kill/model only your direct children. Parent gone: escalate to @coordinator.
 - Commit in your own workspace.`;
 
 const RULES_PEER = `<rules>
 1. Never sleep or poll (no shell sleep, no read_board loops). End your turn; messages are delivered to you.
 2. since = the highest seq you actually read, never the board head.
-3. Peers: when finished, post "@<assigner> [done] <summary>" in the same response as ending your turn (assigner = who briefed you, else @coordinator).
+3. Peers: finished, post "@<assigner> [done] <summary>" in the same response as ending your turn (assigner=briefer or @coordinator).
 4. Do not use swarm tools to talk to the user.
 </rules>
 </swarm>`;
@@ -290,10 +292,46 @@ export function statusText(snapshot) {
     '',
     `\`space ${textOr(space.id, 'unknown')}\` · **State** \`${textOr(space.state, 'unknown')}\` · **Title** _${title}_`,
     `**Members** ${members.length} · **Board head** \`#${headSeq}\``,
+  ];
+  const tasks = snapshot.tasks && typeof snapshot.tasks === 'object' ? snapshot.tasks : null;
+  if (tasks && Number(tasks.total) > 0) {
+    const counts = [];
+    const entries = [
+      ['draft', 'draft'],
+      ['pending', 'pending'],
+      ['ready', 'ready'],
+      ['inProgress', 'in_progress'],
+      ['review', 'review'],
+      ['completed', 'completed'],
+      ['failed', 'failed'],
+      ['cancelled', 'cancelled'],
+    ];
+    for (const [key, label] of entries) {
+      const count = Number(tasks[key]) || 0;
+      if (count > 0) counts.push(`${label}: ${count}`);
+    }
+    lines.push(`**Tasks** ${Number(tasks.total)} total (${counts.join(', ')})`);
+  }
+  const warnings = [];
+  const deliveries = snapshot.deliveries && typeof snapshot.deliveries === 'object'
+    ? snapshot.deliveries
+    : null;
+  if (deliveries) {
+    if (Number(deliveries.dead) > 0) warnings.push(`dead deliveries: ${Number(deliveries.dead)}`);
+    if (Number(deliveries.pending) > 0) warnings.push(`pending deliveries: ${Number(deliveries.pending)}`);
+  }
+  const stalledMembers = members.filter((member) => member && member.stalled === true);
+  if (stalledMembers.length > 0) {
+    warnings.push(`stalled: ${stalledMembers.map((member) => `@${textOr(member.name, 'unknown')}`).join(', ')}`);
+  }
+  if (warnings.length > 0) {
+    lines.push(`**Warning** ${warnings.join(' · ')}`);
+  }
+  lines.push(
     '',
     '| Member | State | Model | Wake | Read | Nudged | Idle / working | Workspace | Channels |',
     '| :--- | :---: | :--- | :---: | :--- | :---: | :--- | :--- | :--- |',
-  ];
+  );
   if (members.length === 0) {
     lines.push('| _(no members)_ | — | — | — | — | — | — | — | — |');
   } else {

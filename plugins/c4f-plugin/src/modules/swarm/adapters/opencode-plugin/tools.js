@@ -18,7 +18,7 @@ import { withBusyRetry } from '../../core/helpers.js';
 import { SWARM_TOOL_REFERENCE, WORKSPACE_LANDING_TEXT } from './prompts.js';
 
 const SWARM_DESCRIPTION =
-  'Manage the swarm: actions status, models, title, add, kill, model, channel{op:create|archive|subscribe|unsubscribe|list}. Call swarm{action:"add", name, brief, model?}; the brief is the new peer\'s entire context.';
+  'Manage the swarm: actions status, models, title, add, kill, model, channel{op:create|archive|subscribe|unsubscribe|list}, task{task_op, task?}, inspect{name}. Call swarm{action:"add", name, brief, model?}; the brief is the new peer\'s entire context.';
 
 const POST_MESSAGE_DESCRIPTION =
   'Post a message to the board: post_message{text, channel?} (default your home channel, "main" reaches everyone); @name, @group, @#channel or @all wakes peers. If no one was woken, response includes wakeWarning; do not repost.';
@@ -34,7 +34,7 @@ const SWARM_INPUT = {
   properties: {
     action: {
       type: 'string',
-      enum: ['status', 'models', 'title', 'add', 'kill', 'model', 'channel'],
+      enum: ['status', 'models', 'title', 'add', 'kill', 'model', 'channel', 'task', 'inspect'],
     },
     name: {
       type: 'string',
@@ -76,6 +76,16 @@ const SWARM_INPUT = {
     op: {
       type: 'string',
       enum: ['create', 'archive', 'subscribe', 'unsubscribe', 'list'],
+    },
+    task_op: {
+      type: 'string',
+      enum: [
+        'create', 'accept', 'list', 'get', 'claim', 'complete',
+        'approve', 'reject', 'fail', 'release', 'cancel', 'land',
+      ],
+    },
+    task: {
+      type: 'object',
     },
     channel: {
       type: 'string',

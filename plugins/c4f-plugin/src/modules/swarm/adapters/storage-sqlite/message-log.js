@@ -80,21 +80,16 @@ export class SqliteMessageLogStore {
       if (channelRow && channelRow.archived) {
         throw new BusError('INVALID_CHANNEL', { space, channel, reason: 'archived' });
       }
-      let stats = ctx.spaceStats.get(space);
-      if (!stats) {
-        const statsRow = ctx
-          .stmt(
-            `SELECT COUNT(*) AS count, COALESCE(SUM(byte_size), 0) AS bytes
-               FROM messages WHERE space = ?`,
-          )
-          .get(space);
-        stats = {
-          count: Number(statsRow.count) || 0,
-          bytes: Number(statsRow.bytes) || 0,
-        };
-        ctx.spaceStats.set(space, stats);
-      }
-      const { count, bytes } = stats;
+      // Query live totals inside the transaction so multi-process writes are
+      // never hidden behind a stale per-connection cache.
+      const statsRow = ctx
+        .stmt(
+          `SELECT COUNT(*) AS count, COALESCE(SUM(byte_size), 0) AS totalBytes
+             FROM messages WHERE space = ?`,
+        )
+        .get(space);
+      const count = Number(statsRow.count) || 0;
+      const bytes = Number(statsRow.totalBytes) || 0;
       const maxMessages = ctx.limits.maxMessagesPerSpace ?? LIMITS.maxMessagesPerSpace;
       if (count >= maxMessages) {
         throw new StoreError('SPACE_FULL', {
@@ -131,8 +126,6 @@ export class SqliteMessageLogStore {
           record.time,
           byteSize,
         );
-      stats.count += 1;
-      stats.bytes += byteSize;
       return record;
     });
   }

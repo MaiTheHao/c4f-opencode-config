@@ -1,23 +1,37 @@
 import { BusError } from '../contract/domain-errors.js';
-import { LIMITS, validateSwarmAction, validateTitle } from '../contract/board-schemas.js';
+import {
+  LIMITS,
+  TASK_OPS,
+  validateSwarmAction,
+  validateTitle,
+} from '../contract/board-schemas.js';
 import { enrichModelRow } from './model-capabilities.js';
-import { resolveClock } from './helpers.js';
+import { matchesMemberName, resolveClock, toWorkspaceTarget } from './helpers.js';
 import {
   assertSpaceOpen,
   isOwner,
   isSpaceOpen,
   resolveCaller,
+  toDeliveryError,
 } from './board-support.js';
 import { buildStatusSnapshot } from './board-status.js';
 import { createBoardLifecycle } from './board-lifecycle.js';
 import { createPeerActions } from './board-peer-actions.js';
 import { createChannelActions } from './board-channel-actions.js';
 import { createMessageActions } from './board-messages.js';
+import { createTaskActions } from './board-tasks.js';
+import { ensureProjectSpace as ensureProjectSpaceRecord } from './spaces.js';
 
 const USAGE_HINTS = Object.freeze({
   actions:
-    'action must be one of: status, models, title, add, kill, model, channel; example: swarm{action:"status"} or swarm{action:"add", name:"builder", brief:"..."}',
+    'action must be one of: status, models, title, add, kill, model, channel, task, inspect; example: swarm{action:"status"} or swarm{action:"add", name:"builder", brief:"..."}',
   op: 'op must be one of: create, archive, subscribe, unsubscribe, list; example: swarm{action:"channel", op:"list"}',
+  task_op:
+    'task_op must be one of: create, accept, list, get, claim, complete, approve, reject, fail, release, cancel, land; example: swarm{action:"task", task_op:"create", task:{title:"..."}}',
+  task:
+    'task must be a plain object of task fields (id, title, description, depends_on, priority, labels, acceptance_criteria, accept, status, result, branch, commit_sha, reason, reopen, reopen_to, expected_version, owner, label, limit, include_details, source, external_ref, metadata); example: swarm{action:"task", task_op:"list", task:{status:"ready"}}',
+  inspect:
+    'inspect requires name (valid member name); example: swarm{action:"inspect", name:"builder"}',
   workspace:
     'workspace must be one of: inherit, share; example: swarm{action:"add", name:"builder", brief:"...", workspace:"share"}',
   model:
@@ -68,6 +82,8 @@ function hintForError(err, tool) {
     return USAGE_HINTS.model;
   }
   if (field === 'op') return USAGE_HINTS.op;
+  if (field === 'task_op') return USAGE_HINTS.task_op;
+  if (field === 'task') return USAGE_HINTS.task;
   if (field === 'workspace' || field === 'mode') return USAGE_HINTS.workspace;
   if (field === 'agent') return USAGE_HINTS.agent;
   if (field === 'title') return USAGE_HINTS.title;
@@ -130,6 +146,8 @@ export function createBoardService({
   rootDir,
   instructions,
   sessionHooks,
+  verifyCommand,
+  actorType,
 } = {}) {
   if (!backend) throw new BusError('INVALID_ACTION', { field: 'backend' });
   if (!wakeEngine) throw new BusError('INVALID_ACTION', { field: 'wakeEngine' });
@@ -165,6 +183,9 @@ export function createBoardService({
   const lifecycle = createBoardLifecycle({
     backend,
     wakeEngine,
+    peerRuntime,
+    workspaceManager,
+    limits: effectiveLimits,
     now,
     root,
     enqueue,
@@ -195,11 +216,71 @@ export function createBoardService({
     enqueueDispatch,
     recoverWakeFailure: lifecycle.recoverWakeFailure,
   });
+  const taskActions = createTaskActions({
+    backend,
+    wakeEngine,
+    now,
+    enqueue,
+    workspaceManager,
+    root,
+    limits: effectiveLimits,
+    verifyCommand,
+    actorType,
+  });
+
+  // SQL-bearing entrypoints only (never hooks): invalidate the RAM projection
+  // when another connection/process committed writes since our last check.
+  function invalidateIfExternalChanges(space) {
+    if (typeof backend.checkExternalChanges !== 'function') return;
+    try {
+      if (backend.checkExternalChanges()) wakeEngine.invalidateSpace(space);
+    } catch {
+      // External change detection is best effort; the SQL call proceeds.
+    }
+  }
+
+  async function handleInspect(space, caller, action) {
+    const members = backend.roster(space).list();
+    const targets = members.filter((member) => matchesMemberName(member.name, action.name));
+    if (targets.length === 0) {
+      throw new BusError('UNKNOWN_TARGET', { space, name: action.name });
+    }
+    const results = [];
+    for (const target of targets) {
+      const mode = target.workspace ?? 'inherit';
+      const targetArg = toWorkspaceTarget({
+        space,
+        mode,
+        path: target.workspacePath,
+        name: target.name,
+        rootDir: root,
+      });
+      let detailed;
+      try {
+        detailed = typeof workspaceManager.inspectDetailed === 'function'
+          ? await workspaceManager.inspectDetailed(targetArg)
+          : await workspaceManager.inspect(targetArg);
+      } catch (err) {
+        throw toDeliveryError(err, { phase: 'inspect', name: target.name });
+      }
+      results.push({
+        name: target.name,
+        state: target.state,
+        workspace: target.workspace,
+        workspacePath: target.workspacePath,
+        branch: mode === 'inherit' ? null : targetArg.branch,
+        ...(detailed && typeof detailed === 'object' ? detailed : {}),
+      });
+    }
+    return { space, targets: results };
+  }
 
   async function handleSwarmAction(space, caller, action) {
     const callerMember = resolveCaller(backend, space, caller);
     if (action.action === 'status') {
-      return buildStatusSnapshot(backend, space, now);
+      return buildStatusSnapshot(backend, space, now, {
+        stallThresholdMs: effectiveLimits.stallThresholdMs,
+      });
     }
     if (action.action === 'title') {
       if (!isOwner(callerMember)) {
@@ -224,6 +305,12 @@ export function createBoardService({
     }
     if (action.action === 'channel') {
       return channelActions.handleChannel(space, callerMember, action);
+    }
+    if (action.action === 'task') {
+      return taskActions.handleTask(space, callerMember, action);
+    }
+    if (action.action === 'inspect') {
+      return handleInspect(space, callerMember, action);
     }
     throw new BusError('INVALID_ACTION', { action: action.action });
   }
@@ -253,6 +340,7 @@ export function createBoardService({
   }
 
   async function swarm(space, caller, input) {
+    invalidateIfExternalChanges(space);
     try {
       const action = validateSwarmAction(input, effectiveLimits);
       if (action.action === 'models') {
@@ -262,11 +350,15 @@ export function createBoardService({
         const primaryAgents = await fetchPrimaryAgents({ refresh: true });
         return { models, primaryAgents };
       }
-      // add/kill/model perform external workspace/session/prompt I/O outside
-      // the short DB mutation queue; their handlers enqueue only DB mutations.
-      const result = action.action === 'add'
+      // add/kill/model/inspect/land perform external workspace/session/prompt/git I/O
+      // outside the short DB mutation queue; their handlers enqueue only DB
+      // mutations (inspect never mutates, land runs git+verify outside the queue).
+      const outsideQueue = action.action === 'add'
         || action.action === 'kill'
         || action.action === 'model'
+        || action.action === 'inspect'
+        || (action.action === 'task' && action.task_op === 'land');
+      const result = outsideQueue
         ? await handleSwarmAction(space, caller, action)
         : await enqueue(space, async () => handleSwarmAction(space, caller, action));
       return result;
@@ -275,7 +367,18 @@ export function createBoardService({
     }
   }
 
+  async function taskAction(space, caller, input) {
+    const body = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+    return swarm(space, caller, { ...body, action: 'task' });
+  }
+
+  const tasksFacade = {};
+  for (const op of TASK_OPS) {
+    tasksFacade[op] = (space, caller, task) => taskAction(space, caller, { task_op: op, task });
+  }
+
   async function postMessage(space, caller, input) {
+    invalidateIfExternalChanges(space);
     try {
       return await messages.postMessage(space, caller, input);
     } catch (err) {
@@ -284,6 +387,7 @@ export function createBoardService({
   }
 
   async function readBoard(space, caller, input) {
+    invalidateIfExternalChanges(space);
     try {
       return await messages.readBoard(space, caller, input);
     } catch (err) {
@@ -292,6 +396,7 @@ export function createBoardService({
   }
 
   async function swarmWait(space, caller, input) {
+    invalidateIfExternalChanges(space);
     try {
       return await messages.swarmWait(space, caller, input);
     } catch (err) {
@@ -299,15 +404,116 @@ export function createBoardService({
     }
   }
 
+  async function ensureProjectSpace(opts = {}) {
+    const targetRoot = opts && opts.rootDir !== undefined && opts.rootDir !== null
+      ? opts.rootDir
+      : root;
+    if (typeof targetRoot !== 'string' || targetRoot.trim().length === 0) {
+      throw new BusError('INVALID_ACTION', { field: 'rootDir' });
+    }
+    const sessionID = typeof opts?.sessionID === 'string' && opts.sessionID.length > 0
+      ? opts.sessionID
+      : null;
+    const result = await enqueue(`project:${targetRoot}`, async () =>
+      ensureProjectSpaceRecord(backend, {
+        rootDir: targetRoot,
+        title: opts?.title,
+        sessionID,
+        clock: now,
+      }));
+    if (Array.isArray(result.pruned) && result.pruned.length > 0) {
+      wakeEngine.invalidateSpaces(result.pruned);
+      for (const prunedSpace of result.pruned) {
+        try {
+          sessionHooks?.onSpaceClosed?.(prunedSpace);
+        } catch {
+          // Activation callbacks are best effort.
+        }
+      }
+    }
+    wakeEngine.noteMember(result.member);
+    if (sessionID) {
+      try {
+        wakeEngine.resolveSession(sessionID);
+      } catch {
+        // Cache warm-up is best effort.
+      }
+    }
+    try {
+      sessionHooks?.onMemberAdded?.(
+        result.space && typeof result.space === 'object' ? result.space.id : result.space,
+        result.member,
+      );
+    } catch {
+      // Activation callbacks are best effort.
+    }
+    return {
+      space: result.space,
+      member: result.member,
+      created: result.created,
+    };
+  }
+
+  async function listSpaces() {
+    const spaces = backend.spaces.list();
+    const out = [];
+    for (const record of spaces) {
+      let livePeers = 0;
+      try {
+        livePeers = backend.roster(record.id).countLivePeers();
+      } catch {
+        livePeers = 0;
+      }
+      let taskSummary = null;
+      try {
+        if (typeof backend.tasks === 'function') {
+          taskSummary = backend.tasks(record.id).summary();
+        }
+      } catch {
+        taskSummary = null;
+      }
+      out.push({
+        id: record.id,
+        title: record.title ?? null,
+        state: record.state,
+        createdAt: record.createdAt,
+        closedAt: record.closedAt ?? null,
+        livePeers,
+        taskSummary,
+      });
+    }
+    return out;
+  }
+
+  async function inspectWorkspace(space, caller, name) {
+    invalidateIfExternalChanges(space);
+    const callerMember = resolveCaller(backend, space, caller);
+    const targetName = name ?? callerMember.name;
+    return handleInspect(space, callerMember, { action: 'inspect', name: targetName });
+  }
+
+  async function getStatusSnapshot(space) {
+    invalidateIfExternalChanges(space);
+    return buildStatusSnapshot(backend, space, now, {
+      stallThresholdMs: effectiveLimits.stallThresholdMs,
+    });
+  }
+
   return {
     resolveSession: (sessionID) => wakeEngine.resolveSession(sessionID),
     ensureCoordinator: lifecycle.ensureCoordinator,
+    ensureProjectSpace,
     reconcileBoot: lifecycle.reconcileBoot,
     markSessionStopped: lifecycle.markSessionStopped,
     recoverWakeFailure: lifecycle.recoverWakeFailure,
     closeSpace: lifecycle.closeSpace,
     isSpaceOpen: (space) => isSpaceOpen(backend, space),
+    listSpaces,
+    inspectWorkspace,
+    getStatusSnapshot,
     swarm,
+    taskAction,
+    tasks: tasksFacade,
     postMessage,
     readBoard,
     swarmWait,

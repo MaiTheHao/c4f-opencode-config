@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { buildQuotaHint, classifyQuotaError } from './quota-handler.js';
+import { formatModel, parseModel } from './model-ref.js';
 import {
   collectToolBlocks,
   getSessionMeta,
@@ -15,6 +16,10 @@ import {
   recordSessionLimits,
   recordSessionStep,
 } from './session-telemetry.js';
+
+export { formatModel, parseModel };
+
+export const MAX_TRANSIENT_CHECK_ERRORS = 3;
 
 export const WAIT_EVENT_TYPES = [
   'session.idle',
@@ -57,6 +62,13 @@ function clearBackgroundMaxRun(sessionID) {
     clearTimeout(timer);
     backgroundMaxRunTimers.delete(sessionID);
   }
+}
+
+export function clearAllBackgroundMaxRunTimers() {
+  for (const timer of backgroundMaxRunTimers.values()) {
+    clearTimeout(timer);
+  }
+  backgroundMaxRunTimers.clear();
 }
 
 function scheduleBackgroundMaxRun(bridge, sessionID, remainingMs, maxRunSec) {
@@ -127,38 +139,6 @@ export function toolResult(payload, isError = false) {
     structuredContent: payload,
     isError: Boolean(isError),
   };
-}
-
-export function parseModel(ref) {
-  if (ref === null || ref === undefined) return null;
-  if (typeof ref !== 'string') {
-    throw new Error(`model must be provider/model#variant (got ${typeof ref})`);
-  }
-  const spec = ref;
-  if (!spec || !spec.includes('/')) {
-    throw new Error(`model must be provider/model#variant (got ${JSON.stringify(ref)})`);
-  }
-  const hashIndex = spec.indexOf('#');
-  const head = hashIndex >= 0 ? spec.slice(0, hashIndex) : spec;
-  const variant = hashIndex >= 0 ? spec.slice(hashIndex + 1) : '';
-  const slashIndex = head.indexOf('/');
-  const providerID = slashIndex >= 0 ? head.slice(0, slashIndex) : '';
-  const id = slashIndex >= 0 ? head.slice(slashIndex + 1) : '';
-  if (!providerID || !id) {
-    throw new Error(`model must be provider/model#variant (got ${JSON.stringify(ref)})`);
-  }
-  const out = { providerID, id };
-  if (variant) out.variant = variant;
-  return out;
-}
-
-export function formatModel(ref) {
-  if (!ref) return '-';
-  const providerID = ref.providerID;
-  const id = ref.id;
-  let base = `${providerID}/${id}`;
-  if (ref.variant) base += `#${ref.variant}`;
-  return base;
 }
 
 function expandHome(value) {
@@ -602,6 +582,35 @@ function errorMessage(err) {
   }
 }
 
+/**
+ * True when a bridge check error is fatal rather than transient: any HTTP 4xx
+ * error except 408 (timeout) and 429 (rate limit), or an error message that
+ * clearly indicates a dead/missing/unauthorized session.
+ */
+export function isFatalBridgeError(err) {
+  if (!err) return false;
+  if (typeof err === 'object') {
+    const candidates = [
+      err.status,
+      err.statusCode,
+      err.response?.status,
+      err.body?.status,
+      err.data?.status,
+    ];
+    for (const raw of candidates) {
+      let status = null;
+      if (typeof raw === 'number' && Number.isFinite(raw)) status = raw;
+      else if (typeof raw === 'string' && /^\d{3}$/.test(raw.trim())) status = Number(raw.trim());
+      if (status === null) continue;
+      if (status === 408 || status === 429) return false;
+      if (status >= 400 && status <= 499) return true;
+    }
+  }
+  const msg = typeof err === 'string' ? err : typeof err?.message === 'string' ? err.message : '';
+  if (msg && /\b(?:404|not found|unauthorized|forbidden)\b/i.test(msg)) return true;
+  return false;
+}
+
 function withLabel(result, label) {
   if (label !== undefined && label !== null && String(label) !== '') {
     result.label = label;
@@ -844,7 +853,21 @@ export async function waitForSessions(options = {}) {
   let heartbeatTimer = null;
   let reconcileTimer = null;
   let idleTimer = null;
+  let reconnectTimer = null;
+  let reconnectAttempts = 0;
   const limitTimers = new Set();
+  const fastRecheckTimers = new Map();
+  const clearFastRecheck = (sid) => {
+    const timer = fastRecheckTimers.get(sid);
+    if (timer) {
+      clearTimeout(timer);
+      fastRecheckTimers.delete(sid);
+    }
+  };
+  const clearAllFastRechecks = () => {
+    for (const timer of fastRecheckTimers.values()) clearTimeout(timer);
+    fastRecheckTimers.clear();
+  };
 
   const stateBySid = new Map();
   for (const sid of ids) {
@@ -884,6 +907,9 @@ export async function waitForSessions(options = {}) {
       sessionStartedAt: parsedStartedAt,
       ...resolvedLimits,
       repliedIds: new Set(),
+      inFlightReplyIds: new Set(),
+      consecutiveCheckErrors: 0,
+      _checkCycleFailed: false,
       checking: null,
       recheck: false,
       currentTool: null,
@@ -965,6 +991,7 @@ export async function waitForSessions(options = {}) {
       clearTimeout(timer);
     }
     limitTimers.clear();
+    clearAllFastRechecks();
     if (idleTimer) {
       clearInterval(idleTimer);
       idleTimer = null;
@@ -980,6 +1007,10 @@ export async function waitForSessions(options = {}) {
     if (reconcileTimer) {
       clearInterval(reconcileTimer);
       reconcileTimer = null;
+    }
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
     }
     if (externalSignal && abortListener) {
       try {
@@ -1066,6 +1097,7 @@ export async function waitForSessions(options = {}) {
   const settleSession = (st, result) => {
     if (st.settled || finished) return false;
     st.settled = true;
+    clearFastRecheck(st.sid);
     clearBackgroundMaxRun(st.sid);
     if (result && (result.status === 'failed' || result.status === 'error')) {
       const info = classifyQuotaError(result.error ?? result.hint ?? result);
@@ -1146,8 +1178,22 @@ export async function waitForSessions(options = {}) {
   const performReply = async (st, perm, decision = policy, reason = null) => {
     if (!perm || perm.id === null || perm.id === undefined) return false;
     if (st.repliedIds.has(perm.id)) return false;
-    st.repliedIds.add(perm.id);
+    if (!(st.inFlightReplyIds instanceof Set)) st.inFlightReplyIds = new Set();
+    if (st.inFlightReplyIds.has(perm.id)) return false;
+    st.inFlightReplyIds.add(perm.id);
     const effective = decision || policy;
+    try {
+      if (typeof bridge.replyPermission === 'function') {
+        await bridge.replyPermission(st.sid, perm.id, effective);
+      }
+    } catch {
+      // Failed auto-reply: clear in-flight tracking so the next reconcile retries
+      // cleanly without recording the permission as replied/approved/rejected.
+      st.inFlightReplyIds.delete(perm.id);
+      return false;
+    }
+    st.inFlightReplyIds.delete(perm.id);
+    st.repliedIds.add(perm.id);
     st.lastActivity = `permission ${effective}: ${perm.action}`;
     st.lastActivityAt = Date.now();
     emitProgress(`permission ${effective}: ${perm.action}`);
@@ -1164,20 +1210,62 @@ export async function waitForSessions(options = {}) {
       recordApprovedPermission(st, perm, effective);
       pushLogTail(st, `permission ${effective}: ${perm.action}`);
     }
-    try {
-      if (typeof bridge.replyPermission === 'function') {
-        await bridge.replyPermission(st.sid, perm.id, effective);
-      }
-    } catch {
-      // Ignore auto-reply failures; the session stays pending and may time out.
-    }
     return true;
+  };
+
+  const scheduleFastRecheck = (st) => {
+    if (!st || st.settled || finished) return;
+    if (fastRecheckTimers.has(st.sid)) return;
+    const baseReconcile =
+      typeof reconcileMs === 'number' && Number.isFinite(reconcileMs) && reconcileMs > 0
+        ? reconcileMs
+        : 10000;
+    const delayMs = Math.min(500, Math.max(20, Math.floor(baseReconcile / 4)));
+    const timer = setTimeout(() => {
+      fastRecheckTimers.delete(st.sid);
+      if (st.settled || finished) return;
+      checkCompletion(st.sid).catch(() => {});
+    }, delayMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    fastRecheckTimers.set(st.sid, timer);
+  };
+
+  const recordTransientCheckError = (st, err) => {
+    if (!st || st.settled || finished) return;
+    if (isFatalBridgeError(err)) {
+      // Fatal 4xx / missing-session errors must settle immediately; retrying
+      // can never recover and would mask dead sessions behind a timeout.
+      settleSession(st, makeErrorResult(st, errorMessage(err)));
+      return;
+    }
+    const prev = Number.isFinite(st.consecutiveCheckErrors)
+      ? st.consecutiveCheckErrors
+      : 0;
+    st.consecutiveCheckErrors = prev + 1;
+    if (st.consecutiveCheckErrors >= MAX_TRANSIENT_CHECK_ERRORS) {
+      settleSession(st, makeErrorResult(st, errorMessage(err)));
+      return;
+    }
+    // Transient failures get a fast bounded recheck so recovery/settlement
+    // happens within ~1.5s instead of waiting for the next reconcile interval.
+    scheduleFastRecheck(st);
   };
 
   const runCheck = async (st) => {
     const sid = st.sid;
     const isStopped = () => st.settled || finished;
     if (isStopped()) return;
+    st._checkCycleFailed = false;
+    const callBridge = async (fn) => {
+      try {
+        const value = await fn();
+        return { ok: true, value };
+      } catch (err) {
+        st._checkCycleFailed = true;
+        recordTransientCheckError(st, err);
+        return { ok: false, value: undefined };
+      }
+    };
 
     // 1. Pending permissions (checked first so permission_required wins over active).
     let permsRaw = [];
@@ -1213,8 +1301,9 @@ export async function waitForSessions(options = {}) {
         }
         if (perm.id === null || perm.id === undefined) continue;
         if (!st.repliedIds.has(perm.id)) {
-          await performReply(st, perm, decision, reason);
+          const replied = await performReply(st, perm, decision, reason);
           if (isStopped()) return;
+          if (!replied) return;
         }
       }
       if (askPerms.length > 0) {
@@ -1230,22 +1319,28 @@ export async function waitForSessions(options = {}) {
 
     // 2. Active map must not contain the session.
     if (typeof bridge.getActiveSessions === 'function') {
-      const active = await bridge.getActiveSessions();
+      const res = await callBridge(() => bridge.getActiveSessions());
       if (isStopped()) return;
-      if (isSessionActive(active, sid)) return;
+      if (!res.ok) return;
+      if (isSessionActive(res.value, sid)) return;
     }
 
     // 3. Inbox must be empty.
     if (typeof bridge.getInbox === 'function') {
-      const inbox = await bridge.getInbox(sid);
+      const res = await callBridge(() => bridge.getInbox(sid));
       if (isStopped()) return;
-      if (inboxHasItems(inbox)) return;
+      if (!res.ok) return;
+      if (inboxHasItems(res.value)) return;
     }
 
     // 4. Newest message must be an idle marker (optionally newer than baseline).
     if (typeof bridge.getMessages !== 'function') return;
-    const messages = await bridge.getMessages(sid, { order: 'desc', limit: 20 });
+    const msgRes = await callBridge(() =>
+      bridge.getMessages(sid, { order: 'desc', limit: 20 }),
+    );
     if (isStopped()) return;
+    if (!msgRes.ok) return;
+    const messages = msgRes.value;
     if (!Array.isArray(messages) || messages.length === 0) return;
     const newest = messages[0];
     if (!newest || newest.type !== 'idle') return;
@@ -1265,14 +1360,16 @@ export async function waitForSessions(options = {}) {
 
     // 5. Re-check active/inbox once to avoid concluding during a handoff gap.
     if (typeof bridge.getActiveSessions === 'function') {
-      const stillActive = await bridge.getActiveSessions();
+      const res = await callBridge(() => bridge.getActiveSessions());
       if (isStopped()) return;
-      if (isSessionActive(stillActive, sid)) return;
+      if (!res.ok) return;
+      if (isSessionActive(res.value, sid)) return;
     }
     if (typeof bridge.getInbox === 'function') {
-      const stillInbox = await bridge.getInbox(sid);
+      const res = await callBridge(() => bridge.getInbox(sid));
       if (isStopped()) return;
-      if (inboxHasItems(stillInbox)) return;
+      if (!res.ok) return;
+      if (inboxHasItems(res.value)) return;
     }
 
     const summary = summarizeTurn(sid, messages);
@@ -1304,6 +1401,9 @@ export async function waitForSessions(options = {}) {
           st.recheck = false;
           if (st.settled || finished) break;
           await runCheck(st);
+          if (!st._checkCycleFailed && !st.settled && !finished) {
+            st.consecutiveCheckErrors = 0;
+          }
         } while (st.recheck && !st.settled && !finished);
       } catch (err) {
         if (!st.settled && !finished && !ac.signal.aborted) {
@@ -1319,6 +1419,7 @@ export async function waitForSessions(options = {}) {
   const handlePermissionAsked = (perm, sid) => {
     const st = stateBySid.get(sid);
     if (!st || st.settled || finished) return;
+    st.consecutiveCheckErrors = 0;
     const action = perm?.action ?? 'permission';
     st.lastActivity = `permission requested: ${action}`;
     st.lastActivityAt = Date.now();
@@ -1368,6 +1469,7 @@ export async function waitForSessions(options = {}) {
       if (!sid) return;
       const st = stateBySid.get(sid);
       if (!st || st.settled) return;
+      st.consecutiveCheckErrors = 0;
       const perm = normalizePermission(payload, sid);
       st.lastActivity = `permission replied${perm.action && perm.action !== 'unknown' ? `: ${perm.action}` : ''}`;
       st.lastActivityAt = Date.now();
@@ -1380,6 +1482,7 @@ export async function waitForSessions(options = {}) {
     if (!sid) return;
     const st = stateBySid.get(sid);
     if (!st || st.settled) return;
+    st.consecutiveCheckErrors = 0;
     const now = Date.now();
     st.lastActivityAt = now;
     recordSessionActivity(sid, now);
@@ -1506,6 +1609,27 @@ export async function waitForSessions(options = {}) {
     }
   };
 
+  const EVENT_RECONNECT_BASE_DELAY_MS = 250;
+  const EVENT_RECONNECT_MAX_DELAY_MS = 5000;
+  const MAX_EVENT_RECONNECT_ATTEMPTS = 5;
+
+  const scheduleEventReconnect = () => {
+    if (finished || ac.signal.aborted || externalSignal?.aborted) return;
+    if (reconnectTimer) return;
+    if (reconnectAttempts >= MAX_EVENT_RECONNECT_ATTEMPTS) return;
+    const delayMs = Math.min(
+      EVENT_RECONNECT_MAX_DELAY_MS,
+      EVENT_RECONNECT_BASE_DELAY_MS * 2 ** reconnectAttempts,
+    );
+    reconnectAttempts += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (finished || ac.signal.aborted || externalSignal?.aborted) return;
+      subscribeAndAttach();
+    }, delayMs);
+    if (typeof reconnectTimer.unref === 'function') reconnectTimer.unref();
+  };
+
   const attachIterator = (iterable) => {
     if (!iterable) return;
     let it = null;
@@ -1542,24 +1666,40 @@ export async function waitForSessions(options = {}) {
           }
         }
       } catch {
-        // Ignore stream errors; safety reconciliation continues.
+        // Stream error; escalate to bounded reconnect below.
+      }
+      if (!finished && !ac.signal.aborted && !externalSignal?.aborted) {
+        scheduleEventReconnect();
       }
     })().catch(() => {});
   };
 
-  // Start subscription first, then immediate initial reconciliation.
-  try {
-    if (typeof bridge.subscribeEvents === 'function') {
+  const subscribeAndAttach = () => {
+    if (finished || ac.signal.aborted || externalSignal?.aborted) return;
+    try {
+      if (typeof bridge.subscribeEvents !== 'function') return;
       const sub = bridge.subscribeEvents({ types: WAIT_EVENT_TYPES, signal: ac.signal });
       if (sub && typeof sub.then === 'function') {
-        sub.then(attachIterator).catch(() => {});
+        sub
+          .then((iterable) => {
+            if (finished) return;
+            attachIterator(iterable);
+          })
+          .catch(() => {
+            if (!finished && !ac.signal.aborted && !externalSignal?.aborted) {
+              scheduleEventReconnect();
+            }
+          });
       } else {
         attachIterator(sub);
       }
+    } catch {
+      scheduleEventReconnect();
     }
-  } catch {
-    // Subscription failure: fall back to reconciliation only.
-  }
+  };
+
+  // Start subscription first, then immediate initial reconciliation.
+  subscribeAndAttach();
 
   for (const sid of ids) {
     checkCompletion(sid).catch(() => {});

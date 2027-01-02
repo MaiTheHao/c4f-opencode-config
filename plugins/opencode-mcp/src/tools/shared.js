@@ -8,8 +8,15 @@ import {
   recordApprovedPermissions,
   recordSessionEnd,
 } from '../session-telemetry.js';
+import * as sessionTelemetry from '../session-telemetry.js';
+import { parseGuardOptions } from '../permission-guard.js';
 import { clampWaitSeconds, formatModel, isSettledStatus, parseModel } from '../wait-engine.js';
-import { buildQuotaHint, parseFallbackModels } from '../quota-handler.js';
+import {
+  buildQuotaHint,
+  getModelCooldown,
+  isModelCoolingDown,
+  parseFallbackModels,
+} from '../quota-handler.js';
 
 export { isSettledStatus };
 
@@ -276,6 +283,7 @@ export function createCandidateState(primaryRaw, fallbackModels) {
     candidates: buildModelCandidates(primaryRaw, fallbackModels),
     candidateIdx: 0,
     tried: new Set(),
+    attempts: [],
   };
 }
 
@@ -287,15 +295,128 @@ export function skipTriedCandidates(state) {
   }
 }
 
+function recordSkippedCooldownAttempt(state, candidate, cooldown) {
+  if (!Array.isArray(state.attempts) || !cooldown) return;
+  const model = candidate?.raw ?? null;
+  const already = state.attempts.some(
+    (entry) => entry && entry.skippedCooldown === true && entry.model === model,
+  );
+  if (already) return;
+  state.attempts.push({
+    model,
+    sessionID: null,
+    error: `model is cooling down (${cooldown.remainingSeconds}s remaining)`,
+    errorCode: 'cooldown',
+    retryAfterSeconds: cooldown.remainingSeconds,
+    skippedCooldown: true,
+  });
+}
+
 export function nextCandidate(state) {
   skipTriedCandidates(state);
-  if (state.candidateIdx >= state.candidates.length) return null;
-  const candidate = state.candidates[state.candidateIdx];
+  const candidates = Array.isArray(state.candidates) ? state.candidates : [];
+  const start = state.candidateIdx;
+  if (start >= candidates.length) return null;
+  const startCandidate = candidates[start];
+  const startCanon = canonicalModelRef(startCandidate.raw);
+
+  // Only skip a cooling candidate when a usable later fallback is available.
+  if (isModelCoolingDown(startCandidate.raw ?? startCanon)) {
+    let chosenIdx = -1;
+    for (let i = start + 1; i < candidates.length; i += 1) {
+      const candidate = candidates[i];
+      const canon = canonicalModelRef(candidate.raw);
+      if (canon && state.tried.has(canon)) continue;
+      if (!isModelCoolingDown(candidate.raw ?? canon)) {
+        chosenIdx = i;
+        break;
+      }
+    }
+
+    if (chosenIdx !== -1) {
+      for (let i = start; i < chosenIdx; i += 1) {
+        const candidate = candidates[i];
+        const canon = canonicalModelRef(candidate.raw);
+        if (canon && state.tried.has(canon)) continue;
+        const cooldown = getModelCooldown(candidate.raw ?? canon);
+        if (cooldown) recordSkippedCooldownAttempt(state, candidate, cooldown);
+        if (canon) state.tried.add(canon);
+      }
+      state.candidateIdx = chosenIdx;
+      const candidate = candidates[chosenIdx];
+      return {
+        candidate,
+        canon: canonicalModelRef(candidate.raw),
+        index: chosenIdx,
+      };
+    }
+
+    // All remaining candidates are cooling down: never deadlock — try the
+    // earliest-expiring candidate (ties prefer the earlier/primary candidate).
+    let pickIdx = start;
+    let bestUntil = Number.POSITIVE_INFINITY;
+    for (let i = start; i < candidates.length; i += 1) {
+      const candidate = candidates[i];
+      const canon = canonicalModelRef(candidate.raw);
+      if (canon && state.tried.has(canon)) continue;
+      const cooldown = getModelCooldown(candidate.raw ?? canon);
+      const until = cooldown?.until ?? Number.POSITIVE_INFINITY;
+      if (until < bestUntil) {
+        bestUntil = until;
+        pickIdx = i;
+      }
+    }
+    state.candidateIdx = pickIdx;
+    const candidate = candidates[pickIdx];
+    return {
+      candidate,
+      canon: canonicalModelRef(candidate.raw),
+      index: pickIdx,
+    };
+  }
+
   return {
-    candidate,
-    canon: canonicalModelRef(candidate.raw),
-    index: state.candidateIdx,
+    candidate: startCandidate,
+    canon: startCanon,
+    index: start,
   };
+}
+
+/**
+ * Resolve the effective guard for an existing session: explicit guard args win,
+ * otherwise inherit the stored guard recorded when the session was started.
+ */
+export function resolveSessionGuard(sessionID, explicitArgs = {}) {
+  const explicit = parseGuardOptions(explicitArgs, { allowAll: false });
+  if (explicit.active) return explicit;
+  let stored = null;
+  if (typeof sessionTelemetry.getSessionGuard === 'function') {
+    stored = sessionTelemetry.getSessionGuard(sessionID);
+  } else {
+    stored = getSessionMeta(sessionID)?.guard;
+  }
+  if (stored && typeof stored === 'object') {
+    try {
+      const inherited = parseGuardOptions(stored, { allowAll: false });
+      if (inherited.active) return inherited;
+    } catch {
+      // Ignore corrupt stored guards and keep the explicit guard.
+    }
+  }
+  return explicit;
+}
+
+/**
+ * Best-effort interrupt for sessions orphaned by a quota failure + fallback switch.
+ */
+export function interruptOrphanedSession(bridge, sessionID) {
+  if (!sessionID || !bridge || typeof bridge.interruptSession !== 'function') return;
+  try {
+    const maybe = bridge.interruptSession(sessionID, { resume: false });
+    if (maybe && typeof maybe.catch === 'function') maybe.catch(() => {});
+  } catch {
+    // best effort
+  }
 }
 
 /**
