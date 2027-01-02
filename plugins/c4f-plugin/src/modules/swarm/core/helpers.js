@@ -15,7 +15,7 @@ export async function mapConcurrent(items, concurrency, fn) {
   const list = Array.isArray(items) ? items : [];
   const rawLimit = Number(concurrency);
   const limit = Math.max(1, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 1);
-  const results = new Array(list.length);
+  const results = Array.from({ length: list.length });
   let nextIndex = 0;
   let failed = false;
   let firstError;

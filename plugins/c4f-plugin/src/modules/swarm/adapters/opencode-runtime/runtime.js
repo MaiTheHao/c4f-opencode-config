@@ -377,7 +377,6 @@ export function createOpenCodeRuntime({ ctx, prompts, rootDir, registry, now: no
     const {
       sessionID,
       space,
-      name,
       seq,
       channel,
       from,

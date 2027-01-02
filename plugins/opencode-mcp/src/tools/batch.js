@@ -233,12 +233,11 @@ export default async function batchTool(args = {}, context = {}) {
     maxConcurrency,
     returnOnFirstDone,
     topLimits,
-    topOutputOptions,
   } = validateBatchArgs(args, context);
 
   const startTime = Date.now();
   const elapsed = () => Math.max(0, Date.now() - startTime);
-  const results = new Array(jobs.length).fill(null);
+  const results = Array.from({ length: jobs.length }, () => null);
   const launched = [];
   let nextIndex = 0;
 

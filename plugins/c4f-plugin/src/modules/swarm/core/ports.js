@@ -262,3 +262,5 @@
  * @property {(opts: Object) => Promise<{ dirty: boolean, unmerged: boolean, head: string|null, aheadCount: number, changedFiles: string[], diffStat: string, mergeable: boolean|null, conflictFiles: string[] }>} inspectDetailed
  * @property {(opts: Object) => Promise<{ removed: boolean }>} cleanup
  */
+
+export {};

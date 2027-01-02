@@ -1,12 +1,12 @@
 {
   "name": "c4f-opencode-config",
-  "version": "3.8.0",
+  "version": "3.9.0",
   "description": "Custom OpenCode configuration with native plugins and tools",
   "private": true,
   "type": "module",
   "scripts": {
     "typecheck": "node --check plugins/c4f-plugin/index.js && node --check plugins/c4f-plugin/bin/swarm-ui.js && node --check plugins/opencode-mcp/index.js && node --check plugins/opencode-mcp/bin/mcp-stdio.js",
-    "lint": "oxlint --quiet plugins/opencode-mcp/src plugins/opencode-mcp/bin plugins/c4f-plugin/src plugins/c4f-plugin/bin",
+    "lint": "oxlint --deny-warnings --quiet plugins/opencode-mcp/src plugins/opencode-mcp/bin plugins/c4f-plugin/src plugins/c4f-plugin/bin",
     "check": "npm run typecheck && npm run lint",
     "swarm:ui": "node plugins/c4f-plugin/bin/swarm-ui.js",
     "test:plugin": "node --test \"plugins/c4f-plugin/test/**/*.test.js\"",
@@ -20,6 +20,8 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@opencode/plugin": "^2.7.0"
+    "@opencode/plugin": "^2.7.0",
+    "shell-quote": "^1.12.1",
+    "zod": "^4.6.7"
   }
 }

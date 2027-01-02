@@ -100,7 +100,6 @@ export default async function runTool(args = {}, context = {}) {
     dir,
     agent,
     modelArg,
-    modelRef,
     title,
     files,
     skills,

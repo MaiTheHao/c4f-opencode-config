@@ -4,7 +4,6 @@ import {
   TASK_PRIORITY,
   TASK_PRIORITIES,
   TASK_STATE,
-  TASK_STATES,
 } from '../../contract/constants.js';
 
 const TASK_COLS = `space, id, number, title, description, status, priority,

@@ -52,7 +52,7 @@ export function createSwarmContainer(opts = {}) {
     sessionHooks,
   } = options;
 
-  const effectiveLimits = { ...LIMITS, ...(limits ?? {}) };
+  const effectiveLimits = { ...LIMITS, ...limits };
   const effectiveStateRoot = stateRoot ?? rootDir;
   const effectiveWorkspaceRoot = workspaceRoot
     ?? path.join(effectiveStateRoot, 'local', 'agents', 'worktrees');
@@ -72,7 +72,7 @@ export function createSwarmContainer(opts = {}) {
     workspaceRoot: effectiveWorkspaceRoot,
   });
 
-  const resolvedPrompts = { ...defaultPrompts, ...(promptsOverride ?? {}) };
+  const resolvedPrompts = { ...defaultPrompts, ...promptsOverride };
 
   const rateLimiter = rateLimiterOverride ?? createRateLimiter({
     limit: effectiveLimits.rateLimitMax,

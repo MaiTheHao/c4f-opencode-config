@@ -1,5 +1,6 @@
 // Shared validation and telemetry helpers for the MCP tool handlers.
 
+import { z } from 'zod';
 import {
   computeTotalElapsedMs,
   extractTelemetryFromMessages,
@@ -20,7 +21,7 @@ import {
 
 export { isSettledStatus };
 
-const PERMISSION_POLICIES = new Set(['ask', 'once', 'always', 'reject']);
+const policySchema = z.enum(['ask', 'once', 'always', 'reject']);
 
 export function requireNonEmptyString(value, name) {
   if (typeof value !== 'string' || value.trim() === '') {
@@ -52,13 +53,13 @@ export function parsePolicy(value) {
   if (typeof value !== 'string') {
     throw new Error('permissionPolicy must be one of ask, once, always, reject');
   }
-  const v = value.trim().toLowerCase();
-  if (!PERMISSION_POLICIES.has(v)) {
+  const parsed = policySchema.safeParse(value.trim().toLowerCase());
+  if (!parsed.success) {
     throw new Error(
       `permissionPolicy must be one of ask, once, always, reject (got ${JSON.stringify(value)})`,
     );
   }
-  return v;
+  return parsed.data;
 }
 
 export function parseWaitSeconds(value, context) {
@@ -77,10 +78,7 @@ export function parseWaitSeconds(value, context) {
  */
 export function parseOptionalPositiveNumber(value, name, { integer = false } = {}) {
   if (value === undefined || value === null) return undefined;
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new Error(`${name} must be a positive ${integer ? 'integer' : 'number'}`);
-  }
-  if (value <= 0) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
     throw new Error(`${name} must be a positive ${integer ? 'integer' : 'number'}`);
   }
   if (integer && !Number.isInteger(value)) {

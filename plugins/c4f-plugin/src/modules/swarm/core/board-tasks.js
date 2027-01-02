@@ -19,7 +19,6 @@ import {
  */
 export function createTaskActions({
   backend,
-  wakeEngine,
   now,
   enqueue,
   workspaceManager,
@@ -141,8 +140,8 @@ export function createTaskActions({
   }
 
   function respond(task, extra = {}) {
-    if (!task) return { ...(extra ?? {}), task: null };
-    return { ...(extra ?? {}), ...task, task };
+    if (!task) return { ...extra, task: null };
+    return { ...extra, ...task, task };
   }
 
   function respondResult(result) {

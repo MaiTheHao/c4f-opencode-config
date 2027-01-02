@@ -41,7 +41,7 @@ export async function executeGoogleDecisions(callInput = {}) {
   assertDirectCallReady(target, key, knownSecrets, 'Google Decisions');
 
   const headers = {
-    ...(target.headers ?? {}),
+    ...target.headers,
     'Content-Type': 'application/json',
     'x-goog-api-key': key,
   };

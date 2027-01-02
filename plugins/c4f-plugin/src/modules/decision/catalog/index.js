@@ -42,7 +42,7 @@ export function createCatalogResolver({
   for (const [providerID, config] of Object.entries(options.providers ?? {})) {
     baseProviders.set(providerID, {
       ...config,
-      headers: { ...(config.headers ?? {}) },
+      headers: { ...config.headers },
     });
   }
 
@@ -67,7 +67,7 @@ export function createCatalogResolver({
   }
 
   function replaceSourceModels(source, models) {
-    for (const [ref, info] of [...modelInfo.entries()]) {
+    for (const [ref, info] of modelInfo.entries()) {
       if (info.source === source) modelInfo.delete(ref);
     }
     for (const model of models) {
@@ -217,7 +217,7 @@ export function createCatalogResolver({
       endpoint,
       maxContextTokens,
       longContextMaxContextTokens,
-      headers: { ...(base.headers ?? {}), ...(chosen?.headers ?? {}) },
+      headers: { ...base.headers, ...chosen?.headers },
       allowOpencodeApi: base.allowOpencodeApi !== false,
       baseURLOverridden: Boolean(base.baseURLOverridden),
       discoverySource: chosenSource,
@@ -247,7 +247,7 @@ export function createCatalogResolver({
       protocol,
       endpoint,
       maxContextTokens,
-      headers: { ...(provider.headers ?? {}), ...(info?.headers ?? {}) },
+      headers: { ...provider.headers, ...info?.headers },
       allowOpencodeApi: info?.allowOpencodeApi !== undefined ? Boolean(info.allowOpencodeApi) : provider.allowOpencodeApi !== false,
     };
   }

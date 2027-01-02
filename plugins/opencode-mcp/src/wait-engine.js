@@ -841,7 +841,6 @@ export async function waitForSessions(options = {}) {
   const waitMs = Math.max(1, Math.round(total * 1000));
   const ac = new AbortController();
   let finished = false;
-  let finishKind = null;
   let resolveFinish = null;
   const finishPromise = new Promise((resolve) => {
     resolveFinish = resolve;
@@ -1037,7 +1036,6 @@ export async function waitForSessions(options = {}) {
 
   const requestFinish = (kind) => {
     if (finished) return;
-    finishKind = kind;
     finished = true;
     cleanup();
     if (resolveFinish) resolveFinish(kind);

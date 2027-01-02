@@ -126,7 +126,7 @@ export async function requestJsonWithAbort({
     const payload = typeof body === 'string' ? body : JSON.stringify(body);
     const requestPromise = Promise.resolve().then(() => fetchImpl(url, {
       method: 'POST',
-      headers: { ...(headers ?? {}) },
+      headers: { ...headers },
       body: payload,
       signal: combinedSignal,
     }));

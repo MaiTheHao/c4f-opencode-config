@@ -57,7 +57,7 @@ function collectCandidates(root, integrationID, now) {
     for (const entry of Object.values(value)) {
       if (entry && typeof entry === 'object') {
         if (walk(entry, isAnchored, depth + 1)) hasOauth = true;
-      } else if (typeof entry === 'string' && /^\s*[\[{]/.test(entry)) {
+      } else if (typeof entry === 'string' && /^\s*[[{]/.test(entry)) {
         const decoded = decodeMaybeJson(entry);
         if (decoded && typeof decoded === 'object' && walk(decoded, isAnchored, depth + 1)) hasOauth = true;
       }

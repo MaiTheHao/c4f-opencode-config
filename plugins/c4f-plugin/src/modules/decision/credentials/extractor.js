@@ -131,7 +131,7 @@ export function extractStoreEntryCredential(entry, integrationID, now) {
   }
 
   let { oauthToken, keyToken, expiresAt, declaredKind } = scanCredentialScopes(scopes, { includeStoreFields: true });
-  if (!oauthToken && !keyToken && typeof entry.value === 'string' && !/^\s*[\[{]/.test(entry.value)) {
+  if (!oauthToken && !keyToken && typeof entry.value === 'string' && !/^\s*[[{]/.test(entry.value)) {
     keyToken = entry.value;
   }
 

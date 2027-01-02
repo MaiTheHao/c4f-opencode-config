@@ -1189,3 +1189,428 @@ test('parseGuardOptions rejects unsafe commandAllowlist regexes (length and ReDo
   });
   assert.equal(ok.compiledCommandAllowlist.length, 3);
 });
+
+// ---------------------------------------------------------------------------
+// Shell-quote tokenization: quoted metacharacters vs expansions/operators
+// ---------------------------------------------------------------------------
+
+test('quoted shell metacharacters are treated as literal arguments and allowed', () => {
+  const guard = parseGuardOptions({ readOnly: true });
+  const evaluate = createPermissionEvaluator(guard);
+  const commands = [
+    'grep -E "a|b" file.txt',
+    "grep -E 'a|b' file.txt",
+    'rg "foo;bar" src/',
+    "rg 'foo;bar' src/",
+    'git log --grep="a&b"',
+    "git log --grep='a&b'",
+    'grep "a>b" file.txt',
+    "grep 'a>b' file.txt",
+    'ls *.js',
+  ];
+  for (const command of commands) {
+    assert.equal(hasShellChainingOrSubshell(command), false, command);
+    assert.equal(hasMutatingShellCommand([command]), false, command);
+    assert.deepEqual(
+      evaluate({ action: 'bash', resources: [command] }),
+      { decision: 'once', reason: 'read-only shell command allowed by readonly profile' },
+      command,
+    );
+  }
+});
+
+test('shell-quote tokenization fails closed on unbalanced quotes, expansions and control chars', () => {
+  const guard = parseGuardOptions({ readOnly: true, commandAllowlist: ['.*'] });
+  const evaluate = createPermissionEvaluator(guard);
+  const unsafeCommands = [
+    'ls "unterminated',
+    "ls 'unterminated",
+    'echo "`whoami`"',
+    'echo `whoami`',
+    'echo $(whoami)',
+    'echo ${HOME}',
+    'echo $HOME',
+    'grep "${HOME}" file.txt',
+    'grep $HOME file.txt',
+    'ls\nrm -rf /',
+    'ls\rrm -rf /',
+    'ls\0rm -rf /',
+    'cat <(echo hi)',
+    'tee >(cat)',
+  ];
+  for (const command of unsafeCommands) {
+    assert.equal(hasShellChainingOrSubshell(command), true, command);
+    assert.equal(hasMutatingShellCommand([command]), true, command);
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'reject', command);
+  }
+
+  // Single quotes keep backticks and dollar expansions literal (no shell expansion).
+  for (const command of [
+    "echo '`whoami`'",
+    "echo '${HOME}'",
+    "echo '$HOME'",
+  ]) {
+    assert.equal(hasShellChainingOrSubshell(command), false, command);
+  }
+});
+
+test('shell token objects and git overrides are rejected', () => {
+  const guard = parseGuardOptions({ readOnly: true, commandAllowlist: ['.*'] });
+  const evaluate = createPermissionEvaluator(guard);
+  const operatorCommands = [
+    'ls && rm -rf /',
+    'ls || rm -rf /',
+    'ls ; rm -rf /',
+    'ls | sh',
+    'ls > out.txt',
+    'ls >> out.txt',
+    'ls < /etc/passwd',
+    'ls &',
+    'ls 2>&1',
+  ];
+  for (const command of operatorCommands) {
+    assert.equal(hasShellChainingOrSubshell(command), true, command);
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'reject', command);
+  }
+
+  const gitOverrideCommands = [
+    'git -c core.fsmonitor=evil status',
+    'git -c core.fsmonitor evil status',
+    'git -ccore.fsmonitor=evil status',
+    'git --config-env=core.fsmonitor=evil status',
+    'git --config-env core.fsmonitor=evil status',
+    'git -C /tmp status',
+  ];
+  for (const command of gitOverrideCommands) {
+    assert.equal(hasShellChainingOrSubshell(command), true, command);
+    assert.equal(hasMutatingShellCommand([command]), true, command);
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'reject', command);
+  }
+
+  for (const command of [
+    'git log --output /tmp/x',
+    'curl file:///etc/passwd',
+    'curl https://localhost/health',
+    'curl -s https://127.0.0.1/health',
+  ]) {
+    assert.equal(hasMutatingShellCommand([command]), true, command);
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'reject', command);
+  }
+});
+
+test('P0-1: ANSI-C/locale quotes and unbalanced escaped double quotes are rejected', () => {
+  const guard = parseGuardOptions({ readOnly: true, commandAllowlist: ['.*'] });
+  const evaluate = createPermissionEvaluator(guard);
+  const commands = [
+    "ls $'x'",
+    'ls $"x"',
+    "ls $'\\''`id`'\\''",
+    'grep "a\\" file',
+  ];
+  for (const command of commands) {
+    assert.equal(hasShellChainingOrSubshell(command), true, command);
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'reject', command);
+  }
+  for (const command of ['grep "a\\"b" file', 'grep "a\\\\b" file']) {
+    assert.equal(hasShellChainingOrSubshell(command), false, command);
+  }
+});
+
+test('P0-2: env/path-prefixed commands are rejected by the readonly safe check', () => {
+  const guard = parseGuardOptions({ readOnly: true });
+  const evaluate = createPermissionEvaluator(guard);
+  const commands = [
+    'FOO=/ls bash -c "id"',
+    'LD_PRELOAD=/tmp/ls ls',
+    './ls',
+    '/tmp/ls',
+    'FOO=bar curl https://example.com',
+    './curl https://example.com',
+    '/usr/bin/curl https://example.com',
+  ];
+  for (const command of commands) {
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'reject', command);
+  }
+});
+
+test('P0-3: git global flags are config overrides and rejected in readonly', () => {
+  const guard = parseGuardOptions({ readOnly: true });
+  const evaluate = createPermissionEvaluator(guard);
+  const overrideCommands = [
+    'git --git-dir /tmp/repo status',
+    'git --git-dir=/tmp/repo status',
+    'git --work-tree /tmp status',
+    'git --work-tree=/tmp status',
+    'git --exec-path /tmp/evil status',
+    'git --exec-path=/tmp/evil status',
+    'git --namespace ns status',
+    'git --namespace=ns status',
+    'git --super-prefix /tmp status',
+    'git --super-prefix=/tmp status',
+    'git --attr-source HEAD status',
+    'git --attr-source=HEAD status',
+  ];
+  for (const command of overrideCommands) {
+    assert.equal(hasShellChainingOrSubshell(command), true, command);
+    assert.equal(hasMutatingShellCommand([command]), true, command);
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'reject', command);
+  }
+  for (const command of ['git --no-pager status', 'git -p status', 'git --no-pager log']) {
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'reject', command);
+  }
+  assert.equal(evaluate({ action: 'bash', resources: ['git status'] }).decision, 'once');
+});
+
+test('P0-4: curl SSRF, protocols, mutating flags and --url handling', () => {
+  const guard = parseGuardOptions({ readOnly: true });
+  const evaluate = createPermissionEvaluator(guard);
+  const mutatingCommands = [
+    'curl http://localhost./health',
+    'curl http://sub.localhost/health',
+    'curl http://[::]/',
+    'curl http://[::1]/',
+    'curl http://[0:0:0:0:0:0:0:1]/',
+    'curl http://[::ffff:127.0.0.1]/',
+    'curl http://[::127.0.0.1]/',
+    'curl http://[64:ff9b::1]/',
+    'curl http://[fc00::1]/',
+    'curl http://[fd12::1]/',
+    'curl http://[fe80::1]/',
+    'curl http://[fe81::1]/',
+    'curl http://100.64.0.1/',
+    'curl http://100.127.255.255/',
+    'curl http://224.0.0.1/',
+    'curl http://239.255.255.250/',
+    'curl http://198.18.0.1/',
+    'curl http://198.19.255.1/',
+    'curl http://192.0.0.1/',
+    'curl gopher://127.0.0.1/',
+    'curl ftp://example.com/file',
+    'curl dict://example.com/',
+    'curl ldap://example.com/',
+    'curl file:///etc/passwd',
+    'curl --url=file:///etc/passwd',
+    'curl --url file:///etc/passwd',
+    'curl --url=gopher://127.0.0.1/',
+    'curl --url=http://localhost/',
+    'curl --url http://127.0.0.1/',
+    'curl localhost',
+    'curl 127.0.0.1',
+    'curl 127.0.0.1:4097/health',
+    "curl 'https://example.com\\@127.0.0.1/'",
+    'curl --stderr out https://example.com',
+    'curl --unix-socket /var/run/docker.sock https://example.com',
+    'curl --abstract-unix-socket sock https://example.com',
+    'curl --resolve example.com:443:127.0.0.1 https://example.com',
+    'curl --connect-to example.com:443:127.0.0.1:443 https://example.com',
+    'curl --next https://example.com',
+    'curl --remote-header-name https://example.com',
+    'curl --remote-name-all https://example.com',
+    'curl --output-dir /tmp https://example.com',
+    'curl --proxy http://example.com https://example.com',
+    'curl --socks4 127.0.0.1:1080 https://example.com',
+    'curl --socks5 127.0.0.1:1080 https://example.com',
+    'curl --write-out %{http_code} https://example.com',
+    'curl --cookie a=b https://example.com',
+    'curl --url-query a=b https://example.com',
+    'curl -J https://example.com',
+    'curl -b a=b https://example.com',
+    'curl -x http://localhost:8080 https://example.com',
+    'curl -w %{http_code} https://example.com',
+    'curl -: https://example.com',
+  ];
+  for (const command of mutatingCommands) {
+    assert.equal(hasMutatingShellCommand([command]), true, command);
+    assert.deepEqual(
+      evaluate({ action: 'bash', resources: [command] }),
+      { decision: 'reject', reason: 'mutating shell command blocked by readonly profile' },
+      command,
+    );
+  }
+  for (const command of [
+    'curl https://fcbarcelona.com/',
+    'curl https://fdroid.org/',
+    'curl -SILf https://example.com',
+    'curl -L https://example.com',
+  ]) {
+    assert.equal(hasShellChainingOrSubshell(command), false, command);
+    assert.equal(hasMutatingShellCommand([command]), false, command);
+    assert.deepEqual(
+      evaluate({ action: 'bash', resources: [command] }),
+      { decision: 'once', reason: 'read-only shell command allowed by readonly profile' },
+      command,
+    );
+  }
+  const headerCommand = 'curl -HContent-Type:text/plain https://example.com';
+  assert.equal(hasShellChainingOrSubshell(headerCommand), false);
+  assert.equal(hasMutatingShellCommand([headerCommand]), false);
+  assert.deepEqual(evaluate({ action: 'bash', resources: [headerCommand] }), {
+    decision: 'reject',
+    reason: 'shell command not permitted in readonly profile',
+  });
+  for (const command of ['curl https://user:pass@example.com/']) {
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'reject', command);
+  }
+});
+
+test('P1-5: git branch optional-arg flags do not consume following flags', () => {
+  const guard = parseGuardOptions({ readOnly: true });
+  const evaluate = createPermissionEvaluator(guard);
+  for (const command of [
+    'git branch --merged --unset-upstream',
+    'git branch --contains --unset-upstream',
+    'git branch --no-merged --edit-description',
+    'git branch --no-contains --move',
+  ]) {
+    assert.equal(hasMutatingShellCommand([command]), true, command);
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'reject', command);
+  }
+  for (const command of [
+    'git branch --merged HEAD',
+    'git branch --contains HEAD',
+    'git branch --no-contains HEAD',
+    'git branch --no-merged HEAD',
+    'git branch --sort -committerdate',
+  ]) {
+    assert.equal(hasMutatingShellCommand([command]), false, command);
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'once', command);
+  }
+});
+
+test('P1-7: expanded git mutating subcommands, stash/tag and dangerous sed scripts', () => {
+  const guard = parseGuardOptions({ readOnly: true });
+  const evaluate = createPermissionEvaluator(guard);
+  const gitMutations = [
+    'git config --get user.name',
+    'git restore file.txt',
+    'git switch main',
+    'git apply patch.diff',
+    'git archive HEAD',
+    'git format-patch HEAD~1',
+    'git pull',
+    'git fetch',
+    'git clone https://example.com/repo.git',
+    'git worktree add ../wt',
+    'git update-ref refs/heads/x abc',
+    'git cherry-pick abc',
+    'git revert abc',
+    'git am patch.mbox',
+    'git mv a b',
+    'git rm a',
+    'git init',
+    'git add .',
+    'git stage .',
+    'git bisect start',
+    'git notes add',
+    'git submodule update',
+    'git stash apply',
+    'git stash drop',
+    'git stash clear',
+    'git stash pop',
+    'git tag v1.0.0',
+    'git tag -a v1.0.0 -m msg',
+    'git tag -d v1.0.0',
+    'git tag --delete v1.0.0',
+  ];
+  for (const command of gitMutations) {
+    assert.equal(hasMutatingShellCommand([command]), true, command);
+    assert.deepEqual(
+      evaluate({ action: 'bash', resources: [command] }),
+      { decision: 'reject', reason: 'mutating shell command blocked by readonly profile' },
+      command,
+    );
+  }
+  for (const command of [
+    'git tag',
+    'git tag -l',
+    'git tag --list',
+    'git tag -n',
+    'git tag --sort=-creatordate',
+    'git tag --contains HEAD',
+    'git tag --merged HEAD',
+    'git tag --points-at HEAD',
+  ]) {
+    assert.equal(hasMutatingShellCommand([command]), false, command);
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'once', command);
+  }
+  const sedMutations = [
+    'sed -f script.sed file',
+    'sed --file script.sed file',
+    'sed --file=script.sed file',
+    'sed -nf script.sed file',
+    "sed 's/a/b/e' file",
+    "sed 's/a/b/w /tmp/out' file",
+    "sed 'w /tmp/out' file",
+    "sed 'W /tmp/out' file",
+    "sed -e 's/a/b/e' file",
+    "sed '1e id' file",
+    "sed 's/a/b/gw /tmp/out' file",
+  ];
+  for (const command of sedMutations) {
+    assert.equal(hasMutatingShellCommand([command]), true, command);
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'reject', command);
+  }
+  assert.equal(hasMutatingShellCommand(["sed 's/foo/bar/' file"]), false);
+});
+
+test('P1-8: node/npm -v arity, systemctl status and journalctl maintenance flags', () => {
+  const guard = parseGuardOptions({ readOnly: true });
+  const evaluate = createPermissionEvaluator(guard);
+  for (const command of ['node -v', 'npm -v', 'systemctl status nginx', 'journalctl -u foo']) {
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'once', command);
+  }
+  const rejected = [
+    'node -v -e "x"',
+    'npm -v install',
+    'systemctl status -H host nginx',
+    'systemctl status --host host nginx',
+    'systemctl status --host=host nginx',
+    'systemctl status -M host nginx',
+    'systemctl status --machine host nginx',
+    'systemctl status --machine=host nginx',
+    'systemctl status --root=/tmp nginx',
+    'systemctl status --image=/tmp/img nginx',
+    'journalctl --vacuum-size=1M',
+    'journalctl --vacuum-time=1d',
+    'journalctl --vacuum-files=1',
+    'journalctl --rotate',
+    'journalctl --flush',
+    'journalctl --relinquish-var',
+    'journalctl --sync',
+    'journalctl --update-catalog',
+    'journalctl --setup-keys',
+    'journalctl --verify-key=foo',
+  ];
+  for (const command of rejected) {
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'reject', command);
+  }
+});
+
+test('P2-10: trailing $ literals, git log -S git, regex ReDoS and command length cap', () => {
+  const guard = parseGuardOptions({ readOnly: true });
+  const evaluate = createPermissionEvaluator(guard);
+  for (const command of ['rg "end$" file', "rg 'end$' file", 'git log -S git']) {
+    assert.equal(hasShellChainingOrSubshell(command), false, command);
+    assert.equal(hasMutatingShellCommand([command]), false, command);
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'once', command);
+  }
+  for (const command of ['grep $HOME file', 'grep "${HOME}" file']) {
+    assert.equal(evaluate({ action: 'bash', resources: [command] }).decision, 'reject', command);
+  }
+  for (const pattern of ['(a)\\1', '^([a-z])\\1$', '.*.*.*', '.+.+.+', '.*a.*b.*c']) {
+    assert.throws(
+      () => parseGuardOptions({ commandAllowlist: [pattern] }),
+      (err) => err instanceof TypeError && /ReDoS|nested quantifier/i.test(err.message),
+      pattern,
+    );
+  }
+  for (const pattern of ['^git.*$', '.*foo.*']) {
+    const parsed = parseGuardOptions({ commandAllowlist: [pattern] });
+    assert.equal(parsed.compiledCommandAllowlist.length, 1, pattern);
+  }
+  const huge = `ls ${'a '.repeat(33000)}`;
+  assert.ok(huge.length > 65536);
+  assert.equal(hasShellChainingOrSubshell(huge), true);
+  assert.equal(hasMutatingShellCommand([huge]), true);
+  assert.equal(evaluate({ action: 'bash', resources: [huge] }).decision, 'reject');
+});

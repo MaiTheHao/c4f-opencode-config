@@ -12,6 +12,12 @@
  * JSON-encoded into `content` so callers/tests can parse it.
  */
 
+import {
+  SWARM_INPUT,
+  POST_MESSAGE_INPUT,
+  READ_BOARD_INPUT,
+  SWARM_WAIT_INPUT,
+} from '../../contract/board-schemas.js';
 import { BusError } from '../../contract/domain-errors.js';
 import { disposeAll } from '../../../../shared/index.js';
 import { withBusyRetry } from '../../core/helpers.js';
@@ -28,128 +34,6 @@ const READ_BOARD_DESCRIPTION =
 
 const SWARM_WAIT_DESCRIPTION =
   'Sleep until another member posts to the board: swarm_wait{since, mentions_only?}; since is the highest seq you actually read (0 waits for the whole board), mentions_only defaults true and wakes only for @you/@group/@all/@#channel.';
-
-const SWARM_INPUT = {
-  type: 'object',
-  properties: {
-    action: {
-      type: 'string',
-      enum: ['status', 'models', 'title', 'add', 'kill', 'model', 'channel', 'task', 'inspect'],
-    },
-    name: {
-      type: 'string',
-    },
-    n: {
-      type: 'integer',
-      minimum: 1,
-    },
-    tasks: {
-      type: 'array',
-      items: { type: 'string' },
-    },
-    brief: {
-      type: 'string',
-    },
-    model: {
-      type: 'string',
-    },
-    variant: {
-      type: 'string',
-    },
-    agent: {
-      type: 'string',
-    },
-    workspace: {
-      type: 'string',
-      enum: ['inherit', 'share'],
-    },
-    channels: {
-      type: 'array',
-      items: { type: 'string' },
-    },
-    discard_changes: {
-      type: 'boolean',
-    },
-    all: {
-      type: 'boolean',
-    },
-    op: {
-      type: 'string',
-      enum: ['create', 'archive', 'subscribe', 'unsubscribe', 'list'],
-    },
-    task_op: {
-      type: 'string',
-      enum: [
-        'create', 'accept', 'list', 'get', 'claim', 'complete',
-        'approve', 'reject', 'fail', 'release', 'cancel', 'land',
-      ],
-    },
-    task: {
-      type: 'object',
-    },
-    channel: {
-      type: 'string',
-    },
-    topic: {
-      type: 'string',
-    },
-    title: {
-      type: 'string',
-    },
-  },
-  required: ['action'],
-};
-
-const POST_MESSAGE_INPUT = {
-  type: 'object',
-  properties: {
-    text: {
-      type: 'string',
-    },
-    channel: {
-      type: 'string',
-    },
-  },
-  required: ['text'],
-};
-
-const READ_BOARD_INPUT = {
-  type: 'object',
-  properties: {
-    limit: {
-      type: 'integer',
-      minimum: 1,
-    },
-    seqs: {
-      type: 'array',
-      items: { type: 'integer', minimum: 0 },
-    },
-    since: {
-      type: 'integer',
-      minimum: 0,
-    },
-    status: {
-      type: 'boolean',
-    },
-    channel: {
-      type: 'string',
-    },
-  },
-};
-
-const SWARM_WAIT_INPUT = {
-  type: 'object',
-  properties: {
-    since: {
-      type: 'integer',
-      minimum: 0,
-    },
-    mentions_only: {
-      type: 'boolean',
-    },
-  },
-  required: ['since'],
-};
 
 function serializeResult(value) {
   return { content: JSON.stringify(value) };

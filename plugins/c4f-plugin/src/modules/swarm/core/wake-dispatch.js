@@ -349,7 +349,7 @@ export async function dispatchWakes({
 }) {
   if (!targets || targets.length === 0) return { woken: [], deliveryWarnings: [] };
   const breaker = circuitBreaker ?? createCircuitBreaker({ threshold: circuitThreshold });
-  const outcomes = new Array(targets.length);
+  const outcomes = Array.from({ length: targets.length });
   let cursor = 0;
 
   async function runIndex(index) {

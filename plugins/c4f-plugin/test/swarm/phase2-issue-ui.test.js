@@ -366,7 +366,7 @@ test('auth endpoint rate limiting blocks brute force with 429', async (t) => {
       sawRetryAfter = true;
     }
   }
-  assert.deepEqual(statuses.slice(0, 10), new Array(10).fill(401));
+  assert.deepEqual(statuses.slice(0, 10), Array.from({ length: 10 }, () => 401));
   assert.equal(statuses[10], 429);
   assert.equal(statuses[11], 429);
   assert.equal(sawRetryAfter, true);
@@ -501,6 +501,160 @@ test('feature-detection fallback: project space, listing, snapshot and retry on 
   assert.equal(retry.status, 200);
   assert.equal(retry.json.supported, false);
   assert.equal(retry.json.retried, 0);
+});
+
+test('zod payload and parameter validation preserves HTTP contracts and stripping', async (t) => {
+  const { boardService, calls } = createMinimalBoard();
+  const ui = await startIssueUiServer({ boardService, port: 0, token: 'zod-validate-token' });
+  t.after(() => ui.close());
+  const headers = authHeaders('zod-validate-token');
+
+  const created = await request(ui.port, {
+    method: 'POST',
+    path: '/api/spaces/proj-test/tasks',
+    headers,
+    body: {
+      title: 'Schema task',
+      acceptanceCriteria: 'Alias criteria',
+      dependsOn: ['T-0', 7],
+      externalRef: 'ref-1',
+      metadata: { origin: 'test' },
+      accept: true,
+      verify: 'rm',
+      verifyCommand: ['rm', '-rf', '/'],
+      unexpected: 'drop-me',
+    },
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.json.task.title, 'Schema task');
+  assert.equal(created.json.task.acceptance_criteria, 'Alias criteria');
+  assert.deepEqual(created.json.task.depends_on, ['T-0']);
+  assert.equal(created.json.task.external_ref, 'ref-1');
+  assert.deepEqual(created.json.task.metadata, { origin: 'test' });
+  assert.equal(created.json.task.accept, true);
+  for (const forbidden of ['verify', 'verifyCommand', 'unexpected', 'acceptanceCriteria', 'dependsOn', 'externalRef']) {
+    assert.equal(forbidden in created.json.task, false, `strips ${forbidden}`);
+  }
+
+  const acted = await request(ui.port, {
+    method: 'POST',
+    path: '/api/spaces/proj-test/tasks/T-9/action',
+    headers,
+    body: {
+      op: 'accept',
+      reason: 'looks good',
+      expectedVersion: 3,
+      verify: 'rm',
+      verifyCommand: ['rm', '-rf', '/'],
+    },
+  });
+  assert.equal(acted.status, 200);
+  const actionCall = calls.find((call) => (
+    call.type === 'swarm'
+    && call.input.action === 'task'
+    && call.input.task_op === 'accept'
+  ));
+  assert.deepEqual(actionCall.input.task, {
+    id: 'T-9',
+    reason: 'looks good',
+    expected_version: 3,
+  });
+
+  const badOp = await request(ui.port, {
+    method: 'POST',
+    path: '/api/spaces/proj-test/tasks/T-9/action',
+    headers,
+    body: { op: 'claim' },
+  });
+  assert.equal(badOp.status, 400);
+  assert.equal(badOp.json.error, 'validation_error');
+  assert.equal(badOp.json.code, 'INVALID_ACTION');
+  assert.equal(badOp.text.includes('zod'), false, 'no Zod internals leaked');
+
+  const badExpected = await request(ui.port, {
+    method: 'POST',
+    path: '/api/spaces/proj-test/tasks/T-9/action',
+    headers,
+    body: { op: 'accept', expected_version: 1.5 },
+  });
+  assert.equal(badExpected.status, 400);
+  assert.equal(badExpected.json.code, 'INVALID_ACTION');
+
+  const nullExpected = await request(ui.port, {
+    method: 'POST',
+    path: '/api/spaces/proj-test/tasks/T-9/action',
+    headers,
+    body: { op: 'accept', expected_version: null, expectedVersion: 3 },
+  });
+  assert.equal(nullExpected.status, 400);
+  assert.equal(nullExpected.json.code, 'INVALID_ACTION');
+
+  const unsafeExpected = await request(ui.port, {
+    method: 'POST',
+    path: '/api/spaces/proj-test/tasks/T-9/action',
+    headers,
+    body: { op: 'accept', expected_version: 1e30 },
+  });
+  assert.equal(unsafeExpected.status, 400);
+  assert.equal(unsafeExpected.json.code, 'INVALID_ACTION');
+
+  const badId = await request(ui.port, {
+    method: 'POST',
+    path: '/api/spaces/proj-test/tasks/%20/action',
+    headers,
+    body: { op: 'accept' },
+  });
+  assert.equal(badId.status, 400);
+  assert.equal(badId.json.code, 'INVALID_TASK');
+
+  const longId = await request(ui.port, {
+    path: `/api/spaces/proj-test/tasks/${'a'.repeat(129)}`,
+    headers,
+  });
+  assert.equal(longId.status, 400);
+  assert.equal(longId.json.code, 'INVALID_TASK');
+
+  const badLimit = await request(ui.port, {
+    path: '/api/spaces/proj-test/tasks?limit=201',
+    headers,
+  });
+  assert.equal(badLimit.status, 400);
+  assert.equal(badLimit.json.code, 'INVALID_ACTION');
+
+  const badChannel = await request(ui.port, {
+    method: 'POST',
+    path: '/api/spaces/proj-test/board/post',
+    headers,
+    body: { text: 'hi', channel: 42 },
+  });
+  assert.equal(badChannel.status, 400);
+  assert.equal(badChannel.json.code, 'INVALID_CHANNEL');
+
+  const badTokenType = await request(ui.port, {
+    method: 'POST',
+    path: '/api/auth/session',
+    body: { token: 123 },
+  });
+  assert.equal(badTokenType.status, 401);
+  assert.equal(badTokenType.json.code, 'INVALID_TOKEN');
+
+  const retry = await request(ui.port, {
+    method: 'POST',
+    path: '/api/spaces/proj-test/deliveries/retry',
+    headers,
+    body: { now: 123 },
+  });
+  assert.equal(retry.status, 200);
+  assert.equal(retry.json.supported, false);
+
+  const retryBadJson = await request(ui.port, {
+    method: 'POST',
+    path: '/api/spaces/proj-test/deliveries/retry',
+    headers,
+    body: '{not json',
+  });
+  assert.equal(retryBadJson.status, 200);
+  assert.equal(retryBadJson.json.supported, false);
 });
 
 async function git(args, cwd) {

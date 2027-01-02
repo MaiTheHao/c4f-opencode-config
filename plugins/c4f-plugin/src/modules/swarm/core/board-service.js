@@ -154,7 +154,7 @@ export function createBoardService({
   if (!peerRuntime) throw new BusError('INVALID_ACTION', { field: 'peerRuntime' });
   if (!workspaceManager) throw new BusError('INVALID_ACTION', { field: 'workspaceManager' });
 
-  const effectiveLimits = { ...LIMITS, ...(limits ?? {}) };
+  const effectiveLimits = { ...LIMITS, ...limits };
   const now = resolveClock(clock);
   const root = rootDir ?? null;
   const AGENTS_CACHE_TTL_MS = 60000;

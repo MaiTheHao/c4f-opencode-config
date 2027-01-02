@@ -120,7 +120,7 @@ export function createWakeEngine({ backend, clock } = {}) {
       space: entry.space,
       member: { ...entry.member },
       subscriptions: entry.subscriptions.map((sub) => ({ ...sub })),
-      channelReads: { ...(entry.channelReads ?? {}) },
+      channelReads: { ...entry.channelReads },
     };
   }
 

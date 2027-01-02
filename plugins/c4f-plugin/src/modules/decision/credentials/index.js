@@ -133,10 +133,10 @@ export function createCredentialResolver({
     const canonical = canonicalProvider(providerID);
     const integrationID = cliIntegrationFor(canonical);
     const suffix = `::${integrationID}`;
-    for (const key of [...tier2Cache.keys()]) {
+    for (const key of tier2Cache.keys()) {
       if (key.endsWith(suffix)) tier2Cache.delete(key);
     }
-    for (const key of [...meta.keys()]) {
+    for (const key of meta.keys()) {
       if (cliIntegrationFor(key) === integrationID) meta.delete(key);
     }
   }

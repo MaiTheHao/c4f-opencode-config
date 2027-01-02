@@ -105,7 +105,7 @@ async function resolveSessionInfo({ ctx, api, sessionID }) {
 }
 
 async function mapLimit(items, limit, fn) {
-  const results = new Array(items.length);
+  const results = Array.from({ length: items.length });
   let next = 0;
   const workerCount = Math.max(1, Math.min(limit, items.length));
   async function worker() {

@@ -233,7 +233,7 @@ export function createPeerActions({
       }
     }
 
-    const initialChannels = computeAddChannels(space, caller, action);
+    computeAddChannels(space, caller, action);
     const resolvedAgentId = action.agent !== undefined
       ? await peerRuntime.resolveAgentId(action.agent)
       : undefined;
@@ -277,7 +277,7 @@ export function createPeerActions({
     }
 
     // Phase 2: create peer sessions outside the space mutation queue.
-    const createdByIndex = new Array(prepared.length);
+    const createdByIndex = Array.from({ length: prepared.length });
     try {
       await mapConcurrent(prepared, 4, async (entry, i) => {
         const peer = peers[i];

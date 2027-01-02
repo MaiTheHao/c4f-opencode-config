@@ -10,6 +10,7 @@
 
 import http from 'node:http';
 import path from 'node:path';
+import { z } from 'zod';
 import {
   CSRF_HEADER_NAME,
   SESSION_COOKIE_NAME,
@@ -42,9 +43,22 @@ const BODY_LIMIT_BYTES = 512 * 1024;
 const API_RATE_LIMIT = 120;
 const AUTH_RATE_LIMIT = 10;
 const RATE_WINDOW_MS = 60_000;
-const TASK_ACTION_OPS = new Set(['accept', 'approve', 'reject', 'cancel', 'release', 'land']);
 const SAFE_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
 
+const lenient = (schema) => schema.catch(undefined);
+const withoutUndefined = (value) => Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined));
+const taskCreateSchema = z.object({
+  title: lenient(z.string()), description: lenient(z.string()), acceptance_criteria: lenient(z.string()), depends_on: lenient(z.array(z.string())), priority: lenient(z.string()), labels: lenient(z.array(z.string())),
+  source: lenient(z.string()), external_ref: lenient(z.string()), metadata: lenient(z.record(z.string(), z.unknown())), id: lenient(z.string()), accept: lenient(z.boolean()),
+}).strip();
+const taskActionSchema = z.object({
+  op: z.enum(['accept', 'approve', 'reject', 'cancel', 'release', 'land']), expected_version: z.number().int().min(0).optional(),
+  reason: lenient(z.string()), reopen_to: lenient(z.string()), branch: lenient(z.string()), name: lenient(z.string()), base_head: lenient(z.string()),
+}).strip();
+const taskListQuerySchema = z.object({
+  status: lenient(z.string()), owner: lenient(z.string()), label: lenient(z.string()), limit: z.number().int().min(1).max(200).optional(),
+}).strip();
+const taskIdSchema = z.string().max(128).refine((value) => value.trim().length > 0);
 const ERROR_LABELS = Object.freeze({
   400: 'validation_error',
   401: 'unauthorized',
@@ -299,62 +313,44 @@ function readJsonBody(req, limit = BODY_LIMIT_BYTES) {
 
 function pickTaskCreateInput(body) {
   const source = body && typeof body === 'object' ? body : {};
-  const task = {};
-  if (typeof source.title === 'string') task.title = source.title;
-  if (typeof source.description === 'string') task.description = source.description;
-  const criteria = source.acceptance_criteria ?? source.acceptanceCriteria;
-  if (typeof criteria === 'string') task.acceptance_criteria = criteria;
-  const dependsOn = source.depends_on ?? source.dependsOn;
-  if (Array.isArray(dependsOn)) {
-    task.depends_on = dependsOn.filter((item) => typeof item === 'string');
-  }
-  if (typeof source.priority === 'string') task.priority = source.priority;
-  if (Array.isArray(source.labels)) {
-    task.labels = source.labels.filter((item) => typeof item === 'string');
-  }
-  if (typeof source.source === 'string') task.source = source.source;
-  const externalRef = source.external_ref ?? source.externalRef;
-  if (typeof externalRef === 'string') task.external_ref = externalRef;
-  if (source.metadata && typeof source.metadata === 'object' && !Array.isArray(source.metadata)) {
-    task.metadata = source.metadata;
-  }
-  if (typeof source.id === 'string') task.id = source.id;
+  const parsed = taskCreateSchema.safeParse({
+    ...source,
+    acceptance_criteria: source.acceptance_criteria ?? source.acceptanceCriteria,
+    depends_on: Array.isArray(source.depends_on ?? source.dependsOn)
+      ? (source.depends_on ?? source.dependsOn).filter((item) => typeof item === 'string') : undefined,
+    labels: Array.isArray(source.labels) ? source.labels.filter((item) => typeof item === 'string') : undefined,
+    external_ref: source.external_ref ?? source.externalRef,
+  });
+  const task = withoutUndefined(parsed.success ? parsed.data : {});
   // UI triage default: new issues start as drafts unless explicitly accepted.
-  task.accept = source.accept === true;
+  task.accept = task.accept === true;
   return task;
 }
 
 function pickTaskActionInput(body, taskId) {
   const source = body && typeof body === 'object' ? body : {};
-  const op = typeof source.op === 'string' ? source.op : '';
-  if (!TASK_ACTION_OPS.has(op)) {
-    throw new BusError('INVALID_ACTION', { field: 'op', op: typeof source.op === 'string' ? source.op : null });
+  const rawExpected = 'expected_version' in source ? source.expected_version : source.expectedVersion;
+  const parsed = taskActionSchema.safeParse({
+    ...source,
+    reopen_to: source.reopen_to ?? source.reopenTo, base_head: source.base_head ?? source.baseHead,
+    ...(rawExpected !== undefined ? { expected_version: rawExpected } : {}),
+  });
+  if (!parsed.success) {
+    const expected = parsed.error.issues.some((issue) => issue.path[0] === 'expected_version');
+    throw new BusError('INVALID_ACTION', expected
+      ? { field: 'expected_version' }
+      : { field: 'op', op: typeof source.op === 'string' ? source.op : null });
   }
-  const task = { id: taskId };
-  if (typeof source.reason === 'string') task.reason = source.reason;
-  const reopenTo = source.reopen_to ?? source.reopenTo;
-  if (typeof reopenTo === 'string') task.reopen_to = reopenTo;
-  if (typeof source.branch === 'string') task.branch = source.branch;
-  if (typeof source.name === 'string') task.name = source.name;
-  const baseHead = source.base_head ?? source.baseHead;
-  if (typeof baseHead === 'string') task.base_head = baseHead;
-  const rawExpected = source.expected_version ?? source.expectedVersion;
-  if (rawExpected !== undefined) {
-    if (!Number.isInteger(rawExpected) || rawExpected < 0) {
-      throw new BusError('INVALID_ACTION', { field: 'expected_version' });
-    }
-    task.expected_version = rawExpected;
-  }
-  // Deliberately ignore verify/verifyCommand and any other execution fields:
-  // verification commands are configured by the host, never by HTTP clients.
+  const { op, ...fields } = parsed.data;
+  const task = { id: taskId, ...withoutUndefined(fields) };
+  // Deliberately ignore verify/verifyCommand and all execution fields: host-configured only.
   return { op, task };
 }
 
 function validateTaskIdParam(id) {
-  if (typeof id !== 'string' || id.trim().length === 0 || id.length > 128) {
-    throw new BusError('INVALID_TASK', { field: 'id' });
-  }
-  return id;
+  const parsed = taskIdSchema.safeParse(id);
+  if (!parsed.success) throw new BusError('INVALID_TASK', { field: 'id' });
+  return parsed.data;
 }
 
 /**
@@ -431,7 +427,7 @@ export async function startIssueUiServer({
       ...securityHeaders({ nonce }),
       'Content-Type': options.contentType ?? 'application/json; charset=utf-8',
       'Content-Length': payload.length,
-      ...(options.headers ?? {}),
+      ...options.headers,
     });
     res.end(payload);
   }
@@ -729,22 +725,14 @@ export async function startIssueUiServer({
   }
 
   function parseListQuery(params) {
-    const task = {};
-    const status = params.get('status');
-    if (status !== null && status.length > 0) task.status = status;
-    const owner = params.get('owner');
-    if (owner !== null && owner.length > 0) task.owner = owner;
-    const label = params.get('label');
-    if (label !== null && label.length > 0) task.label = label;
-    const rawLimit = params.get('limit');
-    if (rawLimit !== null && rawLimit.length > 0) {
-      const limit = Number(rawLimit);
-      if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
-        throw new BusError('INVALID_ACTION', { field: 'limit' });
-      }
-      task.limit = limit;
-    }
-    return task;
+    const parsed = taskListQuerySchema.safeParse({
+      status: params.get('status') || undefined,
+      owner: params.get('owner') || undefined,
+      label: params.get('label') || undefined,
+      limit: params.get('limit') ? Number(params.get('limit')) : undefined,
+    });
+    if (!parsed.success) throw new BusError('INVALID_ACTION', { field: 'limit' });
+    return withoutUndefined(parsed.data);
   }
 
   async function handleListTasks(space, url, res, nonce) {

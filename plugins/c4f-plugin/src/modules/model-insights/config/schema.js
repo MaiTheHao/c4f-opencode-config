@@ -1,7 +1,7 @@
 import { isPlainObject } from '../shared/errors.js';
 
 const TRIGGER_TAG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const INVALID_SELECTOR_CHARS = /[\s\u0000-\u001f\u007f-\u009f#/]/;
+const INVALID_SELECTOR_CHARS = /[\s\p{Cc}#/]/u;
 const MAX_RECOMMENDATIONS = 20;
 const MAX_TRIGGERS = 16;
 const MAX_PROVIDER_ID_LENGTH = 128;

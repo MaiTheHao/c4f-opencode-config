@@ -131,7 +131,7 @@ export async function executeOpenAIDecisions(callInput = {}) {
   assertDirectCallReady(target, key, knownSecrets, 'OpenAI Decisions');
 
   const headers = {
-    ...(target.headers ?? {}),
+    ...target.headers,
     Authorization: `Bearer ${key}`,
     'Content-Type': 'application/json',
   };

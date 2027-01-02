@@ -13,8 +13,6 @@ export function createBoardLifecycle({
   instructions,
   sessionHooks,
   workspaceManager,
-  peerRuntime,
-  limits,
 }) {
   const schedule = typeof enqueue === 'function'
     ? enqueue

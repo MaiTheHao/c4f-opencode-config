@@ -101,7 +101,7 @@ export function createSwarmPlugin(opts = {}, deps = {}) {
         negativeSessions.delete(sessionID);
         activeSessions.set(sessionID, {
           space,
-          member: { ...(member ?? {}) },
+          member: { ...member },
           role: member?.addedBy === null ? 'owner' : 'peer',
         });
         openSpaces.set(space, true);

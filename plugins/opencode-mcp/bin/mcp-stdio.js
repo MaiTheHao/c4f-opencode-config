@@ -60,7 +60,6 @@ class ProxyUnavailableError extends Error {
   }
 }
 
-let cachedState = null; // not used as a cache across reconnects; kept for clarity
 let sessionId = null;
 let protocolVersion = null;
 let initParams = null;
@@ -808,7 +807,7 @@ async function shutdown(code = 0, { waitInflight = false } = {}) {
       };
       timer = setTimeout(finish, getShutdownDeadlineMs());
       timer.unref?.();
-      Promise.allSettled([...inflightSet]).then(finish, finish);
+      Promise.allSettled(inflightSet).then(finish, finish);
     });
   }
   for (const ac of Array.from(inflightControllers.values())) {
